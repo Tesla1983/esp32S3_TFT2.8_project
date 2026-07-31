@@ -6,6 +6,7 @@
 #include "wifi.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include "password.h"
 
 static const char *TAG = "MAIN";
 
@@ -25,12 +26,21 @@ static const color_enty_t colors[] = {
 void app_main(void) {
   srand(esp_random());
   ili9341_init();
+  wifi_init(ssid, password);
+  wifi_wait_connected();
+  printf("Connected to WiFi\n");
+  if (wifi_is_connected()) {
+    printf("WiFi连接成功\n");
+  } else {
+    printf("WiFi连接失败\n");
+  }
+
 
   int count = sizeof(colors) / sizeof(colors[0]);
 
   while (1) {
     int index = rand() % count;
-    ESP_LOGI(TAG, "Random color: %s", colors[index].color_name);
+    ESP_LOGI(TAG, "Random color: %s, wifi信号强度: %d dBm ", colors[index].color_name, wifi_get_rssi());
     ili9341_fill_screen(colors[index].color);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
