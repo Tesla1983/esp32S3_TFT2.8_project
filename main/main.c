@@ -28,7 +28,7 @@ void app_main(void) {
   ili9341_init();
   wifi_init(ssid, password, NULL);
   wifi_wait_connected();
-  printf("Connected to WiFi\n");
+  printf("Connected to WiFi...\n");
   if (wifi_is_connected()) {
     printf("WiFi连接成功\n");
   } else {
