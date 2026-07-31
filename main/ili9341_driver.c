@@ -34,7 +34,8 @@
 #define CMD_PIXFMT      0x3A
 
 // --- 双缓冲 ---
-#define BUFFER_SIZE     (240 * 10 * 2)  // 每次刷新 10 行
+#define BUFFER_ROWS     10
+#define BUFFER_SIZE     (DISPLAY_WIDTH * BUFFER_ROWS * 2)  // 每次刷新 10 行
 static uint8_t *s_frame_buffer1 = NULL;
 static uint8_t *s_frame_buffer2 = NULL;
 static uint8_t *s_active_buffer = NULL;
@@ -200,7 +201,7 @@ static void ili9341_init_screen(void) {
     // 如果屏幕方向不对，可尝试 0xE8 (MV=1, MX=1, MY=1, BGR=1) 横屏
     // 或 0x48 (MV=1, BGR=1) 竖屏
     ili9341_send_cmd(CMD_MADCTL);
-    uint8_t madctl = 0x28;  // MX=1, BGR=1
+    uint8_t madctl = 0x20;  // MX=1, BGR=0（不交换红蓝通道）
     ili9341_send_data(&madctl, 1);
 
     // Pixel Format (0x3A) - 16-bit RGB565
@@ -310,8 +311,8 @@ void ili9341_display_hello_world(void) {
     }
 
     // 分块刷新
-    for (int y = 0; y < DISPLAY_HEIGHT; y += 10) {
-        int rows = (y + 10 > DISPLAY_HEIGHT) ? (DISPLAY_HEIGHT - y) : 10;
+    for (int y = 0; y < DISPLAY_HEIGHT; y += BUFFER_ROWS) {
+        int rows = (y + BUFFER_ROWS > DISPLAY_HEIGHT) ? (DISPLAY_HEIGHT - y) : BUFFER_ROWS;
         int pixels = rows * DISPLAY_WIDTH;
         ili9341_set_window(0, y, DISPLAY_WIDTH - 1, y + rows - 1);
         ili9341_flush_buffer(buffer, pixels * 2);
@@ -332,19 +333,21 @@ void ili9341_driver_test(void) {
 }
 
 void ili9341_fill_screen(uint16_t color) {
-    uint8_t *buffer = s_active_buffer;
+
+    uint8_t hi = (color >> 8) & 0xFF;
+    uint8_t lo = color & 0xFF;
+    uint8_t *buffer = (uint8_t *)s_active_buffer;
     
-    // 将缓冲区填满目标颜色（RGB565 -> 大端字节序）
-    for (int i = 0; i < BUFFER_SIZE / 2; i++) {
-        buffer[i * 2] = (color >> 8) & 0xFF;     // 高字节
-        buffer[i * 2 + 1] = color & 0xFF;         // 低字节
+    for (int i = 0; i < BUFFER_SIZE; i += 2) {
+        buffer[i] = hi;      // 高字节在前
+        buffer[i + 1] = lo;  // 低字节在后
     }
 
     // 分块刷新整个屏幕
-    for (int y = 0; y < DISPLAY_HEIGHT; y += 10) {
-        int rows = (y + 10 > DISPLAY_HEIGHT) ? (DISPLAY_HEIGHT - y) : 10;
+    for (int y = 0; y < DISPLAY_HEIGHT; y += BUFFER_ROWS) {
+        int rows = (y + BUFFER_ROWS > DISPLAY_HEIGHT) ? (DISPLAY_HEIGHT - y) : BUFFER_ROWS;
         int pixels = rows * DISPLAY_WIDTH;
         ili9341_set_window(0, y, DISPLAY_WIDTH - 1, y + rows - 1);
-        ili9341_flush_buffer(buffer, pixels * 2);
-    }
+        ili9341_flush_buffer(s_active_buffer, pixels * 2);
+}
 }
