@@ -26,7 +26,7 @@ static const color_enty_t colors[] = {
 void app_main(void) {
   srand(esp_random());
   ili9341_init();
-  wifi_init(ssid, password);
+  wifi_init(ssid, password, NULL);
   wifi_wait_connected();
   printf("Connected to WiFi\n");
   if (wifi_is_connected()) {
