@@ -83,3 +83,5 @@ wifi.h
 *docs
 .clangd
 main/password.h
+build_err.txt
+build_log.txt

@@ -110,8 +110,15 @@ esp_err_t wifi_init(const char *ssid, const char *password,
 }
 
 void wifi_wait_connected(void) {
-  xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE,
-                      portMAX_DELAY);
+  wifi_wait_connected_timeout(0);
+}
+
+bool wifi_wait_connected_timeout(uint32_t timeout_ms) {
+  TickType_t ticks =
+      (timeout_ms == 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+  EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT,
+                                         pdFALSE, pdTRUE, ticks);
+  return (bits & WIFI_CONNECTED_BIT) != 0;
 }
 
 bool wifi_is_connected(void) { return s_connected; }
