@@ -19,16 +19,10 @@ extern "C" {
  */
 uint8_t i2c_scan_bus(i2c_bus_handle_t bus, uint8_t *out_addrs, uint8_t max_addrs);
 
-/**
- * @brief 从扫描结果中查找 AHT20 设备地址（0x38 或 0x39）
- * @param addrs 扫描结果数组
- * @param count addrs 有效元素个数
- * @return AHT20 地址；未找到返回 0x00
- */
-uint8_t i2c_scan_find_aht20(const uint8_t *addrs, uint8_t count);
+
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* I2C_SCAN_H */
+#endif 
