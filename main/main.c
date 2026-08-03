@@ -124,7 +124,7 @@ static void sensor_display_task(void *pvParameters) {
     int index = rand() % count;
     ESP_LOGI(
         TAG,
-        "Random color: %s, wifi信号强度: %d dBm\n 温度: %.1f℃, 湿度: %.1f%%",
+        "Random color: %s, wifi信号强度: %d dBm\n 温度: %.1f℃   湿度: %.1f%%",
         colors[index].color_name, wifi_get_rssi(), temperature, humidity);
     ili9341_fill_screen(colors[index].color);
     vTaskDelay(pdMS_TO_TICKS(1000));
