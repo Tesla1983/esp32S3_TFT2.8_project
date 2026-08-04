@@ -147,3 +147,10 @@ void app_main(void) {
   // app_main 完成任务创建后退出，释放自身栈空间
   vTaskDelete(NULL);
 }
+
+/*to do list
+  
+#1：写读取气压计参数加入到传感器任务中。
+#2：写一个Python脚本，把ESP-IDF Size任务生成的内存分布表格翻译成中文。
+
+*/
