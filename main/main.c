@@ -1,16 +1,17 @@
-#include "aht20.h"
-#include "driver/i2c_master.h"
+#include "esp_check.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "i2c_bus.h"
-#include "i2c_scan.h"
+#include "i2cdev.h"
 #include "ili9341_driver.h"
 #include "password.h"
 #include "wifi.h"
+#include "bmp280.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
 
 static const char *TAG = "MAIN";
 
@@ -39,19 +40,65 @@ static const color_enty_t colors[] = {
     {ILI9341_BROWN, "BROWN"},
 };
 
-// 让传感器任务可以访问 I2C 总线和 AHT20 句柄
-static i2c_bus_handle_t s_i2c_bus = NULL;
-static aht20_dev_handle_t s_aht20_handle = NULL;
+// i2cdev 设备描述符（全局，供两个传感器共用 I2C 总线）
+static i2c_dev_t s_aht20_dev = {0};
+static bmp280_t s_bmp280_dev = {0};
+static bool s_bmp280_present = false;
 
 /**
- * @brief WiFi 任务：只负责初始化 WiFi 并等待连接结果
- *        即使 WiFi 等待超时也只影响自己，不阻塞传感器/屏幕任务
+ * @brief 使用 i2cdev 读写 AHT20 的原始封装
+ *        AHT20 I2C 协议：先写命令字节，再读/写数据
  */
+static esp_err_t aht20_write_raw(const uint8_t *data, size_t len) {
+  return i2c_dev_write(&s_aht20_dev, NULL, 0, data, len);
+}
+
+static esp_err_t aht20_read_raw(uint8_t *buf, size_t len) {
+  return i2c_dev_read(&s_aht20_dev, NULL, 0, buf, len);
+}
+
+/**
+ * @brief 发送 AHT20 触发测量命令，等 100ms 后读取结果
+ */
+static esp_err_t aht20_read_temperature_humidity(
+    float *temperature, float *humidity) {
+  uint8_t buf[7];
+  uint32_t raw_data;
+
+  // 发送触发命令 0xAC + 参数 0x33 0x00
+  uint8_t cmd[] = {0xAC, 0x33, 0x00};
+  ESP_RETURN_ON_ERROR(aht20_write_raw(cmd, 3), TAG, "AHT20 write trigger failed");
+
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  // 读状态字节
+  ESP_RETURN_ON_ERROR(aht20_read_raw(buf, 1), TAG, "AHT20 read status failed");
+
+  if ((buf[0] & BIT(3)) && !(buf[0] & BIT(7))) {
+    // 读 7 字节（状态 + 6 字节数据）
+    ESP_RETURN_ON_ERROR(aht20_read_raw(buf, 7), TAG, "AHT20 read data failed");
+
+    // 湿度
+    raw_data = ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
+    raw_data >>= 4;
+    *humidity = (float)raw_data * 100.0f / 1048576.0f;
+
+    // 温度
+    raw_data = ((uint32_t)(buf[3] & 0x0F) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+    *temperature = (float)raw_data * 200.0f / 1048576.0f - 50.0f;
+
+    return ESP_OK;
+  }
+
+  return ESP_ERR_NOT_FINISHED;
+}
+
+
 static void wifi_task(void *pvParameters) {
   ESP_LOGI(TAG, "WiFi task started on core %d", xPortGetCoreID());
 
   wifi_init(ssid, password, NULL);
-  // 带超时等待：最多等 10 秒，避免 WiFi 连不上时永久阻塞
+  
   if (wifi_wait_connected_timeout(10000)) {
     printf("WiFi连接成功\n");
   } else {
@@ -64,68 +111,79 @@ static void wifi_task(void *pvParameters) {
   }
 }
 
-/**
- * @brief 传感器 + 屏幕任务：初始化 I2C、AHT20、ILI9341，
- *        然后每 1 秒读取温湿度并刷新屏幕
- */
+
 static void sensor_display_task(void *pvParameters) {
   ESP_LOGI(TAG, "Sensor/Display task started on core %d", xPortGetCoreID());
 
-  // ---- 1. 初始化 I2C 总线 ----
-  const i2c_master_bus_config_t i2c_master_bus_conf = {
-      .i2c_port = I2C_MASTER_NUM,
-      .sda_io_num = I2C_MASTER_SDA_IO,
-      .scl_io_num = I2C_MASTER_SCL_IO,
-      .clk_source = I2C_CLK_SRC_DEFAULT,
-      .glitch_ignore_cnt = 7,
-      .flags.enable_internal_pullup = true,
-  };
-  i2c_master_bus_handle_t master_bus = NULL;
-  ESP_ERROR_CHECK(i2c_new_master_bus(&i2c_master_bus_conf, &master_bus));
+  // ── 1. 初始化 I2C 总线（使用 esp-idf-lib i2cdev） ──
+  // 注意：先初始化 BMP280（i2cdev 会自动创建 I2C bus handle）
+  //       AHT20 复用同一总线，不需要第二次初始化
+  ESP_ERROR_CHECK(i2cdev_init());
 
-  // ---- 2. 让 espressif/i2c_bus 组件复用上面已初始化的总线 ----
-  const i2c_config_t i2c_bus_conf = {
-      .mode = I2C_MODE_MASTER,
-      .sda_io_num = I2C_MASTER_SDA_IO,
-      .scl_io_num = I2C_MASTER_SCL_IO,
-      .sda_pullup_en = true,
-      .scl_pullup_en = true,
-      .master.clk_speed = I2C_MASTER_FREQ_HZ,
-  };
-  s_i2c_bus = i2c_bus_create(I2C_MASTER_NUM, &i2c_bus_conf);
-  assert(s_i2c_bus != NULL);
+  bmp280_params_t params;
+  bmp280_init_default_params(&params);
+  memset(&s_bmp280_dev, 0, sizeof(bmp280_t));
+  ESP_ERROR_CHECK(bmp280_init_desc(&s_bmp280_dev, BMP280_ADDRRES, 0,
+                                   I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO));
+  // 未启用 CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS，这里显式启用内部上拉
+  s_bmp280_dev.i2c_dev.cfg.sda_pullup_en = true;
+  s_bmp280_dev.i2c_dev.cfg.scl_pullup_en = true;
+  ESP_ERROR_CHECK(bmp280_init(&s_bmp280_dev, &params));
 
-  // ---- 3. 初始化 AHT20 传感器 ----
-  uint8_t aht20_addr = AHT20_ADDRRES;
-  ESP_LOGI(TAG, "AHT20 使用默认地址 0x%02x", aht20_addr);
-  aht20_i2c_config_t aht20_i2c_conf = {
-      .bus_inst = s_i2c_bus,
-      .i2c_addr = aht20_addr,
-  };
-  ESP_ERROR_CHECK(aht20_new_sensor(&aht20_i2c_conf, &s_aht20_handle));
+  s_bmp280_present = (s_bmp280_dev.id == BMP280_CHIP_ID ||
+                      s_bmp280_dev.id == BME280_CHIP_ID);
+  if (s_bmp280_present) {
+    ESP_LOGI(TAG, "BMP280/BME280: 设备找到 (chip_id=0x%02x)", s_bmp280_dev.id);
+  } else {
+    ESP_LOGW(TAG, "BMP280/BME280: 设备没找到 (chip_id=0x%02x)", s_bmp280_dev.id);
+  }
 
-  // ---- 4. 初始化屏幕 ----
+  // ── 2. 初始化 AHT20（复用 BMP280 创建的 I2C 总线） ──
+  s_aht20_dev.port = I2C_MASTER_NUM;
+  s_aht20_dev.addr = AHT20_ADDRRES;
+  s_aht20_dev.cfg.sda_io_num = I2C_MASTER_SDA_IO;
+  s_aht20_dev.cfg.scl_io_num = I2C_MASTER_SCL_IO;
+  s_aht20_dev.cfg.master.clk_speed = I2C_MASTER_FREQ_HZ;
+
+  // 发送 AHT20 软复位（初始化）
+  uint8_t reset_cmd[] = {0xBA};
+  aht20_write_raw(reset_cmd, 1);
+  vTaskDelay(pdMS_TO_TICKS(20));
+
+  // ── 3. 初始化屏幕 ──
   srand(esp_random());
   ili9341_init();
 
-  // ---- 5. 主循环：每 1 秒切换颜色并刷新传感器数据 ----
-  uint32_t temperature_raw, humidity_raw;
-  float temperature = 0.0f, humidity = 0.0f;
+  // ── 4. 主循环：每 1 秒切换颜色并刷新传感器数据 ──
+  float temperature = 0.0f, humidity = 0.0f, pressure = 0.0f;
   int count = sizeof(colors) / sizeof(colors[0]);
 
   while (1) {
-    esp_err_t ret =
-        aht20_read_temperature_humidity(s_aht20_handle, &temperature_raw,
-                                        &temperature, &humidity_raw, &humidity);
+    // 读取 AHT20 温湿度
+    esp_err_t ret = aht20_read_temperature_humidity(&temperature, &humidity);
     if (ret != ESP_OK) {
       ESP_LOGW(TAG, "AHT20 read failed (ret=%d), using previous values", ret);
+    }
+
+    // 读取 BMP280 气压
+    if (s_bmp280_present) {
+      
+      float bmp280_temp = 0.0f;
+      esp_err_t ret_p = bmp280_read_float(&s_bmp280_dev, &bmp280_temp, &pressure, NULL);
+      if (ret_p != ESP_OK) {
+        ESP_LOGW(TAG, "BMP280 read failed (ret=%d)", ret_p);
+      }else{
+        pressure /= 1000.0f; 
+      }
     }
 
     int index = rand() % count;
     ESP_LOGI(
         TAG,
-        "Random color: %s, wifi信号强度: %d dBm\n 温度: %.1f℃   湿度: %.1f%%",
-        colors[index].color_name, wifi_get_rssi(), temperature, humidity);
+        "Random color: %s, wifi信号强度: %d dBm, "
+        "温度: %.1f℃  湿度: %.1f%%  气压: %.1f 千帕",
+        colors[index].color_name, wifi_get_rssi(),
+        temperature, humidity, pressure);
     ili9341_fill_screen(colors[index].color);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -150,7 +208,7 @@ void app_main(void) {
 
 /*to do list
   
-#1：写读取气压计参数加入到传感器任务中。
-#2：写一个Python脚本，把ESP-IDF Size任务生成的内存分布表格翻译成中文。
+
+#1：写一个Python脚本，把ESP-IDF Size任务生成的内存分布表格翻译成中文。
 
 */
