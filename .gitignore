@@ -85,3 +85,7 @@ wifi.h
 main/password.h
 build_err.txt
 build_log.txt
+size_components_sample.txt
+size_files_sample.txt
+size_summary_sample.txt
+size_cn.bat

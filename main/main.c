@@ -198,7 +198,7 @@ void app_main(void) {
 
   // 创建传感器+屏幕任务（固定到 APP_CPU 核心1，优先级 3）
   // 优先级低于 WiFi 任务，但 WiFi 任务大部分时间处于挂起/等待状态，
-  // 因此传感器任务可获得充分 CPU 时间
+  
   xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
                           SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
 
@@ -209,6 +209,6 @@ void app_main(void) {
 /*to do list
   
 
-#1：写一个Python脚本，把ESP-IDF Size任务生成的内存分布表格翻译成中文。
+1：写一个Python脚本，把ESP-IDF Size任务生成的内存分布表格翻译成中文。
 
 */
