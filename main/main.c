@@ -12,8 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "led_strip.h"
+#include "config_led.h"
 
 static const char *TAG = "MAIN";
+
 
 #define I2C_MASTER_SCL_IO GPIO_NUM_3 /*!< GPIO number for I2C master clock */
 #define I2C_MASTER_SDA_IO GPIO_NUM_9 /*!< GPIO number for I2C master data  */
@@ -22,6 +25,8 @@ static const char *TAG = "MAIN";
 
 #define AHT20_ADDRRES 0x38
 #define BMP280_ADDRRES 0x77
+
+
 
 // --- 任务栈大小 ---
 #define WIFI_TASK_STACK_SIZE 4096
