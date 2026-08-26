@@ -1,5 +1,5 @@
 #include "bmp280.h"
-#include "config_led.h"
+#include "WS2812_led.h"
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_lcd_ili9341.h"
@@ -246,7 +246,9 @@ void app_main(void) {
   vTaskDelete(NULL);
 }
 
-/*to do list
+/*
+
+to do list
 
 1：写LVGL9的GUI界面，显示温湿度气压数据，显示wifi连接状态，显示LED灯带状态，显示W25Q128模块状态。
 2：测试led灯带的初始化和颜色设置功能，确保可以正确显示指定颜色，用来指示WiFi连接状态。

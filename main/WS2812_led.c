@@ -1,4 +1,4 @@
-#include "config_led.h"
+#include "WS2812_led.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "led_strip.h"
