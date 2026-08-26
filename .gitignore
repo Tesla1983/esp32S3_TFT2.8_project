@@ -89,3 +89,16 @@ size_components_sample.txt
 size_files_sample.txt
 size_summary_sample.txt
 size_cn.bat
+partition_table/partitionTable.csv
+esp-idf/
+lib_esp32/
+micro-ecce/
+spiffs/
+mbedtls/
+lwip/
+protobuf-c/
+unity/
+nimble/
+lib/
+CMock/
+c_exception/

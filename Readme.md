@@ -40,4 +40,5 @@
 | RGB_GPIO | 48 |
 
 ---
+esp32S3 240MHz
 

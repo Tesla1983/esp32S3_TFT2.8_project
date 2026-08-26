@@ -17,3 +17,6 @@ dependencies:
   espressif/aht20: ^2.0.0
   esp-idf-lib/bmp280: ^1.0.7
   espressif/led_strip: ^3.0.3
+  espressif/esp_lcd_ili9341: ^2.0.2
+  espressif/esp_lvgl_port: ^2.9.0
+  lvgl/lvgl: ^9.5.0

@@ -17,7 +17,7 @@ extern "C" {
 #define ILI9341_BLUE    0x001F
 #define ILI9341_WHITE   0xFFFF
 #define ILI9341_YELLOW  0xFFE0
-#define ILI9341_CYAN    0x07FF //青色
+#define ILI9341_CYAN    0x07FF 
 #define ILI9341_PURPLE  0xF81F
 #define ILI9341_ORANGE  0xFD20
 #define ILI9341_GRAY    0x8410
