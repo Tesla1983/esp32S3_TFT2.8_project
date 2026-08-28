@@ -1,5 +1,6 @@
-#include "bmp280.h"
 #include "WS2812_led.h"
+#include "bmp280.h"
+#include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_lcd_ili9341.h"
@@ -11,6 +12,7 @@
 #include "freertos/task.h"
 #include "i2cdev.h"
 #include "led_strip.h"
+#include "lsm6ds3.h"
 #include "password.h"
 #include "wifi.h"
 #include <math.h>
@@ -38,15 +40,101 @@ static const char *TAG = "MAIN";
 #define LCD_width 240
 #define LCD_BUFFER_LINES 40
 
+#define PIN_SCK GPIO_NUM_12
+#define PIN_MISO GPIO_NUM_8 // miso = 模块 SAO针脚
+#define PIN_MOSI GPIO_NUM_11
+#define PIN_LSM6DS3_CS GPIO_NUM_7
+#define PIN_LSM6DS3_INT1 GPIO_NUM_46
+#define LSM6DS3_WHO_AM_I_VALUE 0x69 // LSM6DS3 的 WHO_AM_I 值
+
 // --- 任务栈大小 ---
 #define WIFI_TASK_STACK_SIZE 4096
 #define SENSOR_TASK_STACK_SIZE 8192
 
 static esp_lcd_panel_handle_t lcd_panel = NULL;
+static lsm6ds3_t *s_lsm6ds3 = NULL;
+
+/**
+ * @brief 诊断用：用指定 SPI Mode 临时添加设备并读 WHO_AM_I（不影响正式设备）
+ * @param mode 0 或 3
+ * @return 读到的 WHO_AM_I 原始字节（失败返回 0xFF）
+ */
+static uint8_t lsm6ds3_diag_read_who(int mode) {
+  spi_device_interface_config_t cfg = {
+      .clock_speed_hz = 10 * 1000 * 1000,
+      .mode = mode,
+      .spics_io_num = PIN_LSM6DS3_CS,
+      .queue_size = 1,
+  };
+  spi_device_handle_t h = NULL;
+  if (spi_bus_add_device(LCD_HOST, &cfg, &h) != ESP_OK) {
+    return 0xFF;
+  }
+
+  uint8_t tx[2] = {0x8F, 0x00};
+  uint8_t rx[2] = {0x00, 0x00};
+  spi_transaction_t t = {
+      .length = 16,
+      .tx_buffer = tx,
+      .rx_buffer = rx,
+  };
+  esp_err_t ret = spi_device_transmit(h, &t);
+
+  spi_bus_remove_device(h);
+
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "LSM6DS3 SPI diagnostic transmit failed: %s",
+             esp_err_to_name(ret));
+    return 0xFF;
+  }
+
+  return rx[1];
+}
+/**
+ * @brief 复用 ILI9341 的 SPI2_HOST 总线初始化 LSM6DS3
+ *        （lsm6ds3_init 内部只调 spi_bus_add_device，不会重复 initialize 总线）
+ */
+static void lsm6ds3_init_and_check(void) {
+
+  uint8_t who_m0 = lsm6ds3_diag_read_who(0);
+  uint8_t who_m3 = lsm6ds3_diag_read_who(3);
+
+  ESP_ERROR_CHECK(lsm6ds3_init(LCD_HOST, PIN_LSM6DS3_CS, &s_lsm6ds3));
+
+  uint8_t who = 0;
+  esp_err_t ret = lsm6ds3_read_who_am_i(s_lsm6ds3, &who);
+
+  ESP_LOGI(
+      TAG,
+      "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X",
+      ret, who, who_m0, who_m3);
+
+  if (ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
+    ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d ",
+             (int)PIN_LSM6DS3_CS, (int)PIN_SCK, (int)PIN_MOSI, (int)PIN_MISO);
+    ESP_LOGE(
+        TAG,
+        "若上面三个 WHO_AM_I 都是 0xFF：请用逻辑分析仪量 CS/SCLK/MOSI/MISO —— "
+        "CS 读时必须拉低，MISO 若恒高=传感器没响应(供电/SAO≠SDO/模块损坏)");
+    return;
+  }
+  ESP_LOGI(TAG, "LSM6DS3 找到 (WHO_AM_I=0x%02X)", who);
+
+  ESP_ERROR_CHECK(lsm6ds3_configure(s_lsm6ds3)); // 复位 + 配置 ODR/量程
+  ESP_LOGI(TAG, "LSM6DS3 配置完成（加速 ±2g/104Hz，陀螺 ±245dps/104Hz）");
+}
 
 static void lcd_init(void) {
-  spi_bus_config_t bus_cfg = ILI9341_PANEL_BUS_SPI_CONFIG(
-      LCD_CLK, LCD_MOSI, LCD_height * LCD_width * 2);
+  // 手动配置总线（ILI9341_PANEL_BUS_SPI_CONFIG 宏里 miso_io_num = -1）
+  // LSM6DS3 需要从 MISO 读数据，所以这里必须显式补上 PIN_MISO
+  spi_bus_config_t bus_cfg = {
+      .mosi_io_num = LCD_MOSI,
+      .miso_io_num = PIN_MISO,
+      .sclk_io_num = LCD_CLK,
+      .quadwp_io_num = -1,
+      .quadhd_io_num = -1,
+      .max_transfer_sz = LCD_height * LCD_width * 2,
+  };
   ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
 
   esp_lcd_panel_io_handle_t io_handle = NULL;
@@ -166,12 +254,24 @@ static void sensor_display_task(void *pvParameters) {
   bmp280_params_t params;
   bmp280_init_default_params(&params);
   memset(&s_bmp280_dev, 0, sizeof(bmp280_t));
-  ESP_ERROR_CHECK(bmp280_init_desc(&s_bmp280_dev, BMP280_ADDRRES, 0,
-                                   I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO));
+  esp_err_t bmp_er = bmp280_init_desc(&s_bmp280_dev, BMP280_ADDRRES, 0,
+                                      I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
+  if (bmp_er != ESP_OK) {
+    ESP_LOGW(TAG, "BMP280 init_desc 失败 (er=%d)，跳过压力传感器", bmp_er);
+    return;
+  }
   // 未启用 CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS，这里显式启用内部上拉
   s_bmp280_dev.i2c_dev.cfg.sda_pullup_en = true;
   s_bmp280_dev.i2c_dev.cfg.scl_pullup_en = true;
-  ESP_ERROR_CHECK(bmp280_init(&s_bmp280_dev, &params));
+  bmp_er = bmp280_init(&s_bmp280_dev, &params);
+  if (bmp_er != ESP_OK) {
+    ESP_LOGW(TAG,
+             "BMP280 init 失败 (er=%d)：疑似 I2C "
+             "总线被占用/模块未上电拉死总线。继续测试 LSM。",
+             bmp_er);
+    s_bmp280_present = false;
+    goto after_bmp280;
+  }
 
   s_bmp280_present =
       (s_bmp280_dev.id == BMP280_CHIP_ID || s_bmp280_dev.id == BME280_CHIP_ID);
@@ -181,6 +281,8 @@ static void sensor_display_task(void *pvParameters) {
     ESP_LOGW(TAG, "BMP280/BME280: 设备没找到 (chip_id=0x%02x)",
              s_bmp280_dev.id);
   }
+
+after_bmp280:
 
   // ── 2. 初始化 AHT20（复用 BMP280 创建的 I2C 总线） ──
   s_aht20_dev.port = I2C_MASTER_NUM;
@@ -223,6 +325,21 @@ static void sensor_display_task(void *pvParameters) {
              "wifi信号强度: %d dBm, "
              "温度: %.1f℃  湿度: %.1f%%  气压: %.1f 千帕",
              wifi_get_rssi(), temperature, humidity, pressure);
+
+    // 读取 LSM6DS3 加速度/陀螺仪（复用 ILI9341 的 SPI 总线）
+    if (s_lsm6ds3 != NULL) {
+      lsm6ds3_accel_t accel;
+      lsm6ds3_gyro_t gyro;
+      esp_err_t ret_imu = lsm6ds3_read_accel(s_lsm6ds3, &accel);
+      lsm6ds3_read_gyro(s_lsm6ds3, &gyro);
+      if (ret_imu == ESP_OK) {
+        ESP_LOGI(TAG,
+                 "加速度: x=%.2f y=%.2f z=%.2f g | "
+                 "陀螺仪: x=%.1f y=%.1f z=%.1f dps",
+                 accel.x_g, accel.y_g, accel.z_g, gyro.x_dps, gyro.y_dps,
+                 gyro.z_dps);
+      }
+    }
     // ili9341_fill_screen(colors[index].color);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -231,6 +348,7 @@ static void sensor_display_task(void *pvParameters) {
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
   lcd_init();
+  lsm6ds3_init_and_check();
 
   // 创建 WiFi 任务（固定到 PRO_CPU 核心0，优先级 4）
   xTaskCreatePinnedToCore(wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4,
