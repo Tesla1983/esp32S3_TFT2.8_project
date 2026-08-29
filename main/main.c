@@ -90,10 +90,7 @@ static uint8_t lsm6ds3_diag_read_who(int mode) {
 
   return rx[1];
 }
-/**
- * @brief 复用 ILI9341 的 SPI2_HOST 总线初始化 LSM6DS3
- *        （lsm6ds3_init 内部只调 spi_bus_add_device，不会重复 initialize 总线）
- */
+
 static void lsm6ds3_init_and_check(void) {
 
   uint8_t who_m0 = lsm6ds3_diag_read_who(0);
