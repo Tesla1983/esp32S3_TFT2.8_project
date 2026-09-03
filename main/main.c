@@ -19,8 +19,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <driver/usb_serial_jtag.h>
 
 static const char *TAG = "MAIN";
+static const char *TAG1 = "USB_SERIAL_JTAG";
 
 #define I2C_MASTER_SCL_IO GPIO_NUM_3 /*!< GPIO number for I2C master clock */
 #define I2C_MASTER_SDA_IO GPIO_NUM_9 /*!< GPIO number for I2C master data  */
@@ -45,7 +47,8 @@ static const char *TAG = "MAIN";
 #define PIN_MOSI GPIO_NUM_11
 #define PIN_LSM6DS3_CS GPIO_NUM_7
 #define PIN_LSM6DS3_INT1 GPIO_NUM_46
-#define LSM6DS3_WHO_AM_I_VALUE 0x69 // LSM6DS3 的 WHO_AM_I 值
+
+#define buffer_jtag_size 1024
 
 // --- 任务栈大小 ---
 #define WIFI_TASK_STACK_SIZE 4096
@@ -122,8 +125,7 @@ static void lsm6ds3_init_and_check(void) {
 }
 
 static void lcd_init(void) {
-  // 手动配置总线（ILI9341_PANEL_BUS_SPI_CONFIG 宏里 miso_io_num = -1）
-  // LSM6DS3 需要从 MISO 读数据，所以这里必须显式补上 PIN_MISO
+
   spi_bus_config_t bus_cfg = {
       .mosi_io_num = LCD_MOSI,
       .miso_io_num = PIN_MISO,
@@ -279,7 +281,7 @@ static void sensor_display_task(void *pvParameters) {
              s_bmp280_dev.id);
   }
 
-after_bmp280:
+ after_bmp280:
 
   // ── 2. 初始化 AHT20（复用 BMP280 创建的 I2C 总线） ──
   s_aht20_dev.port = I2C_MASTER_NUM;
@@ -342,6 +344,41 @@ after_bmp280:
   }
 }
 
+static void usb_serial_jtag_task(void *pvParameters) {
+  ESP_LOGI(TAG1, "USB_SERIAL_JTAG task started on core %d", xPortGetCoreID());
+
+  // 初始化 USB_SERIAL_JTAG 驱动
+  usb_serial_jtag_driver_config_t usb_serial_jtag_config = {
+      .rx_buffer_size = buffer_jtag_size,
+      .tx_buffer_size = buffer_jtag_size,
+  };
+     
+  esp_err_t ret = usb_serial_jtag_driver_install(&usb_serial_jtag_config);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG1, "USB_SERIAL_JTAG driver install failed: %s",
+             esp_err_to_name(ret));
+    vTaskDelete(NULL);
+    return;
+  }
+
+  // 读取数据并回显到 USB_SERIAL_JTAG
+  char buffer[buffer_jtag_size];
+  while (1) {
+    int bytes_read =
+        usb_serial_jtag_read_bytes(buffer, sizeof(buffer), portMAX_DELAY);
+    if (bytes_read > 0) {
+      // 将接收到的数据回显到 USB_SERIAL_JTAG
+      usb_serial_jtag_write_bytes(buffer, bytes_read, pdMS_TO_TICKS(100));
+    } else if (bytes_read < 0) {
+      ESP_LOGE(TAG1, "USB_SERIAL_JTAG read error: %d", bytes_read);
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+
+
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
   lcd_init();
@@ -356,8 +393,11 @@ void app_main(void) {
 
   xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
                           SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
+  
+  xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task",
+                          4096, NULL, 2, NULL, APP_CPU_NUM);                        
 
-  // app_main 完成任务创建后退出，释放自身栈空间
+  // app_main 完成任务创建后退出，释放自身栈空间,多任务数字越大优先级越高。
   vTaskDelete(NULL);
 }
 

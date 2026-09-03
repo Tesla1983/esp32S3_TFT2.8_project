@@ -82,6 +82,7 @@ wifi.h
 *.devcontainer/
 *docs
 .clangd
+.espressif/
 main/password.h
 build_err.txt
 build_log.txt
