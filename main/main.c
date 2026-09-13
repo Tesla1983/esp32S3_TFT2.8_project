@@ -133,8 +133,7 @@ static void lsm6ds3_init_and_check(void) {
   }
   ESP_LOGI(TAG, "LSM6DS3 找到 (WHO_AM_I=0x%02X)", who);
 
-  ESP_ERROR_CHECK(lsm6ds3_configure(s_lsm6ds3)); // 复位 + 配置 ODR/量程
-  ESP_LOGI(TAG, "LSM6DS3 配置完成（加速 ±2g/104Hz，陀螺 ±245dps/104Hz）");
+  ESP_LOGI(TAG, "LSM6DS3 SPI 初始化完成，等待 FIFO 任务完成最终配置");
 }
 
 static void lcd_init(void) {
@@ -390,6 +389,8 @@ static void usb_serial_jtag_task(void *pvParameters) {
 #define FIFO_WORDS_PER_FRAME 6u /* G_X G_Y G_Z A_X A_Y A_Z */
 #endif
 
+#define FIFO_TASK_BURST_FRAMES 10u
+
 static void lsm6ds3_fifo(void *pvParameters) {
   ESP_LOGI(TAG, "LSM6DS3 FIFO task started on core %d", xPortGetCoreID());
 
@@ -399,51 +400,36 @@ static void lsm6ds3_fifo(void *pvParameters) {
     return;
   }
 
-  // 1) 传感器量程/采样率：加速度 ±2g/104Hz，陀螺仪 ±245dps/104Hz
-  lsm6ds3_config_t cfg;
-  lsm6ds3_config_defaults(&cfg);
-  cfg.accel_enabled = true;
-  cfg.gyro_enabled = true;
-  cfg.accel_odr_hz = 104;
-  cfg.gyro_odr_hz = 104;
-  cfg.accel_range_g = 2;
-  cfg.gyro_range_dps = 245;
+  // 一键完成传感器、FIFO 和 INT1.FTH 配置；GPIO/ISR 仍由应用层负责。
+  lsm6ds3_fifo_start_config_t start_cfg;
+  memset(&start_cfg, 0, sizeof(start_cfg));
+  lsm6ds3_config_defaults(&start_cfg.sensor);
+  start_cfg.sensor.gyro_enabled = (LSM6DS3_FIFO_ACCEL_ONLY == 0);
+  start_cfg.gyro_decimation = LSM6DS3_FIFO_DEC_1;
+  start_cfg.accel_decimation = LSM6DS3_FIFO_DEC_1;
+  start_cfg.watermark_frames = 50u;
+  start_cfg.fifo_odr_hz = 100u;
+  start_cfg.fifo_mode = LSM6DS3_FIFO_MODE_CONTINUOUS;
 
-  esp_err_t ret = lsm6ds3_configure_custom(s_lsm6ds3, &cfg);
+  esp_err_t ret = lsm6ds3_fifo_start(s_lsm6ds3, &start_cfg);
   if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "LSM6DS3 configure failed: %s", esp_err_to_name(ret));
-    vTaskDelete(NULL);
-    return;
-  }
-
-  // 2) FIFO：陀螺仪/加速度都写、decimation=1（每样本都存）、
-  //    水位 = 50 组完整帧、FIFO 参考采样率 100Hz、连续模式
-  lsm6ds3_fifo_config_t fc;
-  memset(&fc, 0, sizeof(fc));
-  fc.gyro_in_fifo = (LSM6DS3_FIFO_ACCEL_ONLY == 0);
-  fc.gyro_decimation = LSM6DS3_FIFO_DEC_1;
-  fc.accel_in_fifo = true;
-  fc.accel_decimation = LSM6DS3_FIFO_DEC_1;
-  fc.threshold = FIFO_WORDS_PER_FRAME * 50u; // 水位：50 组
-  fc.odr_hz = 100; // 内部/参考采样率（与传感器 104Hz 接近）
-  fc.mode = LSM6DS3_FIFO_MODE_CONTINUOUS; // 满了覆盖旧数据
-  ret = lsm6ds3_fifo_configure(s_lsm6ds3, &fc);
-  if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "FIFO configure failed: %s", esp_err_to_name(ret));
+    ESP_LOGE(TAG, "FIFO start failed: %s", esp_err_to_name(ret));
     vTaskDelete(NULL);
     return;
   }
   ESP_LOGI(TAG, "FIFO 已开启 (仅加速度=%d) 每帧=%u字 水位=%u字",
            (int)LSM6DS3_FIFO_ACCEL_ONLY, (unsigned)FIFO_WORDS_PER_FRAME,
-           (unsigned)fc.threshold);
+           (unsigned)(FIFO_WORDS_PER_FRAME * 50u));
 
-  ret = lsm6ds3_reg_modify(s_lsm6ds3, LSM6DS3_REG_INT1_CTRL,
-                           LSM6DS3_INT_CTRL_FTH, LSM6DS3_INT_CTRL_FTH);
-  if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "FIFO INT1 route failed: %s", esp_err_to_name(ret));
-    vTaskDelete(NULL);
-    return;
-  }
+  lsm6ds3_fifo_config_t fc;
+  memset(&fc, 0, sizeof(fc));
+  fc.gyro_in_fifo = start_cfg.sensor.gyro_enabled;
+  fc.gyro_decimation = start_cfg.gyro_decimation;
+  fc.accel_in_fifo = start_cfg.sensor.accel_enabled;
+  fc.accel_decimation = start_cfg.accel_decimation;
+  fc.threshold = (uint16_t)(FIFO_WORDS_PER_FRAME * start_cfg.watermark_frames);
+  fc.odr_hz = start_cfg.fifo_odr_hz;
+  fc.mode = start_cfg.fifo_mode;
 
   uint32_t frame_count = 0;
   uint32_t fifo_overflow_count = 0; // FIFO 溢出标志
@@ -489,35 +475,43 @@ static void lsm6ds3_fifo(void *pvParameters) {
     if (frames == 0) {
       continue;
     }
-    // 每次最多处理 50 组，避免长时间占用与 LCD 共享的 SPI 总线
-    if (frames > 50u)
-      frames = 50u;
+    // 每次只处理有限数量，避免长时间占用与 LCD 共享的 SPI 总线。
+    uint16_t remaining_frames = frames;
+    while (remaining_frames > 0u) {
+      uint16_t burst_frames = remaining_frames;
+      if (burst_frames > FIFO_TASK_BURST_FRAMES)
+        burst_frames = FIFO_TASK_BURST_FRAMES;
 
-    // 5) 逐组读出一个完整帧并解析
-    for (uint16_t f = 0; f < frames; ++f) {
-      int16_t w[FIFO_WORDS_PER_FRAME];
-      ret = lsm6ds3_fifo_read_block(s_lsm6ds3, w, FIFO_WORDS_PER_FRAME);
+      // 以有限大小 burst 批量读取，避免每帧单独占用一次 SPI 事务。
+      int16_t w[FIFO_TASK_BURST_FRAMES * FIFO_WORDS_PER_FRAME];
+      ret = lsm6ds3_fifo_read_frames(s_lsm6ds3, w, FIFO_WORDS_PER_FRAME,
+                                     burst_frames);
       if (ret != ESP_OK) {
         ESP_LOGE(TAG, "FIFO read failed: %s", esp_err_to_name(ret));
         break;
       }
-      frame_count++;
+
+      for (uint16_t f = 0; f < burst_frames; ++f) {
+        int16_t *frame = &w[f * FIFO_WORDS_PER_FRAME];
+        frame_count++;
 
 #if LSM6DS3_FIFO_ACCEL_ONLY
       // ±2g 满量程灵敏度 = 0.061 mg/LSB = 0.000061 g/LSB
       if ((frame_count % 100u) == 0u) {
-        ESP_LOGI(TAG, "FIFO #%lu A raw(%d %d %d)", (unsigned long)frame_count,
-                 w[0], w[1], w[2]);
+          ESP_LOGI(TAG, "FIFO #%lu A raw(%d %d %d)", (unsigned long)frame_count,
+                   frame[0], frame[1], frame[2]);
       }
 #else
       // 陀螺 ±245dps：8.75 mdps/LSB = 0.00875 dps/LSB
       if ((frame_count % 100u) == 0u) {
-        ESP_LOGI(TAG, "FIFO #%lu G(%d %d %d) A(%d %d %d)",
-                 (unsigned long)frame_count, w[0], w[1], w[2], w[3], w[4],
-                 w[5]);
+          ESP_LOGI(TAG, "FIFO #%lu G(%d %d %d) A(%d %d %d)",
+                   (unsigned long)frame_count, frame[0], frame[1], frame[2],
+                   frame[3], frame[4], frame[5]);
       }
       /* FIFO 读取路径不能人为延时，否则会低于传感器写入速率。 */
 #endif
+      }
+      remaining_frames = (uint16_t)(remaining_frames - burst_frames);
     }
 
     if (ret == ESP_OK) {

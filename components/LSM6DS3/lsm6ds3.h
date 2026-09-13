@@ -86,6 +86,22 @@ typedef struct {
 } lsm6ds3_fifo_config_t;
 
 /**
+ * @brief 传感器 + FIFO 的一键启动配置。
+ *
+ * watermark_frames 要求 gyro/accel 均以相同 ODR 和 decimation 写入 FIFO，
+ * 这样 FIFO 中才能按固定帧排列。当前驱动支持的固定帧为每个传感器 3 个
+ * 16-bit word。
+ */
+typedef struct {
+    lsm6ds3_config_t sensor;
+    uint8_t gyro_decimation;
+    uint8_t accel_decimation;
+    uint16_t watermark_frames;
+    uint16_t fifo_odr_hz;
+    uint8_t fifo_mode;
+} lsm6ds3_fifo_start_config_t;
+
+/**
  * @brief 将 LSM6DS3 添加到一个已经初始化的 SPI Bus。
  *
  * 可以与 ILI9341 共用同一个 SPI Bus。
@@ -201,6 +217,18 @@ esp_err_t lsm6ds3_fifo_configure(
     const lsm6ds3_fifo_config_t *cfg
 );
 
+/** 用默认传感器/FIFO参数启动 FIFO，watermark_frames 为完整帧数量。 */
+esp_err_t lsm6ds3_fifo_start_default(
+    lsm6ds3_t *dev,
+    uint16_t watermark_frames
+);
+
+/** 配置传感器、FIFO，并将 FIFO watermark 路由到 INT1。 */
+esp_err_t lsm6ds3_fifo_start(
+    lsm6ds3_t *dev,
+    const lsm6ds3_fifo_start_config_t *cfg
+);
+
 /**
  * @brief 读取 FIFO 状态。
  *
@@ -220,6 +248,17 @@ esp_err_t lsm6ds3_fifo_read_block(
     lsm6ds3_t *dev,
     int16_t *buf,
     uint16_t words
+);
+
+/**
+ * 批量读取完整 FIFO 帧。内部按有限大小 SPI burst 分块，避免大栈缓冲。
+ * frame_words 当前应为 3（仅加速度/陀螺仪）或 6（两者）。
+ */
+esp_err_t lsm6ds3_fifo_read_frames(
+    lsm6ds3_t *dev,
+    int16_t *buf,
+    uint16_t frame_words,
+    uint16_t frames
 );
 
 /** 排空 FIFO 直到为空。 */

@@ -1,4 +1,4 @@
-#include "lsm6ds3.h"
+#include "lsm6ds3_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,19 +8,9 @@
 
 #include "lsm6ds3_reg.h"
 
-struct lsm6ds3_dev_t {
-  spi_device_handle_t spi;
+#define LSM6DS3_MAX_REG_READ_BYTES 128u
 
-  /* 配置后由量程换算出的灵敏度（浮点）。
-   * custom 标记 1 表示已经过 configure_custom() 写入，
-   * read_accel/read_gyro 按 *_mg_per_lsb / *_mdps_per_lsb 换算；
-   * 否则回退到默认灵敏度（±2g / ±245dps）。 */
-  bool custom;
-  float accel_mg_per_lsb;
-  float gyro_mdps_per_lsb;
-};
-
-static esp_err_t lsm6ds3_write_reg(lsm6ds3_t *dev, uint8_t reg, uint8_t value) {
+esp_err_t lsm6ds3_write_reg(lsm6ds3_t *dev, uint8_t reg, uint8_t value) {
   if (dev == NULL) {
     return ESP_ERR_INVALID_ARG;
   }
@@ -37,14 +27,14 @@ static esp_err_t lsm6ds3_write_reg(lsm6ds3_t *dev, uint8_t reg, uint8_t value) {
   return spi_device_transmit(dev->spi, &t);
 }
 
-static esp_err_t lsm6ds3_read_regs(lsm6ds3_t *dev, uint8_t reg, uint8_t *data,
-                                   size_t len) {
-  if (dev == NULL || data == NULL || len == 0 || len > 64) {
+esp_err_t lsm6ds3_read_regs(lsm6ds3_t *dev, uint8_t reg, uint8_t *data,
+                            size_t len) {
+  if (dev == NULL || data == NULL || len == 0 || len > LSM6DS3_MAX_REG_READ_BYTES) {
     return ESP_ERR_INVALID_ARG;
   }
 
-  uint8_t tx[65] = {0};
-  uint8_t rx[65] = {0};
+  uint8_t tx[LSM6DS3_MAX_REG_READ_BYTES + 1u] = {0};
+  uint8_t rx[LSM6DS3_MAX_REG_READ_BYTES + 1u] = {0};
 
   /*
    * bit7 = 1 表示读取
@@ -592,195 +582,6 @@ esp_err_t lsm6ds3_read_all(lsm6ds3_t *dev, lsm6ds3_frame_t *frame) {
   frame->accel.z = le_i16(&buf[12]);
 
   return ESP_OK;
-}
-/* ---- FIFO ---- */
-
-static esp_err_t map_fifo_odr(uint16_t hz, uint8_t *enc) {
-  switch (hz) {
-  case 10u:
-    *enc = LSM6DS3_ODR_FIFO_10HZ;
-    break;
-  case 25u:
-    *enc = LSM6DS3_ODR_FIFO_25HZ;
-    break;
-  case 50u:
-    *enc = LSM6DS3_ODR_FIFO_50HZ;
-    break;
-  case 100u:
-    *enc = LSM6DS3_ODR_FIFO_100HZ;
-    break;
-  case 200u:
-    *enc = LSM6DS3_ODR_FIFO_200HZ;
-    break;
-  case 400u:
-    *enc = LSM6DS3_ODR_FIFO_400HZ;
-    break;
-  case 800u:
-    *enc = LSM6DS3_ODR_FIFO_800HZ;
-    break;
-  default:
-    return ESP_ERR_INVALID_ARG;
-  }
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_configure(lsm6ds3_t *dev,
-                                 const lsm6ds3_fifo_config_t *cfg) {
-  if (dev == NULL || cfg == NULL) {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if (cfg->threshold > 4095u) {
-    return ESP_ERR_INVALID_ARG;
-  }
-  if ((cfg->gyro_in_fifo &&
-       (cfg->gyro_decimation < 1u || cfg->gyro_decimation > 7u)) ||
-      (cfg->accel_in_fifo &&
-       (cfg->accel_decimation < 1u || cfg->accel_decimation > 7u))) {
-    return ESP_ERR_INVALID_ARG;
-  }
-
-  uint8_t odr_enc = 0u;
-  esp_err_t ret = map_fifo_odr(cfg->odr_hz, &odr_enc);
-  if (ret != ESP_OK)
-    return ret;
-
-  /* 先切回 Bypass：清掉旧配置/残留数据，避免与新配置混帧。
-   * 若目标模式本身是 Bypass（关闭），则到此即可返回。 */
-  if (cfg->mode != LSM6DS3_FIFO_MODE_BYPASS) {
-    ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL5,
-                            LSM6DS3_FIFO_MODE_BYPASS);
-    if (ret != ESP_OK)
-      return ret;
-  }
-
-  /* FIFO_CTRL1/2：阈值（16bit，低 12 位有效） */
-  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL1,
-                          (uint8_t)(cfg->threshold & 0x00FFu));
-  if (ret != ESP_OK)
-    return ret;
-  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL2,
-                          (uint8_t)((cfg->threshold >> 8) & 0x000Fu));
-  if (ret != ESP_OK)
-    return ret;
-
-  /* FIFO_CTRL3：陀螺仪抽取比[6:4]，加速度抽取比[2:0] */
-  uint8_t ctrl3 = 0u;
-  if (cfg->gyro_in_fifo) {
-    ctrl3 |= (uint8_t)((cfg->gyro_decimation & 0x07u) << 3);
-  }
-  if (cfg->accel_in_fifo) {
-    ctrl3 |= (uint8_t)(cfg->accel_decimation & 0x07u);
-  }
-  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL3, ctrl3);
-  if (ret != ESP_OK)
-    return ret;
-
-  /* FIFO_CTRL4：本次范围不启用温度/外部数据，写 0 */
-  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL4, 0u);
-  if (ret != ESP_OK)
-    return ret;
-
-  /* FIFO_CTRL5：内部采样率 + 工作模式。
-   * 若目标是 Bypass，上面开头已写入，无需再写。 */
-  if (cfg->mode == LSM6DS3_FIFO_MODE_BYPASS) {
-    return ESP_OK;
-  }
-  return lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL5,
-                           (uint8_t)(odr_enc | (cfg->mode & 0x07u)));
-}
-
-esp_err_t lsm6ds3_fifo_status(lsm6ds3_t *dev, uint16_t *status) {
-  if (dev == NULL || status == NULL)
-    return ESP_ERR_INVALID_ARG;
-
-  uint8_t buf[2];
-  esp_err_t ret =
-      lsm6ds3_read_regs(dev, LSM6DS3_REG_FIFO_STATUS1, buf, sizeof(buf));
-  if (ret != ESP_OK)
-    return ret;
-
-  *status = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_level(lsm6ds3_t *dev, uint16_t *words) {
-  if (dev == NULL || words == NULL)
-    return ESP_ERR_INVALID_ARG;
-
-  uint16_t status = 0u;
-  esp_err_t ret = lsm6ds3_fifo_status(dev, &status);
-  if (ret != ESP_OK)
-    return ret;
-
-  uint8_t s1 =
-      (uint8_t)(status & LSM6DS3_FIFO_STATUS1_LEVEL_MASK); /* DIFF_FIFO[7:0] */
-  uint8_t s2 = (uint8_t)((status >> 8) &
-                         LSM6DS3_FIFO_STATUS2_LEVEL_MASK); /* DIFF_FIFO[11:8] */
-  *words = (uint16_t)(((uint16_t)s2 << 8) | s1);
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_read_word(lsm6ds3_t *dev, int16_t *word) {
-  if (dev == NULL || word == NULL)
-    return ESP_ERR_INVALID_ARG;
-
-  uint8_t buf[2];
-  esp_err_t ret =
-      lsm6ds3_read_regs(dev, LSM6DS3_REG_FIFO_DATA_OUT_L, buf, sizeof(buf));
-  if (ret != ESP_OK)
-    return ret;
-
-  *word = le_i16(buf);
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_read_block(lsm6ds3_t *dev, int16_t *buf,
-                                  uint16_t words) {
-  if (dev == NULL || buf == NULL)
-    return ESP_ERR_INVALID_ARG;
-
-  uint8_t raw[240];
-  if (words > 120) {
-    return ESP_ERR_INVALID_ARG;
-  }
-
-  esp_err_t ret =
-      lsm6ds3_read_regs(dev, LSM6DS3_REG_FIFO_DATA_OUT_L, raw, words * 2u);
-  if (ret != ESP_OK) {
-    return ret;
-  }
-
-  for (uint16_t i = 0u; i < words; ++i) {
-    buf[i] = (int16_t)((uint16_t)raw[i * 2] | ((uint16_t)raw[i * 2 + 1] << 8));
-  }
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_clear(lsm6ds3_t *dev) {
-  if (dev == NULL)
-    return ESP_ERR_INVALID_ARG;
-
-  uint16_t level = 0u;
-  esp_err_t ret = lsm6ds3_fifo_level(dev, &level);
-  if (ret != ESP_OK)
-    return ret;
-
-  int16_t dummy = 0;
-  while (level > 0u) {
-    ret = lsm6ds3_fifo_read_word(dev, &dummy);
-    if (ret != ESP_OK)
-      return ret;
-    --level;
-  }
-  return ESP_OK;
-}
-
-esp_err_t lsm6ds3_fifo_disable(lsm6ds3_t *dev) {
-  if (dev == NULL)
-    return ESP_ERR_INVALID_ARG;
-  /* Bypass 模式关闭 FIFO */
-  return lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL5,
-                           LSM6DS3_FIFO_MODE_BYPASS);
 }
 /* ---- 嵌入式功能：自由落体 / 唤醒 / 6D / 单双击 / 计步 ----
  *
