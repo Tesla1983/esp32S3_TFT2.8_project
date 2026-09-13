@@ -538,7 +538,7 @@ void app_main(void) {
       .mode = GPIO_MODE_INPUT,
       .pull_up_en = GPIO_PULLUP_DISABLE,
       .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_HIGH_LEVEL, //高电平触发中断
+      .intr_type = GPIO_INTR_HIGH_LEVEL, // 高电平触发中断
   };
   ESP_ERROR_CHECK(gpio_config(&int_cfg));
   esp_err_t isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
@@ -568,10 +568,7 @@ void app_main(void) {
 
 to do list
 
-1：写LVGL9的GUI界面，显示温湿度气压数据，显示wifi连接状态，显示LED灯带状态，显示W25Q128模块状态。
-2：测试led灯带的初始化和颜色设置功能，确保可以正确显示指定颜色，用来指示WiFi连接状态。
-3：在WiFi连接成功后，使用LED灯带显示绿色，表示连接成功；如果连接失败，则显示红色，表示连接失败。
-4: 把W25Q128模块代码移植过来使用逻辑分析仪测试，分析模块为什么坏掉。
-5：长期目标，写esp32_debug_mcp功能模块，进行AI调试，分析esp32的运行状态，进行AI调试。
+1：LVGL9.5.0的陀螺仪姿态仪GUI界面。
+
 
 */
