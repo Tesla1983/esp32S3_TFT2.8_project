@@ -1,5 +1,6 @@
 #include "WS2812_led.h"
 #include "bmp280.h"
+#include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
@@ -13,13 +14,14 @@
 #include "i2cdev.h"
 #include "led_strip.h"
 #include "lsm6ds3.h"
+#include "lsm6ds3_reg.h"
 #include "password.h"
 #include "wifi.h"
+#include <driver/usb_serial_jtag.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <driver/usb_serial_jtag.h>
 
 static const char *TAG = "MAIN";
 static const char *TAG1 = "USB_SERIAL_JTAG";
@@ -56,6 +58,17 @@ static const char *TAG1 = "USB_SERIAL_JTAG";
 
 static esp_lcd_panel_handle_t lcd_panel = NULL;
 static lsm6ds3_t *s_lsm6ds3 = NULL;
+static TaskHandle_t s_lsm6ds3_fifo_task = NULL;
+
+static void IRAM_ATTR lsm6ds3_int1_isr(void *arg) {
+  BaseType_t higher_priority_task_woken = pdFALSE;
+  if (s_lsm6ds3_fifo_task != NULL) {
+    vTaskNotifyGiveFromISR(s_lsm6ds3_fifo_task, &higher_priority_task_woken);
+  }
+  if (higher_priority_task_woken) {
+    portYIELD_FROM_ISR();
+  }
+}
 
 /**
  * @brief 诊断用：用指定 SPI Mode 临时添加设备并读 WHO_AM_I（不影响正式设备）
@@ -281,7 +294,7 @@ static void sensor_display_task(void *pvParameters) {
              s_bmp280_dev.id);
   }
 
- after_bmp280:
+after_bmp280:
 
   // ── 2. 初始化 AHT20（复用 BMP280 创建的 I2C 总线） ──
   s_aht20_dev.port = I2C_MASTER_NUM;
@@ -325,21 +338,6 @@ static void sensor_display_task(void *pvParameters) {
              "温度: %.1f℃  湿度: %.1f%%  气压: %.1f 千帕",
              wifi_get_rssi(), temperature, humidity, pressure);
 
-    // 读取 LSM6DS3 加速度/陀螺仪（复用 ILI9341 的 SPI 总线）
-    if (s_lsm6ds3 != NULL) {
-      lsm6ds3_accel_t accel;
-      lsm6ds3_gyro_t gyro;
-      esp_err_t ret_imu = lsm6ds3_read_accel(s_lsm6ds3, &accel);
-      lsm6ds3_read_gyro(s_lsm6ds3, &gyro);
-      if (ret_imu == ESP_OK) {
-        ESP_LOGI(TAG,
-                 "加速度: x=%.2f y=%.2f z=%.2f g | "
-                 "陀螺仪: x=%.1f y=%.1f z=%.1f dps",
-                 accel.x_g, accel.y_g, accel.z_g, gyro.x_dps, gyro.y_dps,
-                 gyro.z_dps);
-      }
-    }
-    // ili9341_fill_screen(colors[index].color);
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
@@ -352,7 +350,7 @@ static void usb_serial_jtag_task(void *pvParameters) {
       .rx_buffer_size = buffer_jtag_size,
       .tx_buffer_size = buffer_jtag_size,
   };
-     
+
   esp_err_t ret = usb_serial_jtag_driver_install(&usb_serial_jtag_config);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG1, "USB_SERIAL_JTAG driver install failed: %s",
@@ -377,25 +375,190 @@ static void usb_serial_jtag_task(void *pvParameters) {
   }
 }
 
+/*
+ * FIFO 测试开关：
+ *   1 = 仅加速度入 FIFO（每帧 3 字：A_X A_Y A_Z），最稳，建议先跑这个；
+ *   0 = 加速度+陀螺仪都入 FIFO（每帧 6 字），要求两者 ODR/decimation 相同，
+ *       按硬件顺序 G_X G_Y G_Z 后接 A_X A_Y A_Z 写入。
+ * 若改成 0 后 XYZ 错位/跳变，先用 1 确认单通道，再看 G/A 顺序假设。
+ */
+#define LSM6DS3_FIFO_ACCEL_ONLY 0
 
+#if LSM6DS3_FIFO_ACCEL_ONLY
+#define FIFO_WORDS_PER_FRAME 3u /* A_X A_Y A_Z */
+#else
+#define FIFO_WORDS_PER_FRAME 6u /* G_X G_Y G_Z A_X A_Y A_Z */
+#endif
+
+static void lsm6ds3_fifo(void *pvParameters) {
+  ESP_LOGI(TAG, "LSM6DS3 FIFO task started on core %d", xPortGetCoreID());
+
+  if (s_lsm6ds3 == NULL) {
+    ESP_LOGE(TAG, "LSM6DS3 未初始化，FIFO 任务退出");
+    vTaskDelete(NULL);
+    return;
+  }
+
+  // 1) 传感器量程/采样率：加速度 ±2g/104Hz，陀螺仪 ±245dps/104Hz
+  lsm6ds3_config_t cfg;
+  lsm6ds3_config_defaults(&cfg);
+  cfg.accel_enabled = true;
+  cfg.gyro_enabled = true;
+  cfg.accel_odr_hz = 104;
+  cfg.gyro_odr_hz = 104;
+  cfg.accel_range_g = 2;
+  cfg.gyro_range_dps = 245;
+
+  esp_err_t ret = lsm6ds3_configure_custom(s_lsm6ds3, &cfg);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "LSM6DS3 configure failed: %s", esp_err_to_name(ret));
+    vTaskDelete(NULL);
+    return;
+  }
+
+  // 2) FIFO：陀螺仪/加速度都写、decimation=1（每样本都存）、
+  //    水位 = 50 组完整帧、FIFO 参考采样率 100Hz、连续模式
+  lsm6ds3_fifo_config_t fc;
+  memset(&fc, 0, sizeof(fc));
+  fc.gyro_in_fifo = (LSM6DS3_FIFO_ACCEL_ONLY == 0);
+  fc.gyro_decimation = LSM6DS3_FIFO_DEC_1;
+  fc.accel_in_fifo = true;
+  fc.accel_decimation = LSM6DS3_FIFO_DEC_1;
+  fc.threshold = FIFO_WORDS_PER_FRAME * 50u; // 水位：50 组
+  fc.odr_hz = 100; // 内部/参考采样率（与传感器 104Hz 接近）
+  fc.mode = LSM6DS3_FIFO_MODE_CONTINUOUS; // 满了覆盖旧数据
+  ret = lsm6ds3_fifo_configure(s_lsm6ds3, &fc);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "FIFO configure failed: %s", esp_err_to_name(ret));
+    vTaskDelete(NULL);
+    return;
+  }
+  ESP_LOGI(TAG, "FIFO 已开启 (仅加速度=%d) 每帧=%u字 水位=%u字",
+           (int)LSM6DS3_FIFO_ACCEL_ONLY, (unsigned)FIFO_WORDS_PER_FRAME,
+           (unsigned)fc.threshold);
+
+  ret = lsm6ds3_reg_modify(s_lsm6ds3, LSM6DS3_REG_INT1_CTRL,
+                           LSM6DS3_INT_CTRL_FTH, LSM6DS3_INT_CTRL_FTH);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "FIFO INT1 route failed: %s", esp_err_to_name(ret));
+    vTaskDelete(NULL);
+    return;
+  }
+
+  uint32_t frame_count = 0;
+  uint32_t fifo_overflow_count = 0; // FIFO 溢出标志
+  while (1) {
+    ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(1000));
+  fifo_drain:
+    // 3) 读 FIFO 状态：检测水位/溢出/满
+    uint16_t status = 0;
+    ret = lsm6ds3_fifo_status(s_lsm6ds3, &status);
+    if (ret != ESP_OK) {
+      ESP_LOGE(TAG, "FIFO status failed: %s", esp_err_to_name(ret));
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
+    // 溢出说明读取太慢、连续模式已覆盖旧数据 → 重置重新开始
+    if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
+      fifo_overflow_count++;
+      ESP_LOGW(TAG, "FIFO 溢出，重新配置 FIFO, 累计溢出次数=%lu",
+               (unsigned long)fifo_overflow_count);
+      ret = lsm6ds3_fifo_configure(s_lsm6ds3, &fc);
+      if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "FIFO 重新配置失败: %s", esp_err_to_name(ret));
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(50));
+
+      continue;
+    }
+
+    // 4) 当前字数；只取“完整帧”，零头留在 FIFO 下次补上（避免错位）
+    uint16_t words = 0;
+    ret = lsm6ds3_fifo_level(s_lsm6ds3, &words);
+    if (ret != ESP_OK) {
+      ESP_LOGE(TAG, "FIFO level failed: %s", esp_err_to_name(ret));
+      vTaskDelay(pdMS_TO_TICKS(10));
+      continue;
+    }
+
+    uint16_t frames = (uint16_t)(words / FIFO_WORDS_PER_FRAME);
+    if (frames == 0) {
+      continue;
+    }
+    // 每次最多处理 10 组，避免长时间占用与 LCD 共享的 SPI 总线
+    if (frames > 10u)
+      frames = 10u;
+
+    // 5) 逐组读出一个完整帧并解析
+    for (uint16_t f = 0; f < frames; ++f) {
+      int16_t w[FIFO_WORDS_PER_FRAME];
+      ret = lsm6ds3_fifo_read_block(s_lsm6ds3, w, FIFO_WORDS_PER_FRAME);
+      if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "FIFO read failed: %s", esp_err_to_name(ret));
+        break;
+      }
+      frame_count++;
+
+#if LSM6DS3_FIFO_ACCEL_ONLY
+      // ±2g 满量程灵敏度 = 0.061 mg/LSB = 0.000061 g/LSB
+      if ((frame_count % 100u) == 0u) {
+        ESP_LOGI(TAG, "FIFO #%lu A raw(%d %d %d)", (unsigned long)frame_count,
+                 w[0], w[1], w[2]);
+      }
+#else
+      // 陀螺 ±245dps：8.75 mdps/LSB = 0.00875 dps/LSB
+      if ((frame_count % 100u) == 0u) {
+        ESP_LOGI(TAG, "FIFO #%lu G(%d %d %d) A(%d %d %d)",
+                 (unsigned long)frame_count, w[0], w[1], w[2], w[3], w[4],
+                 w[5]);
+      }
+      /* FIFO 读取路径不能人为延时，否则会低于传感器写入速率。 */
+#endif
+    }
+
+    if (ret == ESP_OK) {
+      goto fifo_drain;
+    }
+
+    // 下一轮等待 GPIO46 的 FIFO 水位通知。
+  }
+}
 
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
   lcd_init();
   lsm6ds3_init_and_check();
 
-  // 创建 WiFi 任务（固定到 PRO_CPU 核心0，优先级 4）
+  gpio_config_t int_cfg = {
+      .pin_bit_mask = 1ULL << PIN_LSM6DS3_INT1,
+      .mode = GPIO_MODE_INPUT,
+      .pull_up_en = GPIO_PULLUP_DISABLE,
+      .pull_down_en = GPIO_PULLDOWN_DISABLE,
+      .intr_type = GPIO_INTR_HIGH_LEVEL, //高电平触发中断
+  };
+  ESP_ERROR_CHECK(gpio_config(&int_cfg));
+  esp_err_t isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+  if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
+    ESP_ERROR_CHECK(isr_ret);
+  }
+  ESP_ERROR_CHECK(
+      gpio_isr_handler_add(PIN_LSM6DS3_INT1, lsm6ds3_int1_isr, NULL));
+
   xTaskCreatePinnedToCore(wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4,
                           NULL, PRO_CPU_NUM);
 
-  // 创建传感器+屏幕任务（固定到 APP_CPU 核心1，优先级 3）
-  // 优先级低于 WiFi 任务，但 WiFi 任务大部分时间处于挂起/等待状态，
-
   xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
                           SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
-  
-  xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task",
-                          4096, NULL, 2, NULL, APP_CPU_NUM);                        
+
+  xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task", 4096,
+                          NULL, 2, NULL, APP_CPU_NUM);
+
+  xTaskCreatePinnedToCore(lsm6ds3_fifo, "lsm6ds3_fifo", 4096, NULL, 5,
+                          &s_lsm6ds3_fifo_task, APP_CPU_NUM);
 
   // app_main 完成任务创建后退出，释放自身栈空间,多任务数字越大优先级越高。
   vTaskDelete(NULL);
