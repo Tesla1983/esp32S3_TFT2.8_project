@@ -448,7 +448,7 @@ static void lsm6ds3_fifo(void *pvParameters) {
   uint32_t frame_count = 0;
   uint32_t fifo_overflow_count = 0; // FIFO 溢出标志
   while (1) {
-    ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(1000));
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
   fifo_drain:
     // 3) 读 FIFO 状态：检测水位/溢出/满
     uint16_t status = 0;
@@ -489,9 +489,9 @@ static void lsm6ds3_fifo(void *pvParameters) {
     if (frames == 0) {
       continue;
     }
-    // 每次最多处理 10 组，避免长时间占用与 LCD 共享的 SPI 总线
-    if (frames > 10u)
-      frames = 10u;
+    // 每次最多处理 50 组，避免长时间占用与 LCD 共享的 SPI 总线
+    if (frames > 50u)
+      frames = 50u;
 
     // 5) 逐组读出一个完整帧并解析
     for (uint16_t f = 0; f < frames; ++f) {

@@ -757,9 +757,17 @@ esp_err_t lsm6ds3_fifo_read_block(
 {
     if (dev == NULL || buf == NULL) return ESP_ERR_INVALID_ARG;
 
+    uint8_t raw[240];
+    if (words > 120){
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t ret = lsm6ds3_read_regs(
+        dev, LSM6DS3_REG_FIFO_DATA_OUT_L, raw, words * 2u);
+    if (ret != ESP_OK) {return ret;}
+
     for (uint16_t i = 0u; i < words; ++i) {
-        esp_err_t ret = lsm6ds3_fifo_read_word(dev, &buf[i]);
-        if (ret != ESP_OK) return ret;
+        buf[i] = (int16_t)((uint16_t)raw[i * 2] | ((uint16_t)raw[i * 2 + 1] << 8));
     }
     return ESP_OK;
 }
