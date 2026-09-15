@@ -1,0 +1,20 @@
+CONFIG_LV_BUILD_DEMOS=y
+CONFIG_LV_USE_DEMO_WIDGETS=y
+CONFIG_LV_USE_DEMO_BENCHMARK=y
+CONFIG_LV_DEMO_BENCHMARK_ALIGNED_FONTS=y
+CONFIG_LV_USE_OBSERVER=y
+CONFIG_LV_USE_SYSMON=y
+CONFIG_LV_USE_PERF_MONITOR=y
+CONFIG_LV_USE_PERF_MONITOR_LOG_MODE=n
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_26=y
+# LVGL 内置 TLSF 池：lv_demo_benchmark 要求 >= 128kB（否则编译期报 #warning）
+CONFIG_LV_MEM_SIZE_KILOBYTES=128
+
+# The LVGL benchmark increases the application image beyond the default 1 MB
+# single-app partition. This project uses a 16 MB flash, so use the checked-in
+# custom partition table with a 4 MB factory application partition.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitionTable.csv"

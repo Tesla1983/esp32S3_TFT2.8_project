@@ -4,17 +4,19 @@
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
-#include "esp_lcd_ili9341.h"
-#include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_lvgl_port.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "i2cdev.h"
+#include "lcd.h"
+#include "lcd_test.h"
 #include "led_strip.h"
 #include "lsm6ds3.h"
 #include "lsm6ds3_reg.h"
+#include "lv_demo_benchmark.h"
+#include "lvgl.h"
 #include "password.h"
 #include "wifi.h"
 #include <driver/usb_serial_jtag.h>
@@ -34,16 +36,8 @@ static const char *TAG1 = "USB_SERIAL_JTAG";
 #define AHT20_ADDRRES 0x38
 #define BMP280_ADDRRES 0x77
 
-#define LCD_HOST SPI2_HOST
-#define LCD_CLK GPIO_NUM_12
-#define LCD_MOSI GPIO_NUM_11
-#define LCD_CS GPIO_NUM_10
-#define LCD_DC GPIO_NUM_14
-#define LCD_RST GPIO_NUM_13
-#define LCD_height 320
-#define LCD_width 240
-#define LCD_BUFFER_LINES 40
-
+// 屏幕相关引脚/时序/方向配置集中在 lcd.h（LCD_HOST / LCD_PIN_* / LCD_H_RES
+// ...） LSM6DS3 与屏幕共用 LCD_HOST(SPI2)，这里只保留其独有引脚。
 #define PIN_SCK GPIO_NUM_12
 #define PIN_MISO GPIO_NUM_8 // miso = 模块 SAO针脚
 #define PIN_MOSI GPIO_NUM_11
@@ -56,11 +50,23 @@ static const char *TAG1 = "USB_SERIAL_JTAG";
 #define WIFI_TASK_STACK_SIZE 4096
 #define SENSOR_TASK_STACK_SIZE 8192
 
-static esp_lcd_panel_handle_t lcd_panel = NULL;
-static lsm6ds3_t *s_lsm6ds3 = NULL;
+// --- 上电测试开关（0 = 跳过该步骤） ---
+/* 1 = 上电先跑 lcd_test_*（纯色 + 彩条，约 3 秒），顺带肉眼确认方向与颜色顺序。
+   注意：自检与 LVGL 共用 panel IO 的 on_color_trans_done 回调，
+   必须在 lvgl_benchmark_init()（内部调用 lvgl_port_add_disp）之前跑完。 */
+#define APP_LCD_SELF_TEST 1
+
+/* 1 = 跑 LVGL 官方 demos/benchmark：16 个场景、scene_time 合计约 71 秒，
+   实测约 1.5~2.5 分钟跑完；结束后屏幕停留在汇总表格。 */
+#define APP_RUN_LVGL_BENCHMARK 1
+
+#if APP_RUN_LVGL_BENCHMARK
+static lv_display_t *s_lvgl_display = NULL;
+#endif
+static lsm6ds3_t *s_lsm6ds3 __attribute__((unused)) = NULL;
 static TaskHandle_t s_lsm6ds3_fifo_task = NULL;
 
-static void IRAM_ATTR lsm6ds3_int1_isr(void *arg) {
+static void __attribute__((unused)) IRAM_ATTR lsm6ds3_int1_isr(void *arg) {
   BaseType_t higher_priority_task_woken = pdFALSE;
   if (s_lsm6ds3_fifo_task != NULL) {
     vTaskNotifyGiveFromISR(s_lsm6ds3_fifo_task, &higher_priority_task_woken);
@@ -75,7 +81,7 @@ static void IRAM_ATTR lsm6ds3_int1_isr(void *arg) {
  * @param mode 0 或 3
  * @return 读到的 WHO_AM_I 原始字节（失败返回 0xFF）
  */
-static uint8_t lsm6ds3_diag_read_who(int mode) {
+static uint8_t __attribute__((unused)) lsm6ds3_diag_read_who(int mode) {
   spi_device_interface_config_t cfg = {
       .clock_speed_hz = 10 * 1000 * 1000,
       .mode = mode,
@@ -107,80 +113,124 @@ static uint8_t lsm6ds3_diag_read_who(int mode) {
   return rx[1];
 }
 
-static void lsm6ds3_init_and_check(void) {
+// static void lsm6ds3_init_and_check(void) {
 
-  uint8_t who_m0 = lsm6ds3_diag_read_who(0);
-  uint8_t who_m3 = lsm6ds3_diag_read_who(3);
+//   uint8_t who_m0 = lsm6ds3_diag_read_who(0);
+//   uint8_t who_m3 = lsm6ds3_diag_read_who(3);
 
-  ESP_ERROR_CHECK(lsm6ds3_init(LCD_HOST, PIN_LSM6DS3_CS, &s_lsm6ds3));
+//   ESP_ERROR_CHECK(lsm6ds3_init(LCD_HOST, PIN_LSM6DS3_CS, &s_lsm6ds3));
 
-  uint8_t who = 0;
-  esp_err_t ret = lsm6ds3_read_who_am_i(s_lsm6ds3, &who);
+//   uint8_t who = 0;
+//   esp_err_t ret = lsm6ds3_read_who_am_i(s_lsm6ds3, &who);
 
-  ESP_LOGI(
-      TAG,
-      "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X",
-      ret, who, who_m0, who_m3);
+//   ESP_LOGI(
+//       TAG,
+//       "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X",
+//       ret, who, who_m0, who_m3);
 
-  if (ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
-    ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d ",
-             (int)PIN_LSM6DS3_CS, (int)PIN_SCK, (int)PIN_MOSI, (int)PIN_MISO);
-    ESP_LOGE(
-        TAG,
-        "若上面三个 WHO_AM_I 都是 0xFF：请用逻辑分析仪量 CS/SCLK/MOSI/MISO —— "
-        "CS 读时必须拉低，MISO 若恒高=传感器没响应(供电/SAO≠SDO/模块损坏)");
+//   if (ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
+//     ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d ",
+//              (int)PIN_LSM6DS3_CS, (int)PIN_SCK, (int)PIN_MOSI,
+//              (int)PIN_MISO);
+//     ESP_LOGE(
+//         TAG,
+//         "若上面三个 WHO_AM_I 都是 0xFF：请用逻辑分析仪量 CS/SCLK/MOSI/MISO ——
+//         " "CS 读时必须拉低，MISO
+//         若恒高=传感器没响应(供电/SAO≠SDO/模块损坏)");
+//     return;
+//   }
+//   ESP_LOGI(TAG, "LSM6DS3 找到 (WHO_AM_I=0x%02X)", who);
+
+//   ESP_LOGI(TAG, "LSM6DS3 SPI 初始化完成，等待 FIFO 任务完成最终配置");
+// }
+
+// 屏幕（SPI 总线 + esp_lcd_ili9341 面板）的初始化已迁移到 lcd.c / lcd.h。
+
+#if APP_RUN_LVGL_BENCHMARK
+
+static void lvgl_benchmark_end_cb(const lv_demo_benchmark_summary_t *summary) {
+  const int32_t scene_cnt =
+      (summary->valid_scene_cnt > 0) ? summary->valid_scene_cnt : 1;
+
+  /* 口径说明（与屏幕上汇总表格一致）：
+     summary->total_* 是“各场景平均值之和”，除以场景数才是全屏均值。 */
+  ESP_LOGI(TAG,
+           "LVGL benchmark finished: scenes=%d 均值 FPS=%d CPU=%d%% render=%d "
+           "ms flush=%d ms",
+           (int)summary->valid_scene_cnt,
+           (int)(summary->total_avg_fps / scene_cnt),
+           (int)(summary->total_avg_cpu / scene_cnt),
+           (int)(summary->total_avg_render_time / scene_cnt),
+           (int)(summary->total_avg_flush_time / scene_cnt));
+
+  for (int i = 0; i < summary->valid_scene_cnt; ++i) {
+    const lv_demo_benchmark_scene_dsc_t *scene = &summary->scenes[i];
+    /* scenes[i].*_avg 是各次采样的累加值，除以采样次数 n 才是该场景均值 */
+    const uint32_t n =
+        (scene->measurement_cnt > 0) ? scene->measurement_cnt : 1;
+    ESP_LOGI(TAG,
+             "LVGL scene[%d] %s: FPS=%lu CPU=%lu%% render=%lu ms flush=%lu ms "
+             "(n=%lu)",
+             i, scene->name, (unsigned long)(scene->fps_avg / n),
+             (unsigned long)(scene->cpu_avg_usage / n),
+             (unsigned long)(scene->render_avg_time / n),
+             (unsigned long)(scene->flush_avg_time / n), (unsigned long)n);
+  }
+
+  // The benchmark clears the active scene before invoking a custom end
+  // callback. Display the summary table so the LCD is not left blank.
+  lv_demo_benchmark_summary_display(summary);
+}
+
+static void lvgl_benchmark_init(void) {
+  const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+  ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
+
+  const lvgl_port_display_cfg_t display_cfg = {
+      .io_handle = lcd_get_io(),
+      .panel_handle = lcd_get_panel(),
+      // esp_lvgl_port 的 buffer_size 单位是“像素”（内部再乘颜色字节数），
+      // 并且必须与 lcd.c 里的 SPI max_transfer_sz 保持同一个分块大小。
+      .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_LINES,
+      .double_buffer = true,
+      .hres = LCD_H_RES,
+      .vres = LCD_V_RES,
+      .monochrome = false,
+      .color_format = LV_COLOR_FORMAT_RGB565,
+      .rotation =
+          {
+              .swap_xy = LCD_SWAP_XY,
+              .mirror_x = LCD_MIRROR_X,
+              .mirror_y = LCD_MIRROR_Y,
+          },
+      .flags =
+          {
+              .buff_dma = true,
+              .swap_bytes = true,
+          },
+  };
+
+  s_lvgl_display = lvgl_port_add_disp(&display_cfg);
+  assert(s_lvgl_display != NULL);
+
+  ESP_LOGI(TAG,
+           "LVGL benchmark 启动: %dx%d, swap_xy=%d, mirror_x=%d, mirror_y=%d, "
+           "draw_buf=%d px/块(%u B) x 2 缓冲, 共 16 个场景",
+           LCD_H_RES, LCD_V_RES, (int)LCD_SWAP_XY, (int)LCD_MIRROR_X,
+           (int)LCD_MIRROR_Y, (int)(LCD_H_RES * LCD_DRAW_BUFF_LINES),
+           (unsigned)(LCD_H_RES * LCD_DRAW_BUFF_LINES * sizeof(uint16_t)));
+
+  /* 超时故意不用 0：LVGL 任务刚启动时会偶发抢不到锁，那样会静默什么都跑不起来。 */
+  if (!lvgl_port_lock(1000)) {
+    ESP_LOGE(TAG, "LVGL benchmark: 等待 LVGL 锁超时，benchmark 未启动");
     return;
   }
-  ESP_LOGI(TAG, "LSM6DS3 找到 (WHO_AM_I=0x%02X)", who);
-
-  ESP_LOGI(TAG, "LSM6DS3 SPI 初始化完成，等待 FIFO 任务完成最终配置");
+  lv_demo_benchmark_set_end_cb(lvgl_benchmark_end_cb);
+  lv_demo_benchmark();
+  lvgl_port_unlock();
 }
 
-static void lcd_init(void) {
-
-  spi_bus_config_t bus_cfg = {
-      .mosi_io_num = LCD_MOSI,
-      .miso_io_num = PIN_MISO,
-      .sclk_io_num = LCD_CLK,
-      .quadwp_io_num = -1,
-      .quadhd_io_num = -1,
-      .max_transfer_sz = LCD_height * LCD_width * 2,
-  };
-  ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
-
-  esp_lcd_panel_io_handle_t io_handle = NULL;
-
-  esp_lcd_panel_io_spi_config_t io_config = {
-      .cs_gpio_num = LCD_CS,
-      .dc_gpio_num = LCD_DC,
-      .pclk_hz = 40 * 1000 * 1000,
-      .spi_mode = 0,
-      .trans_queue_depth = 10,
-      .lcd_cmd_bits = 8,
-      .lcd_param_bits = 8,
-      .on_color_trans_done = NULL,
-      .user_ctx = NULL,
-      .flags.dc_high_on_cmd = 1,
-      .flags.dc_low_on_data = 1,
-  };
-  ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_HOST, &io_config, &io_handle));
-
-  esp_lcd_panel_dev_config_t panel_config = {
-      .reset_gpio_num = LCD_RST,
-      .rgb_ele_order = COLOR_RGB_ELEMENT_ORDER_RGB,
-      .bits_per_pixel = 16,
-      .vendor_config = NULL,
-  };
-  ESP_ERROR_CHECK(
-      esp_lcd_new_panel_ili9341(io_handle, &panel_config, &lcd_panel));
-  ESP_ERROR_CHECK(esp_lcd_panel_reset(lcd_panel));
-  ESP_ERROR_CHECK(esp_lcd_panel_init(lcd_panel));
-
-  ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(lcd_panel, false));
-  ESP_ERROR_CHECK(esp_lcd_panel_mirror(lcd_panel, false, false));
-  ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(lcd_panel, true));
-  ESP_LOGI(TAG, "ILI9341 初始化成功！");
-}
+#endif /* APP_RUN_LVGL_BENCHMARK */
 
 // i2cdev 设备描述符（全局，供两个传感器共用 I2C 总线）
 static i2c_dev_t s_aht20_dev = {0};
@@ -391,156 +441,168 @@ static void usb_serial_jtag_task(void *pvParameters) {
 
 #define FIFO_TASK_BURST_FRAMES 10u
 
-static void lsm6ds3_fifo(void *pvParameters) {
-  ESP_LOGI(TAG, "LSM6DS3 FIFO task started on core %d", xPortGetCoreID());
+// static void lsm6ds3_fifo(void *pvParameters) {
+//   ESP_LOGI(TAG, "LSM6DS3 FIFO task started on core %d", xPortGetCoreID());
 
-  if (s_lsm6ds3 == NULL) {
-    ESP_LOGE(TAG, "LSM6DS3 未初始化，FIFO 任务退出");
-    vTaskDelete(NULL);
-    return;
-  }
+//   if (s_lsm6ds3 == NULL) {
+//     ESP_LOGE(TAG, "LSM6DS3 未初始化，FIFO 任务退出");
+//     vTaskDelete(NULL);
+//     return;
+//   }
 
-  // 一键完成传感器、FIFO 和 INT1.FTH 配置；GPIO/ISR 仍由应用层负责。
-  lsm6ds3_fifo_start_config_t start_cfg;
-  memset(&start_cfg, 0, sizeof(start_cfg));
-  lsm6ds3_config_defaults(&start_cfg.sensor);
-  start_cfg.sensor.gyro_enabled = (LSM6DS3_FIFO_ACCEL_ONLY == 0);
-  start_cfg.gyro_decimation = LSM6DS3_FIFO_DEC_1;
-  start_cfg.accel_decimation = LSM6DS3_FIFO_DEC_1;
-  start_cfg.watermark_frames = 50u;
-  start_cfg.fifo_odr_hz = 100u;
-  start_cfg.fifo_mode = LSM6DS3_FIFO_MODE_CONTINUOUS;
+//   // 一键完成传感器、FIFO 和 INT1.FTH 配置；GPIO/ISR 仍由应用层负责。
+//   lsm6ds3_fifo_start_config_t start_cfg;
+//   memset(&start_cfg, 0, sizeof(start_cfg));
+//   lsm6ds3_config_defaults(&start_cfg.sensor);
+//   start_cfg.sensor.gyro_enabled = (LSM6DS3_FIFO_ACCEL_ONLY == 0);
+//   start_cfg.gyro_decimation = LSM6DS3_FIFO_DEC_1;
+//   start_cfg.accel_decimation = LSM6DS3_FIFO_DEC_1;
+//   start_cfg.watermark_frames = 50u;
+//   start_cfg.fifo_odr_hz = 100u;
+//   start_cfg.fifo_mode = LSM6DS3_FIFO_MODE_CONTINUOUS;
 
-  esp_err_t ret = lsm6ds3_fifo_start(s_lsm6ds3, &start_cfg);
-  if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "FIFO start failed: %s", esp_err_to_name(ret));
-    vTaskDelete(NULL);
-    return;
-  }
-  ESP_LOGI(TAG, "FIFO 已开启 (仅加速度=%d) 每帧=%u字 水位=%u字",
-           (int)LSM6DS3_FIFO_ACCEL_ONLY, (unsigned)FIFO_WORDS_PER_FRAME,
-           (unsigned)(FIFO_WORDS_PER_FRAME * 50u));
+//   esp_err_t ret = lsm6ds3_fifo_start(s_lsm6ds3, &start_cfg);
+//   if (ret != ESP_OK) {
+//     ESP_LOGE(TAG, "FIFO start failed: %s", esp_err_to_name(ret));
+//     vTaskDelete(NULL);
+//     return;
+//   }
+//   ESP_LOGI(TAG, "FIFO 已开启 (仅加速度=%d) 每帧=%u字 水位=%u字",
+//            (int)LSM6DS3_FIFO_ACCEL_ONLY, (unsigned)FIFO_WORDS_PER_FRAME,
+//            (unsigned)(FIFO_WORDS_PER_FRAME * 50u));
 
-  lsm6ds3_fifo_config_t fc;
-  memset(&fc, 0, sizeof(fc));
-  fc.gyro_in_fifo = start_cfg.sensor.gyro_enabled;
-  fc.gyro_decimation = start_cfg.gyro_decimation;
-  fc.accel_in_fifo = start_cfg.sensor.accel_enabled;
-  fc.accel_decimation = start_cfg.accel_decimation;
-  fc.threshold = (uint16_t)(FIFO_WORDS_PER_FRAME * start_cfg.watermark_frames);
-  fc.odr_hz = start_cfg.fifo_odr_hz;
-  fc.mode = start_cfg.fifo_mode;
+//   lsm6ds3_fifo_config_t fc;
+//   memset(&fc, 0, sizeof(fc));
+//   fc.gyro_in_fifo = start_cfg.sensor.gyro_enabled;
+//   fc.gyro_decimation = start_cfg.gyro_decimation;
+//   fc.accel_in_fifo = start_cfg.sensor.accel_enabled;
+//   fc.accel_decimation = start_cfg.accel_decimation;
+//   fc.threshold = (uint16_t)(FIFO_WORDS_PER_FRAME *
+//   start_cfg.watermark_frames); fc.odr_hz = start_cfg.fifo_odr_hz; fc.mode =
+//   start_cfg.fifo_mode;
 
-  uint32_t frame_count = 0;
-  uint32_t fifo_overflow_count = 0; // FIFO 溢出标志
-  while (1) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
-  fifo_drain:
-    // 3) 读 FIFO 状态：检测水位/溢出/满
-    uint16_t status = 0;
-    ret = lsm6ds3_fifo_status(s_lsm6ds3, &status);
-    if (ret != ESP_OK) {
-      ESP_LOGE(TAG, "FIFO status failed: %s", esp_err_to_name(ret));
-      vTaskDelay(pdMS_TO_TICKS(100));
-      continue;
-    }
-    uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
-    // 溢出说明读取太慢、连续模式已覆盖旧数据 → 重置重新开始
-    if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
-      fifo_overflow_count++;
-      ESP_LOGW(TAG, "FIFO 溢出，重新配置 FIFO, 累计溢出次数=%lu",
-               (unsigned long)fifo_overflow_count);
-      ret = lsm6ds3_fifo_configure(s_lsm6ds3, &fc);
-      if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "FIFO 重新配置失败: %s", esp_err_to_name(ret));
-        vTaskDelay(pdMS_TO_TICKS(100));
-        continue;
-      }
+//   uint32_t frame_count = 0;
+//   uint32_t fifo_overflow_count = 0; // FIFO 溢出标志
+//   while (1) {
+//     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+//   fifo_drain:
+//     // 3) 读 FIFO 状态：检测水位/溢出/满
+//     uint16_t status = 0;
+//     ret = lsm6ds3_fifo_status(s_lsm6ds3, &status);
+//     if (ret != ESP_OK) {
+//       ESP_LOGE(TAG, "FIFO status failed: %s", esp_err_to_name(ret));
+//       vTaskDelay(pdMS_TO_TICKS(100));
+//       continue;
+//     }
+//     uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
+//     // 溢出说明读取太慢、连续模式已覆盖旧数据 → 重置重新开始
+//     if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
+//       fifo_overflow_count++;
+//       ESP_LOGW(TAG, "FIFO 溢出，重新配置 FIFO, 累计溢出次数=%lu",
+//                (unsigned long)fifo_overflow_count);
+//       ret = lsm6ds3_fifo_configure(s_lsm6ds3, &fc);
+//       if (ret != ESP_OK) {
+//         ESP_LOGE(TAG, "FIFO 重新配置失败: %s", esp_err_to_name(ret));
+//         vTaskDelay(pdMS_TO_TICKS(100));
+//         continue;
+//       }
 
-      vTaskDelay(pdMS_TO_TICKS(50));
+//       vTaskDelay(pdMS_TO_TICKS(50));
 
-      continue;
-    }
+//       continue;
+//     }
 
-    // 4) 当前字数；只取“完整帧”，零头留在 FIFO 下次补上（避免错位）
-    uint16_t words = 0;
-    ret = lsm6ds3_fifo_level(s_lsm6ds3, &words);
-    if (ret != ESP_OK) {
-      ESP_LOGE(TAG, "FIFO level failed: %s", esp_err_to_name(ret));
-      vTaskDelay(pdMS_TO_TICKS(10));
-      continue;
-    }
+//     // 4) 当前字数；只取“完整帧”，零头留在 FIFO 下次补上（避免错位）
+//     uint16_t words = 0;
+//     ret = lsm6ds3_fifo_level(s_lsm6ds3, &words);
+//     if (ret != ESP_OK) {
+//       ESP_LOGE(TAG, "FIFO level failed: %s", esp_err_to_name(ret));
+//       vTaskDelay(pdMS_TO_TICKS(10));
+//       continue;
+//     }
 
-    uint16_t frames = (uint16_t)(words / FIFO_WORDS_PER_FRAME);
-    if (frames == 0) {
-      continue;
-    }
-    // 每次只处理有限数量，避免长时间占用与 LCD 共享的 SPI 总线。
-    uint16_t remaining_frames = frames;
-    while (remaining_frames > 0u) {
-      uint16_t burst_frames = remaining_frames;
-      if (burst_frames > FIFO_TASK_BURST_FRAMES)
-        burst_frames = FIFO_TASK_BURST_FRAMES;
+//     uint16_t frames = (uint16_t)(words / FIFO_WORDS_PER_FRAME);
+//     if (frames == 0) {
+//       continue;
+//     }
+//     // 每次只处理有限数量，避免长时间占用与 LCD 共享的 SPI 总线。
+//     uint16_t remaining_frames = frames;
+//     while (remaining_frames > 0u) {
+//       uint16_t burst_frames = remaining_frames;
+//       if (burst_frames > FIFO_TASK_BURST_FRAMES)
+//         burst_frames = FIFO_TASK_BURST_FRAMES;
 
-      // 以有限大小 burst 批量读取，避免每帧单独占用一次 SPI 事务。
-      int16_t w[FIFO_TASK_BURST_FRAMES * FIFO_WORDS_PER_FRAME];
-      ret = lsm6ds3_fifo_read_frames(s_lsm6ds3, w, FIFO_WORDS_PER_FRAME,
-                                     burst_frames);
-      if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "FIFO read failed: %s", esp_err_to_name(ret));
-        break;
-      }
+//       // 以有限大小 burst 批量读取，避免每帧单独占用一次 SPI 事务。
+//       int16_t w[FIFO_TASK_BURST_FRAMES * FIFO_WORDS_PER_FRAME];
+//       ret = lsm6ds3_fifo_read_frames(s_lsm6ds3, w, FIFO_WORDS_PER_FRAME,
+//                                      burst_frames);
+//       if (ret != ESP_OK) {
+//         ESP_LOGE(TAG, "FIFO read failed: %s", esp_err_to_name(ret));
+//         break;
+//       }
 
-      for (uint16_t f = 0; f < burst_frames; ++f) {
-        int16_t *frame = &w[f * FIFO_WORDS_PER_FRAME];
-        frame_count++;
+//       for (uint16_t f = 0; f < burst_frames; ++f) {
+//         int16_t *frame = &w[f * FIFO_WORDS_PER_FRAME];
+//         frame_count++;
 
-#if LSM6DS3_FIFO_ACCEL_ONLY
-      // ±2g 满量程灵敏度 = 0.061 mg/LSB = 0.000061 g/LSB
-      if ((frame_count % 100u) == 0u) {
-          ESP_LOGI(TAG, "FIFO #%lu A raw(%d %d %d)", (unsigned long)frame_count,
-                   frame[0], frame[1], frame[2]);
-      }
-#else
-      // 陀螺 ±245dps：8.75 mdps/LSB = 0.00875 dps/LSB
-      if ((frame_count % 100u) == 0u) {
-          ESP_LOGI(TAG, "FIFO #%lu G(%d %d %d) A(%d %d %d)",
-                   (unsigned long)frame_count, frame[0], frame[1], frame[2],
-                   frame[3], frame[4], frame[5]);
-      }
-      /* FIFO 读取路径不能人为延时，否则会低于传感器写入速率。 */
-#endif
-      }
-      remaining_frames = (uint16_t)(remaining_frames - burst_frames);
-    }
+// #if LSM6DS3_FIFO_ACCEL_ONLY
+//       // ±2g 满量程灵敏度 = 0.061 mg/LSB = 0.000061 g/LSB
+//       if ((frame_count % 100u) == 0u) {
+//           ESP_LOGI(TAG, "FIFO #%lu A raw(%d %d %d)", (unsigned
+//           long)frame_count,
+//                    frame[0], frame[1], frame[2]);
+//       }
+// #else
+//       // 陀螺 ±245dps：8.75 mdps/LSB = 0.00875 dps/LSB
+//       if ((frame_count % 100u) == 0u) {
+//           ESP_LOGI(TAG, "FIFO #%lu G(%d %d %d) A(%d %d %d)",
+//                    (unsigned long)frame_count, frame[0], frame[1], frame[2],
+//                    frame[3], frame[4], frame[5]);
+//       }
+//       /* FIFO 读取路径不能人为延时，否则会低于传感器写入速率。 */
+// #endif
+//       }
+//       remaining_frames = (uint16_t)(remaining_frames - burst_frames);
+//     }
 
-    if (ret == ESP_OK) {
-      goto fifo_drain;
-    }
+//     if (ret == ESP_OK) {
+//       goto fifo_drain;
+//     }
 
-    // 下一轮等待 GPIO46 的 FIFO 水位通知。
-  }
-}
+//     // 下一轮等待 GPIO46 的 FIFO 水位通知。
+//   }
+// }
 
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
-  lcd_init();
-  lsm6ds3_init_and_check();
+  // ── 屏幕：esp_lcd_ili9341 (^2.1.0) 初始化 + 官方 test_apps 同款自检 ──
+  ESP_ERROR_CHECK(lcd_init());
+#if APP_LCD_SELF_TEST
+  // 先跑纯色（校验颜色顺序），再用彩条测试收尾，屏幕最终停留在彩条画面。
+  ESP_ERROR_CHECK(lcd_test_solid_colors());
+  ESP_ERROR_CHECK(lcd_test_color_bars());
+#endif
 
-  gpio_config_t int_cfg = {
-      .pin_bit_mask = 1ULL << PIN_LSM6DS3_INT1,
-      .mode = GPIO_MODE_INPUT,
-      .pull_up_en = GPIO_PULLUP_DISABLE,
-      .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_HIGH_LEVEL, // 高电平触发中断
-  };
-  ESP_ERROR_CHECK(gpio_config(&int_cfg));
-  esp_err_t isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
-  if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
-    ESP_ERROR_CHECK(isr_ret);
-  }
-  ESP_ERROR_CHECK(
-      gpio_isr_handler_add(PIN_LSM6DS3_INT1, lsm6ds3_int1_isr, NULL));
+#if APP_RUN_LVGL_BENCHMARK
+  // 顺序要求：lcd_test_* 注册的 on_color_trans_done 会被 lvgl_port_add_disp
+  // 覆盖，所以自检必须在 LVGL 接管 panel IO 之前跑完，之后也不能再调 lcd_test_*。
+  lvgl_benchmark_init();
+#endif
+  // lsm6ds3_init_and_check();
+  // gpio_config_t int_cfg = {
+  //     .pin_bit_mask = 1ULL << PIN_LSM6DS3_INT1,
+  //     .mode = GPIO_MODE_INPUT,
+  //     .pull_up_en = GPIO_PULLUP_DISABLE,
+  //     .pull_down_en = GPIO_PULLDOWN_DISABLE,
+  //     .intr_type = GPIO_INTR_HIGH_LEVEL, // 高电平触发中断
+  // };
+  // ESP_ERROR_CHECK(gpio_config(&int_cfg));
+  // esp_err_t isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+  // if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
+  //   ESP_ERROR_CHECK(isr_ret);
+  // }
+  // ESP_ERROR_CHECK(
+  //     gpio_isr_handler_add(PIN_LSM6DS3_INT1, lsm6ds3_int1_isr, NULL));
 
   xTaskCreatePinnedToCore(wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4,
                           NULL, PRO_CPU_NUM);
@@ -551,8 +613,8 @@ void app_main(void) {
   xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task", 4096,
                           NULL, 2, NULL, APP_CPU_NUM);
 
-  xTaskCreatePinnedToCore(lsm6ds3_fifo, "lsm6ds3_fifo", 4096, NULL, 5,
-                          &s_lsm6ds3_fifo_task, APP_CPU_NUM);
+  // xTaskCreatePinnedToCore(lsm6ds3_fifo, "lsm6ds3_fifo", 4096, NULL, 5,
+  //                         &s_lsm6ds3_fifo_task, APP_CPU_NUM);
 
   // app_main 完成任务创建后退出，释放自身栈空间,多任务数字越大优先级越高。
   vTaskDelete(NULL);
