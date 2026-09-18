@@ -1,5 +1,6 @@
 #include "lsm6ds3_internal.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -244,6 +245,23 @@ esp_err_t lsm6ds3_read_gyro_raw(lsm6ds3_t *dev, lsm6ds3_raw_xyz_t *raw) {
   return ESP_OK;
 }
 
+esp_err_t lsm6ds3_accel_from_raw(lsm6ds3_t *dev, const lsm6ds3_raw_xyz_t *raw,
+                                 lsm6ds3_accel_t *accel) {
+  if (dev == NULL || raw == NULL || accel == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  /* 灵敏度：未走 configure_custom 时按默认 ±2g 的 0.061 mg/LSB 换算；
+   * 否则使用 configure_custom 时按量程存入的 accel_mg_per_lsb。 */
+  const float mg_per_lsb = (dev->custom) ? dev->accel_mg_per_lsb : 0.061f;
+
+  accel->x_g = raw->x * (mg_per_lsb / 1000.0f);
+  accel->y_g = raw->y * (mg_per_lsb / 1000.0f);
+  accel->z_g = raw->z * (mg_per_lsb / 1000.0f);
+
+  return ESP_OK;
+}
+
 esp_err_t lsm6ds3_read_accel(lsm6ds3_t *dev, lsm6ds3_accel_t *accel) {
   if (accel == NULL) {
     return ESP_ERR_INVALID_ARG;
@@ -257,13 +275,22 @@ esp_err_t lsm6ds3_read_accel(lsm6ds3_t *dev, lsm6ds3_accel_t *accel) {
     return ret;
   }
 
-  /* 灵敏度：未走 configure_custom 时按默认 ±2g 的 0.061 mg/LSB 换算；
-   * 否则使用 configure_custom 时按量程存入的 accel_mg_per_lsb。 */
-  const float mg_per_lsb = (dev->custom) ? dev->accel_mg_per_lsb : 0.061f;
+  return lsm6ds3_accel_from_raw(dev, &raw, accel);
+}
 
-  accel->x_g = raw.x * (mg_per_lsb / 1000.0f);
-  accel->y_g = raw.y * (mg_per_lsb / 1000.0f);
-  accel->z_g = raw.z * (mg_per_lsb / 1000.0f);
+esp_err_t lsm6ds3_gyro_from_raw(lsm6ds3_t *dev, const lsm6ds3_raw_xyz_t *raw,
+                                lsm6ds3_gyro_t *gyro) {
+  if (dev == NULL || raw == NULL || gyro == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  /* 灵敏度：未走 configure_custom 时按默认 ±245dps 的 8.75 mdps/LSB 换算；
+   * 否则使用 configure_custom 时按量程存入的 gyro_mdps_per_lsb。 */
+  const float mdps_per_lsb = (dev->custom) ? dev->gyro_mdps_per_lsb : 8.75f;
+
+  gyro->x_dps = raw->x * (mdps_per_lsb / 1000.0f);
+  gyro->y_dps = raw->y * (mdps_per_lsb / 1000.0f);
+  gyro->z_dps = raw->z * (mdps_per_lsb / 1000.0f);
 
   return ESP_OK;
 }
@@ -281,15 +308,7 @@ esp_err_t lsm6ds3_read_gyro(lsm6ds3_t *dev, lsm6ds3_gyro_t *gyro) {
     return ret;
   }
 
-  /* 灵敏度：未走 configure_custom 时按默认 ±245dps 的 8.75 mdps/LSB 换算；
-   * 否则使用 configure_custom 时按量程存入的 gyro_mdps_per_lsb。 */
-  const float mdps_per_lsb = (dev->custom) ? dev->gyro_mdps_per_lsb : 8.75f;
-
-  gyro->x_dps = raw.x * (mdps_per_lsb / 1000.0f);
-  gyro->y_dps = raw.y * (mdps_per_lsb / 1000.0f);
-  gyro->z_dps = raw.z * (mdps_per_lsb / 1000.0f);
-
-  return ESP_OK;
+  return lsm6ds3_gyro_from_raw(dev, &raw, gyro);
 }
 
 esp_err_t lsm6ds3_read_temperature(lsm6ds3_t *dev, float *temperature_c) {
@@ -583,6 +602,193 @@ esp_err_t lsm6ds3_read_all(lsm6ds3_t *dev, lsm6ds3_frame_t *frame) {
 
   return ESP_OK;
 }
+/* ---- 陀螺仪零偏校准（静止采样求平均 + 单轴限幅） ----
+ *
+ * 背景：±245dps 档实测 Z 轴零偏约 1.5 dps，不扣掉的话 yaw 会以 ~1.5°/s 匀速漂走。
+ *
+ * 关键坑：CONFIG_FREERTOS_HZ=100 ⇒ pdMS_TO_TICKS(5) == 0，若按"毫秒换算成 0 tick"
+ * 去延时，循环会退化成无延时突发读，读到的是上电瞬态噪声（实测 ±100 dps，
+ * 校准必然失败）。因此：①先预热 warmup_ms 跳过瞬态；②interval_ms 换算出的
+ * tick 数为 0 时退回 1 tick（100Hz 下 1 tick = 10ms）。
+ *
+ * 换算一律走 lsm6ds3_read_gyro()/lsm6ds3_gyro_from_raw()，灵敏度自动跟随量程，
+ * 驱动外部不需要知道 8.75 mdps/LSB 这类常量。
+ */
+
+void lsm6ds3_gyro_calib_defaults(lsm6ds3_gyro_calib_cfg_t *cfg) {
+  if (cfg == NULL) {
+    return;
+  }
+
+  cfg->warmup_ms = LSM6DS3_GYRO_CALIB_DEFAULT_WARMUP_MS;
+  cfg->samples = LSM6DS3_GYRO_CALIB_DEFAULT_SAMPLES;
+  cfg->interval_ms = LSM6DS3_GYRO_CALIB_DEFAULT_INTERVAL_MS;
+  cfg->max_bias_dps = LSM6DS3_GYRO_CALIB_DEFAULT_MAX_BIAS_DPS;
+  cfg->progress = NULL;
+  cfg->progress_ctx = NULL;
+}
+
+esp_err_t lsm6ds3_gyro_bias_set(lsm6ds3_t *dev,
+                                const lsm6ds3_gyro_bias_t *bias) {
+  if (dev == NULL || bias == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  dev->gyro_bias_dps[0] = bias->x_dps;
+  dev->gyro_bias_dps[1] = bias->y_dps;
+  dev->gyro_bias_dps[2] = bias->z_dps;
+  dev->gyro_bias_samples = bias->samples_used;
+  dev->gyro_calibrated = true;
+
+  return ESP_OK;
+}
+
+esp_err_t lsm6ds3_gyro_bias_get(const lsm6ds3_t *dev,
+                                lsm6ds3_gyro_bias_t *out_bias) {
+  if (dev == NULL || out_bias == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (dev->gyro_calibrated) {
+    out_bias->x_dps = dev->gyro_bias_dps[0];
+    out_bias->y_dps = dev->gyro_bias_dps[1];
+    out_bias->z_dps = dev->gyro_bias_dps[2];
+    out_bias->samples_used = dev->gyro_bias_samples;
+  } else {
+    out_bias->x_dps = 0.0f;
+    out_bias->y_dps = 0.0f;
+    out_bias->z_dps = 0.0f;
+    out_bias->samples_used = 0u;
+  }
+
+  return ESP_OK;
+}
+
+bool lsm6ds3_gyro_is_calibrated(const lsm6ds3_t *dev) {
+  return (dev != NULL) && dev->gyro_calibrated;
+}
+
+esp_err_t lsm6ds3_gyro_apply_bias(const lsm6ds3_t *dev, lsm6ds3_gyro_t *gyro) {
+  if (dev == NULL || gyro == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  if (dev->gyro_calibrated) {
+    gyro->x_dps -= dev->gyro_bias_dps[0];
+    gyro->y_dps -= dev->gyro_bias_dps[1];
+    gyro->z_dps -= dev->gyro_bias_dps[2];
+  }
+
+  return ESP_OK;
+}
+
+esp_err_t lsm6ds3_read_gyro_calibrated(lsm6ds3_t *dev, lsm6ds3_gyro_t *gyro) {
+  if (gyro == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  esp_err_t ret = lsm6ds3_read_gyro(dev, gyro);
+
+  if (ret != ESP_OK) {
+    return ret;
+  }
+
+  return lsm6ds3_gyro_apply_bias(dev, gyro);
+}
+
+esp_err_t lsm6ds3_calibrate_gyro(lsm6ds3_t *dev,
+                                 const lsm6ds3_gyro_calib_cfg_t *cfg,
+                                 lsm6ds3_gyro_bias_t *out_bias) {
+  if (dev == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  lsm6ds3_gyro_calib_cfg_t defaults;
+
+  if (cfg == NULL) {
+    lsm6ds3_gyro_calib_defaults(&defaults);
+    cfg = &defaults;
+  }
+
+  const uint16_t samples =
+      (cfg->samples != 0u) ? cfg->samples
+                           : (uint16_t)LSM6DS3_GYRO_CALIB_DEFAULT_SAMPLES;
+  const uint16_t interval_ms =
+      (cfg->interval_ms != 0u)
+          ? cfg->interval_ms
+          : (uint16_t)LSM6DS3_GYRO_CALIB_DEFAULT_INTERVAL_MS;
+  const float max_bias_dps = (cfg->max_bias_dps > 0.0f)
+                                 ? cfg->max_bias_dps
+                                 : LSM6DS3_GYRO_CALIB_DEFAULT_MAX_BIAS_DPS;
+
+  TickType_t interval_ticks = pdMS_TO_TICKS(interval_ms);
+
+  if (interval_ticks == 0) {
+    interval_ticks = 1; /* interval_ms < tick 周期：按 1 tick 走，避免退化成突发读 */
+  }
+
+  if (cfg->progress != NULL) {
+    cfg->progress(0u, cfg->progress_ctx);
+  }
+
+  if (cfg->warmup_ms != 0u) {
+    vTaskDelay(pdMS_TO_TICKS(cfg->warmup_ms));
+  }
+
+  double sum[3] = {0.0, 0.0, 0.0};
+  uint16_t used = 0u;
+  uint8_t last_pct = 0u;
+
+  for (uint16_t i = 0u; i < samples; i++) {
+    lsm6ds3_gyro_t gyro;
+
+    if (lsm6ds3_read_gyro(dev, &gyro) == ESP_OK) {
+      sum[0] += (double)gyro.x_dps;
+      sum[1] += (double)gyro.y_dps;
+      sum[2] += (double)gyro.z_dps;
+      used++;
+    }
+
+    if (cfg->progress != NULL) {
+      const uint8_t pct = (uint8_t)(((uint32_t)(i + 1u) * 100u) / samples);
+
+      if (pct != last_pct) {
+        last_pct = pct;
+        cfg->progress(pct, cfg->progress_ctx);
+      }
+    }
+
+    if ((uint16_t)(i + 1u) < samples) {
+      vTaskDelay(interval_ticks);
+    }
+  }
+
+  /* 有效样本不足一半：多半是总线读失败，不采纳 */
+  if (used <= (uint16_t)(samples / 2u)) {
+    return ESP_ERR_TIMEOUT;
+  }
+
+  lsm6ds3_gyro_bias_t bias;
+  bias.x_dps = (float)(sum[0] / (double)used);
+  bias.y_dps = (float)(sum[1] / (double)used);
+  bias.z_dps = (float)(sum[2] / (double)used);
+  bias.samples_used = used;
+
+  /* 限幅：任一分量超限 ⇒ 校准期间被移动，不采纳 */
+  if (fabsf(bias.x_dps) > max_bias_dps || fabsf(bias.y_dps) > max_bias_dps ||
+      fabsf(bias.z_dps) > max_bias_dps) {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  lsm6ds3_gyro_bias_set(dev, &bias);
+
+  if (out_bias != NULL) {
+    *out_bias = bias;
+  }
+
+  return ESP_OK;
+}
+
 /* ---- 嵌入式功能：自由落体 / 唤醒 / 6D / 单双击 / 计步 ----
  *
  * 各序列复制自 SparkFun 官方已验证示例（InterruptFreeFallConfig、

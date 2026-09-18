@@ -186,6 +186,18 @@ static void __attribute__((unused)) boot_log_psram(size_t total_bytes,
            (unsigned)(total_bytes >> 10), (unsigned)(free_bytes >> 10));
 }
 
+/**
+ * @brief 陀螺仪零偏校准进度回调（由驱动 lsm6ds3_calibrate_gyro 内部按 0..100 回调）。
+ *
+ * 把驱动的校准进度映射到 IMU 环节的 55%..100%，与其它阶段共用 boot_report 的
+ * 节流（GUI 侧重复百分比不会产生 LVGL 调用）。ctx 是驱动预留的用户上下文。
+ */
+static void gyro_calib_progress(uint8_t pct, void *ctx) {
+  (void)ctx;
+  boot_report(BOOT_PART_IMU, (uint8_t)(55u + ((uint32_t)pct * 45u) / 100u),
+              NULL);
+}
+
 #if APP_RUN_LVGL_BENCHMARK
 static lv_display_t *s_lvgl_display = NULL;
 #endif
@@ -811,54 +823,34 @@ after_bmp280:
   }
   boot_log_line(imu_ok ? "LSM6DS3陀螺仪就绪！" : "LSM6DS3未找到！", imu_ok);
 
-  /* ── 陀螺零偏校准：预热后采 30 个样本（间隔 1 tick = 10ms）。
-        实测 Z 轴零偏 ~1.5 dps，不校准 yaw 会以 1.5°/s 匀速跑掉。
-        注意 CONFIG_FREERTOS_HZ=100：pdMS_TO_TICKS(5)==0 会让循环变成
-        无延时突发读，实测读到的是 ±100 dps 的上电瞬态噪声（校准必然失败），
-        因此这里必须预热 + 用 vTaskDelay(1) 定节奏。
-        限幅 3 dps：明显在动就不采纳；校准失败只影响精度，不影响功能。 ── */
-  float gyro_bias[3] = {0.0f, 0.0f, 0.0f};
+  /* ── 陀螺零偏校准：算法全部在驱动里（components/LSM6DS3/lsm6ds3.c 的
+        lsm6ds3_calibrate_gyro()）：预热 200ms → 采 30 个样本（间隔 10ms）求平均
+        → 单轴限幅 3 dps 判定。这里只负责进度上报与结论文案。
+        校准成功后零偏存进驱动，主循环用 lsm6ds3_gyro_apply_bias() 扣掉，
+        所以这里不再需要往外传 gyro_bias[]。
+        校准失败只影响精度，不影响功能。 ── */
   boot_report(BOOT_PART_IMU, 55, "正在校准陀螺仪零偏");
   if (imu_ok) {
-    vTaskDelay(pdMS_TO_TICKS(200)); /* 预热：跳过陀螺上电瞬态 */
-    const int cal_samples = 30;     /* 30 × 10ms ≈ 0.3s */
-    double sum[3] = {0.0, 0.0, 0.0};
-    int cal_ok = 0;
-    for (int i = 0; i < cal_samples; i++) {
-      lsm6ds3_frame_t f;
-      if (lsm6ds3_read_all(s_lsm6ds3, &f) == ESP_OK) {
-        sum[0] += (double)f.gyro.x * 8.75e-3;
-        sum[1] += (double)f.gyro.y * 8.75e-3;
-        sum[2] += (double)f.gyro.z * 8.75e-3;
-        cal_ok++;
-      }
-      /* 校准进度：每 5 个样本上报一次（55% → 100%），GUI 侧还有节流 */
-      if ((i % 5) == 0) {
-        boot_report(BOOT_PART_IMU,
-                    (uint8_t)(55 + (i * 45) / cal_samples), NULL);
-      }
-      vTaskDelay(1); /* 1 tick = 10ms（勿用 pdMS_TO_TICKS(5)，100Hz 下为 0） */
-    }
-    if (cal_ok > cal_samples / 2) {
-      const float bx = (float)(sum[0] / cal_ok);
-      const float by = (float)(sum[1] / cal_ok);
-      const float bz = (float)(sum[2] / cal_ok);
-      if (fabsf(bx) < 3.0f && fabsf(by) < 3.0f && fabsf(bz) < 3.0f) {
-        gyro_bias[0] = bx;
-        gyro_bias[1] = by;
-        gyro_bias[2] = bz;
-        ESP_LOGI(TAG, "陀螺零偏: X %.2f Y %.2f Z %.2f dps (n=%d)", bx, by, bz,
-                 cal_ok);
-        /* 引导页结论行：只放中文结论（18 号字放不下三个零偏数值），
-           零偏值走串口日志（上面那行 ESP_LOGI） */
-        boot_log_line("陀螺仪零偏校准完成！", true);
-      } else {
-        ESP_LOGW(TAG, "陀螺零偏异常(%.2f %.2f %.2f dps)，疑似开机时在动：跳过校准",
-                 bx, by, bz);
-        boot_log_line("陀螺仪零偏校准跳过！", false);
-      }
+    lsm6ds3_gyro_calib_cfg_t cal_cfg;
+    lsm6ds3_gyro_calib_defaults(&cal_cfg);
+    /* 驱动内部按 0..100 回调 → 桥接成 IMU 环节的 55%..100% */
+    cal_cfg.progress = gyro_calib_progress;
+
+    lsm6ds3_gyro_bias_t gyro_bias = {0.0f, 0.0f, 0.0f, 0u};
+    const esp_err_t cal_ret =
+        lsm6ds3_calibrate_gyro(s_lsm6ds3, &cal_cfg, &gyro_bias);
+    if (cal_ret == ESP_OK) {
+      /* 引导页结论行：只放中文结论（18 号字放不下三个零偏数值），
+         零偏值走串口日志 */
+      ESP_LOGI(TAG, "陀螺零偏: X %.2f Y %.2f Z %.2f dps (n=%u)",
+               gyro_bias.x_dps, gyro_bias.y_dps, gyro_bias.z_dps,
+               (unsigned)gyro_bias.samples_used);
+      boot_log_line("陀螺仪零偏校准完成！", true);
     } else {
-      ESP_LOGW(TAG, "陀螺零偏校准样本不足(%d/%d)，跳过", cal_ok, cal_samples);
+      /* 限幅超限（疑似开机时在动）或有效样本不足：不采纳，yaw 按不扣零偏走 */
+      ESP_LOGW(TAG, "陀螺零偏未采纳(%s)：X %.2f Y %.2f Z %.2f dps (n=%u)",
+               esp_err_to_name(cal_ret), gyro_bias.x_dps, gyro_bias.y_dps,
+               gyro_bias.z_dps, (unsigned)gyro_bias.samples_used);
       boot_log_line("陀螺仪零偏校准跳过！", false);
     }
   }
@@ -895,14 +887,23 @@ after_bmp280:
       esp_err_t ret_imu = lsm6ds3_read_all(s_lsm6ds3, &frame);
       if (ret_imu == ESP_OK) {
         imu_frame_cnt++;
-        /* 灵敏度对应 lsm6ds3_configure() 的默认量程：
-           加速度 ±2g -> 0.061 mg/LSB；陀螺仪 ±245dps -> 8.75 mdps/LSB */
-        const float ax = (float)frame.accel.x * 0.061e-3f;
-        const float ay = (float)frame.accel.y * 0.061e-3f;
-        const float az = (float)frame.accel.z * 0.061e-3f;
-        const float gx = (float)frame.gyro.x * 8.75e-3f - gyro_bias[0];
-        const float gy = (float)frame.gyro.y * 8.75e-3f - gyro_bias[1];
-        const float gz = (float)frame.gyro.z * 8.75e-3f - gyro_bias[2];
+        /* 单位换算与零偏扣除都在驱动里做（灵敏度自动跟随量程，这里不再硬编码
+           0.061 mg/LSB / 8.75 mdps/LSB）。
+           read_all() 已用一次事务读回温度+陀螺+加速度原始码，所以这里用
+           from_raw + apply_bias，而不是再单读一次陀螺仪——两者结果完全一致，
+           lsm6ds3_read_gyro_calibrated() 只是多一次 SPI 事务的版本。
+           未校准成功时 apply_bias 是空操作（零偏全 0）。 */
+        lsm6ds3_accel_t acc_cal;
+        lsm6ds3_gyro_t gyro_cal;
+        lsm6ds3_accel_from_raw(s_lsm6ds3, &frame.accel, &acc_cal);
+        lsm6ds3_gyro_from_raw(s_lsm6ds3, &frame.gyro, &gyro_cal);
+        lsm6ds3_gyro_apply_bias(s_lsm6ds3, &gyro_cal);
+        const float ax = acc_cal.x_g;
+        const float ay = acc_cal.y_g;
+        const float az = acc_cal.z_g;
+        const float gx = gyro_cal.x_dps;
+        const float gy = gyro_cal.y_dps;
+        const float gz = gyro_cal.z_dps;
 
         /* 加速度给出的重力方向角 */
         const float roll_acc = atan2f(ay, az) * 57.29578f;

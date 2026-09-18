@@ -193,6 +193,117 @@ esp_err_t lsm6ds3_read_all(
     lsm6ds3_frame_t *frame
 );
 
+/**
+ * @brief 把 lsm6ds3_read_all() 读到的加速度原始码换算成 g。
+ *
+ * 灵敏度自动跟随量程（lsm6ds3_configure() = ±2g；lsm6ds3_configure_custom()
+ * 用 cfg->accel_range_g 对应的值），所以上层不必再硬编码 0.061 mg/LSB。
+ */
+esp_err_t lsm6ds3_accel_from_raw(
+    lsm6ds3_t *dev,
+    const lsm6ds3_raw_xyz_t *raw,
+    lsm6ds3_accel_t *accel
+);
+
+/**
+ * @brief 把 lsm6ds3_read_all() 读到的陀螺仪原始码换算成 °/s（**不扣零偏**）。
+ *
+ * 灵敏度自动跟随量程（lsm6ds3_configure() = ±245dps；configure_custom 按
+ * cfg->gyro_range_dps），所以上层不必再硬编码 8.75 mdps/LSB。
+ * 想要已扣零偏的角速度：再调 lsm6ds3_gyro_apply_bias()，或直接调
+ * lsm6ds3_read_gyro_calibrated()。
+ */
+esp_err_t lsm6ds3_gyro_from_raw(
+    lsm6ds3_t *dev,
+    const lsm6ds3_raw_xyz_t *raw,
+    lsm6ds3_gyro_t *gyro
+);
+
+/* ============================ 陀螺仪零偏校准 ============================ */
+
+/** 校准参数默认值（与 lsm6ds3_configure() 的 ±245dps/104Hz 搭配实测可用）。 */
+#define LSM6DS3_GYRO_CALIB_DEFAULT_WARMUP_MS 200u
+#define LSM6DS3_GYRO_CALIB_DEFAULT_SAMPLES 30u
+#define LSM6DS3_GYRO_CALIB_DEFAULT_INTERVAL_MS 10u
+#define LSM6DS3_GYRO_CALIB_DEFAULT_MAX_BIAS_DPS 3.0f
+
+/**
+ * @brief 陀螺仪零偏校准参数（lsm6ds3_calibrate_gyro 用）。
+ *
+ * 各字段为 0（或 max_bias_dps <= 0）时回落到上面的默认值；
+ * warmup_ms = 0 表示不预热（默认 200ms：跳过陀螺上电瞬态）。
+ */
+typedef struct {
+    uint16_t warmup_ms;   /* 采样前的预热延时，默认 200 */
+    uint16_t samples;     /* 采样个数，默认 30 */
+    uint16_t interval_ms; /* 相邻样本间隔，默认 10（100Hz tick 下最小 1 tick） */
+    float max_bias_dps;   /* 单轴限幅，默认 3.0；超限判为"设备在动" */
+    /* 进度回调（可 NULL）：pct 从 0 到 100，只在百分比变化时回调 */
+    void (*progress)(uint8_t pct, void *ctx);
+    void *progress_ctx;
+} lsm6ds3_gyro_calib_cfg_t;
+
+/** 校准结果：零偏（°/s）+ 实际参与平均的有效样本数 */
+typedef struct {
+    float x_dps;
+    float y_dps;
+    float z_dps;
+    uint16_t samples_used;
+} lsm6ds3_gyro_bias_t;
+
+/** 用默认值填充 cfg（预热 200ms / 30 样本 / 10ms / 3dps / 无回调）。 */
+void lsm6ds3_gyro_calib_defaults(lsm6ds3_gyro_calib_cfg_t *cfg);
+
+/**
+ * @brief 陀螺仪零偏静止校准（调用期间设备必须静止）。
+ *
+ * 流程：预热 warmup_ms → 采 samples 个 lsm6ds3_read_gyro() 样本求平均 →
+ * 单轴限幅检查。成功时把结果写入 dev（等同再调一次 lsm6ds3_gyro_bias_set），
+ * 之后 lsm6ds3_gyro_apply_bias() / lsm6ds3_read_gyro_calibrated() 自动扣零偏。
+ *
+ * @param dev       设备句柄
+ * @param cfg       参数；NULL = 全默认
+ * @param out_bias  输出零偏；NULL = 只写入 dev
+ * @return ESP_OK                  校准成功（零偏已写入 dev）
+ *         ESP_ERR_TIMEOUT         有效样本 ≤ samples/2（总线读失败太多）
+ *         ESP_ERR_INVALID_STATE   任一分量超过 max_bias_dps（疑似在校准时被移动）
+ *         ESP_ERR_INVALID_ARG     dev 为 NULL
+ *
+ * 注意：状态化副作用只有"写入 dev"，调用点仍可用返回码决定是否提示用户。
+ */
+esp_err_t lsm6ds3_calibrate_gyro(
+    lsm6ds3_t *dev,
+    const lsm6ds3_gyro_calib_cfg_t *cfg,
+    lsm6ds3_gyro_bias_t *out_bias
+);
+
+/** 直接写入零偏并置 gyro_calibrated=true（不重新采样）。 */
+esp_err_t lsm6ds3_gyro_bias_set(
+    lsm6ds3_t *dev,
+    const lsm6ds3_gyro_bias_t *bias
+);
+
+/** 读回当前零偏；未校准时返回全 0 与 samples_used = 0。 */
+esp_err_t lsm6ds3_gyro_bias_get(
+    const lsm6ds3_t *dev,
+    lsm6ds3_gyro_bias_t *out_bias
+);
+
+/** 是否已完成校准（含 lsm6ds3_gyro_bias_set() 手动写入）。 */
+bool lsm6ds3_gyro_is_calibrated(const lsm6ds3_t *dev);
+
+/** 用当前零偏就地修正一组角速度；未校准时原样返回。 */
+esp_err_t lsm6ds3_gyro_apply_bias(
+    const lsm6ds3_t *dev,
+    lsm6ds3_gyro_t *gyro
+);
+
+/** 读一次陀螺仪并扣掉零偏（未校准时等价于 lsm6ds3_read_gyro()）。 */
+esp_err_t lsm6ds3_read_gyro_calibrated(
+    lsm6ds3_t *dev,
+    lsm6ds3_gyro_t *gyro
+);
+
 /* ============================ 寄存器直通 ============================ */
 
 /** 单字节读寄存器 */
