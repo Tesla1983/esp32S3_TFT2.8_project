@@ -1,8 +1,9 @@
-idf_component_register(SRCS "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c" "main.c"
-                    INCLUDE_DIRS "."
+idf_component_register(SRCS "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c" "gui.c" "time_sync.c" "main.c"
+                            "fonts/lv_font_boot_cjk_18.c"
+                    INCLUDE_DIRS "." "fonts"
                     PRIV_REQUIRES lvgl esp_lvgl_port LSM6DS3
                                   esp_lcd esp_driver_spi
-                                  esp_event esp_netif esp_wifi nvs_flash
+                                  esp_event esp_netif esp_wifi nvs_flash esp_psram
                                   esp_driver_usb_serial_jtag)
 
 # LVGL benchmark emits a RAM recommendation #warning. ESP-IDF 6 treats

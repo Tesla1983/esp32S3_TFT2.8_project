@@ -1,4 +1,16 @@
 CONFIG_LV_BUILD_DEMOS=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# 将LVGL关键代码放入IRAM以加速执行
+CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
+# 允许将只读数据放入PSRAM
+CONFIG_SPIRAM_RODATA=y
 CONFIG_LV_USE_DEMO_WIDGETS=y
 CONFIG_LV_USE_DEMO_BENCHMARK=y
 CONFIG_LV_DEMO_BENCHMARK_ALIGNED_FONTS=y
@@ -10,11 +22,31 @@ CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
 CONFIG_LV_FONT_MONTSERRAT_26=y
-# LVGL 内置 TLSF 池：lv_demo_benchmark 要求 >= 128kB（否则编译期报 #warning）
-CONFIG_LV_MEM_SIZE_KILOBYTES=128
+# LVGL 内存分配：默认 BUILTIN 池是 128kB 静态数组（常驻内部 DRAM），
+# 实测会把 WiFi 的静态 TX/RX buffer 挤到分配失败：
+#   E (1210) wifi_init: Failed to deinit Wi-Fi (0x3001) /
+#   ESP_ERROR_CHECK failed: 0x101 (ESP_ERR_NO_MEM) at wifi.c:88 (esp_wifi_init)
+# 改用标准 malloc：大块请求自动落 PSRAM，内部 DMA 内存留给 WiFi/LCD。
+CONFIG_LV_USE_CLIB_MALLOC=y
+# 让 >4kB 的分配优先落 PSRAM（默认 16kB 偏大，LVGL 的 UI 对象会挤占内部 RAM）
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# 仅 BUILTIN 模式生效；CLIB 模式下该符号不在 Kconfig 中（写了会触发
+# "Missing kconfig option" 警告），故注释保留，切回 BUILTIN 时再放开
+# CONFIG_LV_MEM_SIZE_KILOBYTES=128
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_COMPILER_DISABLE_DEFAULT_ERRORS=y
+
+
 
 # The LVGL benchmark increases the application image beyond the default 1 MB
 # single-app partition. This project uses a 16 MB flash, so use the checked-in
 # custom partition table with a 4 MB factory application partition.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitionTable.csv"
+
+# SNTP（阿里 NTP 授时，见 main/time_sync.c）：3 个服务器必须与这个上限一致，
+# 否则 esp_sntp_config_t.servers[] 数组长度不够会在编译期报错。
+CONFIG_LWIP_SNTP_MAX_SERVERS=3
+# 关掉 RFC 4330 的“启动随机延迟”：默认首包要随机等 0~5s，开机引导页取时会变慢。
+# CONFIG_LWIP_SNTP_STARTUP_DELAY is not set

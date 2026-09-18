@@ -66,6 +66,6 @@
 esp32S3 240MHz
 
 Environment variables set:
-IDF_PATH: E:\esp\.espressif\v6.0.1\esp-idf
+IDF_PATH: E:\esp\.espressif\v6.0.3\esp-idf
 IDF_TOOLS_PATH: C:\Espressif\tools
 IDF_PYTHON_ENV_PATH: C:\Espressif\tools\python\v6.0.1\venv

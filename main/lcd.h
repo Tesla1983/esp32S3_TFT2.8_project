@@ -40,7 +40,7 @@ extern "C" {
 #define LCD_PIN_BL (-1) /*!< 本板背光直接接 3V3（无控制脚）；如需控制改成实际 GPIO */
 
 /* ── 屏幕参数 ── */
-#define LCD_H_RES 240
+#define LCD_H_RES 240    
 #define LCD_V_RES 320
 #define LCD_PIXEL_CLK_HZ (40 * 1000 * 1000) /*!< SPI 像素时钟 */
 /*!< 分块刷新行数：同时决定 SPI max_transfer_sz 与 LVGL 绘制缓冲大小，两者必须一致 */
@@ -48,17 +48,10 @@ extern "C" {
 
 /* ── 显示方向 / 颜色顺序（画面镜像或红蓝互换时只改这里） ── */
 #define LCD_COLOR_ORDER LCD_RGB_ELEMENT_ORDER_RGB /*!< 红蓝互换则改成 LCD_RGB_ELEMENT_ORDER_BGR */
-/*!< 显示方向：真实面板是 240(列) x 320(行)，MV=0（即 swap_xy=0）时逻辑坐标就是 240x320，本工程当前用竖屏。
-     “往右转 90 度”（横屏，内容相对竖屏顺时针转 90°）必须让 MV=1，
-     LCD_H_RES / LCD_V_RES 必须与 LCD_SWAP_XY 成对：竖屏 240x320 + swap=0，
-     横屏 320x240 + swap=1；若两者不匹配（例如 swap=0 却写 320x240），x 方向会超出面板并回绕出花屏。
-     微调：画面上下颠倒 -> 翻转 LCD_MIRROR_X；文字/画面左右镜像 -> 翻转 LCD_MIRROR_Y
-     （MV=1 时 MX/MY 作用的物理轴互换，两个宏互换组合试一次即可找到正确方向）。
-     注意：esp_lvgl_port 在 LVGL 旋转为 0 时会把这三个宏原样透传到面板 MADCTL（不做软件旋转），
-     且 main.c 的 lvgl_port_add_disp().rotation 读取同一组宏，所以方向只需在这里改一次。 */
-#define LCD_SWAP_XY false
+/* 三个true正常 */
+#define LCD_SWAP_XY true
 #define LCD_MIRROR_X true
-#define LCD_MIRROR_Y false
+#define LCD_MIRROR_Y true
 
 /*!< 1 = 启用组件自带的厂商初始化序列（esp_lcd_ili9341_init_cmds_1.h），默认序列色彩偏差时再打开 */
 #define LCD_USE_VENDOR_INIT_CMDS 0

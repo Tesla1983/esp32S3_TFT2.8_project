@@ -9,6 +9,7 @@
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "gui.h"
 #include "i2cdev.h"
 #include "lcd.h"
 #include "lcd_test.h"
@@ -18,15 +19,19 @@
 #include "lv_demo_benchmark.h"
 #include "lvgl.h"
 #include "password.h"
+#include "time_sync.h"
 #include "wifi.h"
 #include <driver/usb_serial_jtag.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "esp_heap_caps.h"
+#include "esp_psram.h"
 
 static const char *TAG = "MAIN";
 static const char *TAG1 = "USB_SERIAL_JTAG";
+static const char *TAG2 = "PSRAM";
 
 #define I2C_MASTER_SCL_IO GPIO_NUM_3 /*!< GPIO number for I2C master clock */
 #define I2C_MASTER_SDA_IO GPIO_NUM_9 /*!< GPIO number for I2C master data  */
@@ -44,6 +49,10 @@ static const char *TAG1 = "USB_SERIAL_JTAG";
 #define PIN_LSM6DS3_CS GPIO_NUM_7
 #define PIN_LSM6DS3_INT1 GPIO_NUM_46
 
+/* WHO_AM_I 校验重试次数：上电初期 SPI 首帧偶发读到 0x40（见 lsm6ds3_init_and_check）。
+   3 次 × 50ms 足以覆盖偶发失败，又不会明显拖慢开机。 */
+#define LSM6DS3_WHO_RETRY 3
+
 #define buffer_jtag_size 1024
 
 // --- 任务栈大小 ---
@@ -53,12 +62,129 @@ static const char *TAG1 = "USB_SERIAL_JTAG";
 // --- 上电测试开关（0 = 跳过该步骤） ---
 /* 1 = 上电先跑 lcd_test_*（纯色 + 彩条，约 3 秒），顺带肉眼确认方向与颜色顺序。
    注意：自检与 LVGL 共用 panel IO 的 on_color_trans_done 回调，
-   必须在 lvgl_benchmark_init()（内部调用 lvgl_port_add_disp）之前跑完。 */
-#define APP_LCD_SELF_TEST 1
+   必须在 gui_init()（内部调用 lvgl_port_add_disp）之前跑完，之后不能再调
+   lcd_test_*。跑 GUI 时保持 0。 */
+#define APP_LCD_SELF_TEST 0
 
 /* 1 = 跑 LVGL 官方 demos/benchmark：16 个场景、scene_time 合计约 71 秒，
-   实测约 1.5~2.5 分钟跑完；结束后屏幕停留在汇总表格。 */
-#define APP_RUN_LVGL_BENCHMARK 1
+   实测约 1.5~2.5 分钟跑完；结束后屏幕停留在汇总表格。
+   与 APP_RUN_IMU_GUI 互斥：两者都要接管显示，只能开一个。 */
+#define APP_RUN_LVGL_BENCHMARK 0
+
+/* 1 = GUI 主线：LVGL 9.5 陀螺仪姿态仪（gui.c）+ LSM6DS3/AHT20/BMP280 数据刷新。
+   LSM6DS3 走轮询：主循环里 lsm6ds3_read_all() 用一次 SPI 事务读回
+   温度+陀螺+加速度 14 字节；硬件 FIFO + GPIO46 INT1 方案见 lsm6ds3_fifo()
+   与 AGENT/gui_plan.md。 */
+#define APP_RUN_IMU_GUI 1
+
+/* ── 开机引导页（初始化进度）──────────────────────────────────────────────
+   1 = 上电先显示引导页：IMU 初始化/零偏校准 与 WiFi 连接/NTP 授时 **并行**推进，
+       进度条走完（或 APP_BOOT_MAX_MS 兜底超时）后淡入姿态仪主界面；
+   0 = 回退开关：不做引导页，直接进主界面（gui_init() 建好的引导页立刻切走）。
+   进度模型：两个耗时环节各占 50%，由各自任务上报自己那半边 0..100，
+   app_main 加权汇总 + 动画下限 + 兜底超时。 */
+#define APP_BOOT_SCREEN 1
+#define APP_BOOT_MIN_MS 2000  /* 引导页最短显示时间，避免一闪而过 */
+#define APP_BOOT_MAX_MS 16000 /* 最长：WiFi 连接 10s + NTP 授时 5s + 余量 */
+
+/* ── P3 panic 演练开关（默认 0 = 不编译进固件）────────────────────────────
+   1 = app_main 在引导流程结束后（再等 APP_PANIC_DRILL_DELAY_MS）人为制造一次
+       panic（空指针写 ⇒ StoreProhibited），用来实测两件 P3 待验证的事：
+         ① `ESP_DEBUG_OCDAWARE=y` 时 panic 是否**停住 CPU**（而不是直接重启）；
+         ② halt 期间看门狗/复位源会不会把芯片拉回（AGENT/agents.md 规则 14）。
+   演练时先起 OpenOCD（不要 -c reset，避免清掉现场）再 attach GDB 看 backtrace；
+   复位（RST 键或重新烧录）即恢复。证据记录见 debug/README.md「P3 panic 演练」。 */
+#define APP_PANIC_DRILL 0
+#define APP_PANIC_DRILL_DELAY_MS 3000 /* 引导页走完后 3s，便于先抓完整启动日志 */
+
+typedef enum {
+  BOOT_PART_IMU = 0, /* I2C/BMP280/AHT20/LSM6DS3 初始化 + 陀螺零偏校准 */
+  BOOT_PART_WIFI,    /* WiFi 连接 + 阿里 NTP 授时 */
+  BOOT_PART_NUM
+} boot_part_t;
+
+#if APP_BOOT_SCREEN
+static uint8_t s_boot_pct[BOOT_PART_NUM]; /* 各半边的 0..100 */
+static bool s_boot_done[BOOT_PART_NUM];
+#endif
+
+/** 总进度 = 两半边的平均值（任意半边没上报过就是 0）。必须定义在 boot_report 之前。
+    关掉引导页（APP_BOOT_SCREEN=0）时没人调用它，用 unused 属性免掉 -Wunused-function。 */
+static uint32_t __attribute__((unused)) boot_overall_pct(void) {
+#if APP_BOOT_SCREEN
+  return ((uint32_t)s_boot_pct[BOOT_PART_IMU] +
+          (uint32_t)s_boot_pct[BOOT_PART_WIFI]) /
+         2u;
+#else
+  return 100u;
+#endif
+}
+
+#if APP_BOOT_SCREEN
+/**
+ * @brief 上报某个环节的进度（0..100），两个环节加权成总进度后交给 GUI
+ * @param part 环节（IMU / WiFi+授时）
+ * @param pct  该环节的完成度
+ * @param msg  阶段文案（NULL = 只推进度不改文案），全 ASCII、≤ 20 字符
+ *
+ * 注意：GUI 侧自带节流与 LVGL 锁，重复上报同一百分比不产生 LVGL 调用，
+ *       所以可以放心地高频上报（例如每 100ms 一次）。
+ */
+static void boot_report(boot_part_t part, uint8_t pct, const char *msg) {
+  if (part >= BOOT_PART_NUM) {
+    return;
+  }
+  if (pct > 100u) {
+    pct = 100u;
+  }
+  s_boot_pct[part] = pct;
+  s_boot_done[part] = (pct >= 100u);
+  gui_boot_progress((uint8_t)boot_overall_pct(), msg);
+}
+#else
+/* 关掉引导页时上报变空操作：调用点保持不动，方便来回切开关 */
+#define boot_report(part, pct, msg) \
+  do {                              \
+    (void)(part);                   \
+    (void)(pct);                    \
+    (void)(msg);                    \
+  } while (0)
+#endif
+
+/**
+ * @brief 上报一行初始化结论：**同时**打串口日志 + 引导页中文日志行
+ * @param text 单行文本（中文，建议 ≤ 11 个全角字符；超宽由 GUI 侧 DOTS 截断）
+ * @param ok   true = 成功（行尾绿色 ✅），false = 失败/不可用（整行红字）
+ *
+ * 串口那一路用独立 TAG "BOOT"，形如：
+ *     I (1234) BOOT: AHT20温湿度传感器就绪！ ✅
+ * 终端请设成 UTF-8 才能正常显示中文（Windows classic 串口终端默认 GBK 会乱码）。
+ *
+ * 与 boot_report() 的分工：boot_report 只驱动进度条与"当前阶段"（会被下一条
+ * 文案覆盖），这里留下的行**不会被覆盖**；GUI 侧是终端式滚动列表，新行在底部
+ * 滚入、旧行整体上移保留。引导页未启用（APP_BOOT_SCREEN=0 或 gui 未初始化）或
+ * 已切页时屏幕那一路无副作用（串口那一路照样输出），所以调用点不需要额外判断。
+ */
+static void __attribute__((unused)) boot_log_line(const char *text, bool ok) {
+#if APP_BOOT_SCREEN
+  gui_boot_log(text, ok);
+#endif
+  /* 串口日志：同一份文案（✅ = 成功行，❌ = 失败行），便于拔了屏也能看初始化结论 */
+  ESP_LOGI("BOOT", "%s %s", text, ok ? "✅" : "❌");
+}
+
+/** 上报 PSRAM 结果行（引导页日志用，单位换算在这里做，调用点只给字节数）：
+    屏幕行 `PSRAM内存就绪！8MB`（宽度有限只放容量），剩余容量走串口日志。 */
+static void __attribute__((unused)) boot_log_psram(size_t total_bytes,
+                                                   size_t free_bytes) {
+  const bool psram_ok = esp_psram_is_initialized();
+  char line[32];
+  snprintf(line, sizeof(line), "PSRAM内存就绪！%uMB",
+           (unsigned)(total_bytes >> 20));
+  boot_log_line(line, psram_ok);
+  ESP_LOGI("BOOT", "PSRAM 总容量 %u KB，可用 %u KB",
+           (unsigned)(total_bytes >> 10), (unsigned)(free_bytes >> 10));
+}
 
 #if APP_RUN_LVGL_BENCHMARK
 static lv_display_t *s_lvgl_display = NULL;
@@ -146,6 +272,70 @@ static uint8_t __attribute__((unused)) lsm6ds3_diag_read_who(int mode) {
 
 // 屏幕（SPI 总线 + esp_lcd_ili9341 面板）的初始化已迁移到 lcd.c / lcd.h。
 
+/**
+ * @brief 初始化 LSM6DS3（与屏幕共用 LCD_HOST）并校验 WHO_AM_I。
+ *
+ * 先用两种 SPI Mode 做一次诊断读取（模块/接线问题定位用），再走正式初始化；
+ * 失败时把 s_lsm6ds3 置 NULL，让上层按“无 IMU”降级继续跑 GUI。
+ */
+static esp_err_t lsm6ds3_init_and_check(void) {
+  const uint8_t who_m0 = lsm6ds3_diag_read_who(0);
+  const uint8_t who_m3 = lsm6ds3_diag_read_who(3);
+
+  esp_err_t ret = lsm6ds3_init(LCD_HOST, PIN_LSM6DS3_CS, &s_lsm6ds3);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "lsm6ds3_init 失败: %s", esp_err_to_name(ret));
+    s_lsm6ds3 = NULL;
+    return ret;
+  }
+
+  /* ── WHO_AM_I 校验 + 寄存器配置（放在同一个重试循环里）──
+     实测上电初期 SPI 首帧偶发读到 0x40（ret=0 但数据错，约 30%）：关掉引导页
+     （APP_BOOT_SCREEN=0）同样复现，与本轮改动无关，属模块+杜邦线首帧采样不稳。
+     注意 lsm6ds3_configure() 内部**还会再读一次 WHO_AM_I**，所以只重试“读”没用
+     （实测 configure 仍会因同一原因报 ESP_ERR_NOT_FOUND，整机退化成“无 IMU”）。
+     最多 3 次、每次隔 50ms，可把偶发失败压掉。 */
+  uint8_t who = 0;
+  esp_err_t who_ret = ESP_FAIL;
+  esp_err_t cfg_ret = ESP_FAIL;
+  for (int attempt = 0; attempt < LSM6DS3_WHO_RETRY; attempt++) {
+    who_ret = lsm6ds3_read_who_am_i(s_lsm6ds3, &who);
+    if (who_ret == ESP_OK && who == LSM6DS3_WHO_AM_I_VALUE) {
+      cfg_ret = lsm6ds3_configure(s_lsm6ds3);
+      if (cfg_ret == ESP_OK) {
+        break;
+      }
+    }
+    ESP_LOGW(TAG, "LSM6DS3 初始化第 %d/%d 次失败 (WHO=0x%02X ret=%d cfg=%d)，重试",
+             attempt + 1, LSM6DS3_WHO_RETRY, who, who_ret, cfg_ret);
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  ESP_LOGI(TAG,
+           "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X "
+           "| cfg=%d",
+           who_ret, who, who_m0, who_m3, cfg_ret);
+
+  if (who_ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
+    ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d",
+             (int)PIN_LSM6DS3_CS, (int)PIN_SCK, (int)PIN_MOSI, (int)PIN_MISO);
+    ESP_LOGE(TAG,
+             "三个 WHO_AM_I 都是 0xFF 时：查 CS 是否在读时拉低、MISO 是否恒高"
+             "(供电 / SAO 是否接到 SDO / 模块是否损坏)");
+    lsm6ds3_deinit(s_lsm6ds3);
+    s_lsm6ds3 = NULL;
+    return ESP_ERR_NOT_FOUND;
+  }
+
+  if (cfg_ret != ESP_OK) {
+    ESP_LOGE(TAG, "lsm6ds3_configure 失败: %s（重试 %d 次仍失败）",
+             esp_err_to_name(cfg_ret), LSM6DS3_WHO_RETRY);
+    return cfg_ret;
+  }
+
+  ESP_LOGI(TAG, "LSM6DS3 就绪 (WHO_AM_I=0x%02X): ±2g / ±245dps @104Hz", who);
+  return ESP_OK;
+}
+
 #if APP_RUN_LVGL_BENCHMARK
 
 static void lvgl_benchmark_end_cb(const lv_demo_benchmark_summary_t *summary) {
@@ -220,7 +410,8 @@ static void lvgl_benchmark_init(void) {
            (int)LCD_MIRROR_Y, (int)(LCD_H_RES * LCD_DRAW_BUFF_LINES),
            (unsigned)(LCD_H_RES * LCD_DRAW_BUFF_LINES * sizeof(uint16_t)));
 
-  /* 超时故意不用 0：LVGL 任务刚启动时会偶发抢不到锁，那样会静默什么都跑不起来。 */
+  /* 超时故意不用 0：LVGL 任务刚启动时会偶发抢不到锁，那样会静默什么都跑不起来。
+   */
   if (!lvgl_port_lock(1000)) {
     ESP_LOGE(TAG, "LVGL benchmark: 等待 LVGL 锁超时，benchmark 未启动");
     return;
@@ -249,76 +440,282 @@ static esp_err_t aht20_read_raw(uint8_t *buf, size_t len) {
   return i2c_dev_read(&s_aht20_dev, NULL, 0, buf, len);
 }
 
+/* ── AHT20 异步读取（触发 + 轮询） ──
+   原来 aht20_read_temperature_humidity() 触发后 vTaskDelay(100ms) 等结果，
+   等于每次测量都把 50ms 主循环拉长到 150ms（IMU 采样率周期性掉到 19Hz）。
+   现在拆成两步，任何一拍都不阻塞：
+     aht20_start_measurement() 只发触发命令 0xAC 并记下时刻；
+     aht20_poll_measurement()  每拍只读 1 字节状态，未到 80ms 或芯片 busy
+                               就返回 ESP_ERR_NOT_FINISHED（调用方静默跳过）。
+   注：AHT20 没有低功耗/休眠指令，能做的只有"少触发 + 不占用 CPU 干等"，
+   真正省电要靠降低采样率（本项目 5s 一次，测量占空比 ~2%）。
+
+   注意时间粒度：CONFIG_FREERTOS_HZ=100，1 tick = 10ms。 */
+#define AHT20_MEASURE_MIN_TICKS pdMS_TO_TICKS(80)      /* 转换典型 80ms */
+#define AHT20_MEASURE_TIMEOUT_TICKS pdMS_TO_TICKS(200) /* 兜底上限 */
+
+static TickType_t s_aht20_trig_tick = 0;
+static bool s_aht20_measuring = false;
+/* 引导阶段"复位 + 状态确认"是否通过（第十一轮新增）。
+   注意：它只表示开机那一刻 AHT20 答话了，主循环仍每 5s 照常触发一次，
+   坏硬件/接线松时靠这里的日志就能一眼看出来，不靠屏幕。 */
+static bool s_aht20_present = false;
+
 /**
- * @brief 发送 AHT20 触发测量命令，等 100ms 后读取结果
+ * @brief 发送 AHT20 触发测量命令（不等待结果）
  */
-static esp_err_t aht20_read_temperature_humidity(float *temperature,
-                                                 float *humidity) {
-  uint8_t buf[7];
-  uint32_t raw_data;
-
-  // 发送触发命令 0xAC + 参数 0x33 0x00
-  uint8_t cmd[] = {0xAC, 0x33, 0x00};
-  ESP_RETURN_ON_ERROR(aht20_write_raw(cmd, 3), TAG,
-                      "AHT20 write trigger failed");
-
-  vTaskDelay(pdMS_TO_TICKS(100));
-
-  // 读状态字节
-  ESP_RETURN_ON_ERROR(aht20_read_raw(buf, 1), TAG, "AHT20 read status failed");
-
-  if ((buf[0] & BIT(3)) && !(buf[0] & BIT(7))) {
-    // 读 7 字节（状态 + 6 字节数据）
-    ESP_RETURN_ON_ERROR(aht20_read_raw(buf, 7), TAG, "AHT20 read data failed");
-
-    // 湿度
-    raw_data = ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
-    raw_data >>= 4;
-    *humidity = (float)raw_data * 100.0f / 1048576.0f;
-
-    // 温度
-    raw_data =
-        ((uint32_t)(buf[3] & 0x0F) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
-    *temperature = (float)raw_data * 200.0f / 1048576.0f - 50.0f;
-
-    return ESP_OK;
-  }
-
-  return ESP_ERR_NOT_FINISHED;
+static esp_err_t aht20_start_measurement(void) {
+  const uint8_t cmd[] = {0xAC, 0x33, 0x00};
+  const esp_err_t ret = aht20_write_raw(cmd, 3);
+  s_aht20_measuring = (ret == ESP_OK);
+  s_aht20_trig_tick = xTaskGetTickCount();
+  return ret;
 }
 
+/**
+ * @brief 轮询 AHT20 测量结果（非阻塞，适合放在周期任务里每拍调一次）
+ * @return ESP_OK 读到新值；ESP_ERR_NOT_FINISHED 还没转换完（本拍跳过即可，
+ *         这不是错误，不要打日志）；其他值才是真失败。
+ */
+static esp_err_t aht20_poll_measurement(float *temperature, float *humidity) {
+  if (!s_aht20_measuring) {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  const TickType_t elapsed =
+      (TickType_t)(xTaskGetTickCount() - s_aht20_trig_tick);
+  if (elapsed < AHT20_MEASURE_MIN_TICKS) {
+    return ESP_ERR_NOT_FINISHED; /* 转换时间未到：本拍不碰 I2C 总线 */
+  }
+  if (elapsed > AHT20_MEASURE_TIMEOUT_TICKS) {
+    s_aht20_measuring = false;
+    return ESP_ERR_TIMEOUT;
+  }
+
+  uint8_t buf[7];
+  // 读状态字节：bit7 = busy，bit3 = 测量/校准完成标志
+  esp_err_t ret = aht20_read_raw(buf, 1);
+  if (ret != ESP_OK) {
+    s_aht20_measuring = false;
+    return ret;
+  }
+  if ((buf[0] & BIT(3)) == 0 || (buf[0] & BIT(7)) != 0) {
+    return ESP_ERR_NOT_FINISHED; /* 芯片还在转换，下一拍再试 */
+  }
+
+  // 读 7 字节（状态 + 6 字节数据）
+  ret = aht20_read_raw(buf, 7);
+  if (ret != ESP_OK) {
+    s_aht20_measuring = false;
+    return ret;
+  }
+  s_aht20_measuring = false;
+
+  // 湿度
+  uint32_t raw_data =
+      ((uint32_t)buf[1] << 16) | ((uint32_t)buf[2] << 8) | buf[3];
+  raw_data >>= 4;
+  *humidity = (float)raw_data * 100.0f / 1048576.0f;
+
+  // 温度
+  raw_data =
+      ((uint32_t)(buf[3] & 0x0F) << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+  *temperature = (float)raw_data * 200.0f / 1048576.0f - 50.0f;
+
+  return ESP_OK;
+}
+
+/* ── AHT20 引导阶段初始化（第十一轮新增） ──
+   以前引导阶段只发一条软复位 0xBA 就把返回值丢掉，既不知道芯片在不在，
+   也不知道校准有没有完成；而且第一次测量要等主循环 5s 边界才触发，
+   进主界面后环境卡要空 4s 左右。现在补成三步：
+     ① 软复位 0xBA（手册要求 ≥20ms）；
+     ② 读状态字 0x71 确认就绪：bit7 = busy 必须为 0，bit3 = CAL（校准使能）必须为 1；
+        若 bit3 = 0 说明还没校准，按手册补发一次 0xBE 初始化命令再查；
+     ③ 阻塞式首采一次（触发 0xAC + 每 10ms 轮询，上限同 AHT20_MEASURE_TIMEOUT_TICKS），
+        读到的值直接填进 temperature/humidity ⇒ 切页第一帧就有数。
+   全部耗时实测 ~150ms（就绪 20~60ms + 首采 80~120ms），远小于引导兜底 16s。 */
+
+/** 读状态字确认就绪：每轮最多 3 次 ×10ms，两轮之间补发 0xBE */
+#define AHT20_READY_RETRY 3
+
+/**
+ * @brief 确认 AHT20 已就绪（复位后校准完成）
+ * @param out_status 非空时回传最后一次读到的状态字（用于日志诊断）
+ * @return ESP_OK = 就绪；ESP_ERR_TIMEOUT = 状态字一直不合格；其他 = I2C 失败
+ */
+static esp_err_t aht20_wait_ready(uint8_t *out_status) {
+  uint8_t status = 0;
+  for (int round = 0; round < 2; round++) {
+    for (int i = 0; i < AHT20_READY_RETRY; i++) {
+      const esp_err_t ret = aht20_read_raw(&status, 1);
+      if (ret != ESP_OK) {
+        if (out_status != NULL) {
+          *out_status = 0;
+        }
+        return ret;
+      }
+      if ((status & BIT(3)) != 0 && (status & BIT(7)) == 0) {
+        if (out_status != NULL) {
+          *out_status = status;
+        }
+        return ESP_OK;
+      }
+      vTaskDelay(1); /* 1 tick = 10ms（CONFIG_FREERTOS_HZ=100） */
+    }
+    if (round == 0) {
+      /* bit3 = 0（未校准）：补发一次初始化/校准命令 0xBE 0x08 0x00，再等 20ms */
+      const uint8_t init_cmd[] = {0xBE, 0x08, 0x00};
+      ESP_LOGW(TAG, "AHT20 未校准 (status=0x%02x)，补发初始化命令 0xBE", status);
+      aht20_write_raw(init_cmd, sizeof(init_cmd));
+      vTaskDelay(pdMS_TO_TICKS(20));
+    }
+  }
+  if (out_status != NULL) {
+    *out_status = status;
+  }
+  return ESP_ERR_TIMEOUT;
+}
+
+/**
+ * @brief 引导阶段专用：阻塞式读一次温湿度（上限 ~200ms）
+ *        与主循环的非阻塞两段式区分开 —— 这里只在开机时调一次，
+ *        目的是让主界面第一帧就有数、顺便验证 AHT20 真的能出数据。
+ * @return ESP_OK = 已写入 *temperature / *humidity
+ */
+static esp_err_t aht20_first_read(float *temperature, float *humidity) {
+  const esp_err_t trig = aht20_start_measurement();
+  if (trig != ESP_OK) {
+    return trig;
+  }
+  const TickType_t trig_tick = xTaskGetTickCount();
+  while ((TickType_t)(xTaskGetTickCount() - trig_tick) <=
+         AHT20_MEASURE_TIMEOUT_TICKS) {
+    const esp_err_t ret = aht20_poll_measurement(temperature, humidity);
+    if (ret == ESP_OK) {
+      return ESP_OK;
+    }
+    if (ret != ESP_ERR_NOT_FINISHED) {
+      return ret; /* 总线错/超时：不再等，交给主循环稍后重试 */
+    }
+    vTaskDelay(1); /* 10ms 一跳，不必每拍都占有 I2C 总线 */
+  }
+  s_aht20_measuring = false;
+  return ESP_ERR_TIMEOUT;
+}
+
+/**
+ * @brief 把最近一次环境量刷到卡片（gui_update_env 内部按值变化节流，
+ *        温度/湿度 0.1、气压 0.01 kPa，值不变不会重绘）
+ */
+static void env_publish(float temperature_c, float humidity_pct,
+                        float pressure_kpa, bool temperature_valid) {
+  const gui_env_t env = {.temperature_c = temperature_c,
+                         .humidity_pct = humidity_pct,
+                         .pressure_kpa = pressure_kpa,
+                         .temperature_valid = temperature_valid,
+                         .pressure_valid = s_bmp280_present};
+  gui_update_env(&env);
+}
+
+/* 【锚点 A3】WiFi 连接 + NTP 授时（与 IMU 环节并行，占引导进度另一半 50%）。
+   调试断点：debug/bp_boot_flow.gdb（本函数连接判定 + wifi.c 事件分支）。 */
 static void wifi_task(void *pvParameters) {
   ESP_LOGI(TAG, "WiFi task started on core %d", xPortGetCoreID());
 
+  boot_report(BOOT_PART_WIFI, 10, "正在初始化 WiFi");
   wifi_init(ssid, password, NULL);
 
-  if (wifi_wait_connected_timeout(10000)) {
-    printf("WiFi连接成功\n");
-  } else {
-    printf("WiFi连接失败（超时），程序继续运行\n");
+  /* ── 连接中（上限 10s）──
+     这里不用 wifi_wait_connected_timeout()：改成 100ms 轮询，连接过程中
+     也能把引导进度从 40% 慢慢抬到 70%，避免进度条在“正在连”阶段完全停住。 */
+  boot_report(BOOT_PART_WIFI, 40, "正在连接 WiFi");
+  bool wifi_ok = false;
+  for (int i = 0; i < 100; i++) { /* 100 × 100ms = 10s，与原超时一致 */
+    if (wifi_is_connected()) {
+      wifi_ok = true;
+      break;
+    }
+    boot_report(BOOT_PART_WIFI, (uint8_t)(40 + (i * 30) / 100), NULL);
+    vTaskDelay(pdMS_TO_TICKS(100));
   }
 
-  // WiFi 连接后，任务只需定期保活（断线重连由 wifi.c 事件处理器自动完成）
+  if (wifi_ok) {
+    printf("WiFi连接成功\n");
+    /* 引导页结论行：中文短句（18 号字一行放不下 "WiFi连接成功！+ IP"），
+       IP 另起一行（拿不到时退化成"获取中"并整行红字），两行同时进串口日志 */
+    const char *ip = wifi_get_ip();
+    boot_log_line("WiFi连接成功！", true);
+    char ip_line[40];
+    snprintf(ip_line, sizeof(ip_line), "IP地址 %s", ip ? ip : "获取中");
+    boot_log_line(ip_line, ip != NULL);
+    /* ── 阿里 NTP 授时（拿到 IP 之后才能解析域名）──
+       5s 超时：DNS 失败 / 无外网都会走到失败分支，只影响右上角时间
+       （显示 --:--），不影响其它功能。 */
+    boot_report(BOOT_PART_WIFI, 85, "正在同步网络时间");
+    if (time_sync_start() != ESP_OK || time_sync_wait(5000) != ESP_OK) {
+      boot_report(BOOT_PART_WIFI, 100, "时间同步失败");
+      boot_log_line("NTP时间同步失败！", false);
+    } else {
+      boot_report(BOOT_PART_WIFI, 100, "时间同步完成");
+      boot_log_line("NTP时间同步完成！", true);
+    }
+  } else {
+    printf("WiFi连接失败（超时），程序继续运行\n");
+    boot_report(BOOT_PART_WIFI, 100, "WiFi 连接超时");
+    boot_log_line("WiFi连接失败！", false);
+  }
+
+  /* WiFi 连接后任务只做保活（断线重连由 wifi.c 事件处理器自动完成）；
+     若本次开机授时失败（例如路由器比板子晚起来），每 10s 补一次，最多 12 次
+     （2 分钟，避免长期离线时无限重试刷日志/耗电）。 */
+  uint32_t resync_try = 0;
   while (1) {
     vTaskDelay(pdMS_TO_TICKS(10000));
+    if (!time_sync_valid() && wifi_is_connected() && resync_try < 12u) {
+      resync_try++;
+      ESP_LOGI(TAG, "补一次 NTP 授时（第 %u/12 次）", (unsigned)resync_try);
+      if (time_sync_start() == ESP_OK) {
+        (void)time_sync_wait(5000);
+      }
+    }
   }
 }
 
+/* 【锚点 A2】IMU 环节：I2C → BMP280 → AHT20 → LSM6DS3 → 陀螺零偏校准。
+   每个器件的结论用 boot_log_line() 上报到引导页（成功行尾 ✅ / 失败整行红字），
+   调试时按符号名下断点：debug/bp_boot_flow.gdb。 */
 static void sensor_display_task(void *pvParameters) {
   ESP_LOGI(TAG, "Sensor/Display task started on core %d", xPortGetCoreID());
 
   // ── 1. 初始化 I2C 总线（使用 esp-idf-lib i2cdev） ──
   // 注意：先初始化 BMP280（i2cdev 会自动创建 I2C bus handle）
   //       AHT20 复用同一总线，不需要第二次初始化
+  boot_report(BOOT_PART_IMU, 10, "正在初始化 I2C 总线");
   ESP_ERROR_CHECK(i2cdev_init());
+  boot_log_line("I2C总线就绪！", true);
+  boot_report(BOOT_PART_IMU, 20, "正在初始化 BMP280");
 
   bmp280_params_t params;
   bmp280_init_default_params(&params);
+  /* ── BMP280 低功耗：改 FORCED 单次转换 ──
+     默认是 mode = NORMAL（连续转换）+ standby 250ms + 过采样 ×4，
+     相当于每 250ms 自己转换一次（每次约 21ms），占空比 ~8%；
+     而本应用 5s 才读一次，多出来的转换全是白耗电。
+     改成 FORCED 后只在读取前触发一次，转换完自动回 SLEEP，
+     平均电流可降到连续模式的一个数量级以下（具体 µA 值需实测）。
+     forced 模式下 standby 不参与转换周期，这里设 1s 只是留个合理兜底。 */
+  params.mode = BMP280_MODE_FORCED;
+  params.standby = BMP280_STANDBY_1000;
   memset(&s_bmp280_dev, 0, sizeof(bmp280_t));
   esp_err_t bmp_er = bmp280_init_desc(&s_bmp280_dev, BMP280_ADDRRES, 0,
                                       I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
   if (bmp_er != ESP_OK) {
     ESP_LOGW(TAG, "BMP280 init_desc 失败 (er=%d)，跳过压力传感器", bmp_er);
+    /* I2C 总线起不来 ⇒ 本环节后面都不会再推进，这里直接报 100，
+       否则引导页会一直等到 APP_BOOT_MAX_MS 才超时切页 */
+    boot_log_line("I2C总线初始化失败！", false);
+    boot_report(BOOT_PART_IMU, 100, "I2C 总线失败");
     return;
   }
   // 未启用 CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS，这里显式启用内部上拉
@@ -331,6 +728,7 @@ static void sensor_display_task(void *pvParameters) {
              "总线被占用/模块未上电拉死总线。继续测试 LSM。",
              bmp_er);
     s_bmp280_present = false;
+    boot_log_line("BMP280未找到！", false);
     goto after_bmp280;
   }
 
@@ -342,52 +740,313 @@ static void sensor_display_task(void *pvParameters) {
     ESP_LOGW(TAG, "BMP280/BME280: 设备没找到 (chip_id=0x%02x)",
              s_bmp280_dev.id);
   }
+  /* 引导页结论行：中文短句（chip_id 已在上面 ESP_LOGI 里打印，屏幕不占宽度） */
+  boot_log_line("BMP280气压计就绪！", s_bmp280_present);
 
 after_bmp280:
+  boot_report(BOOT_PART_IMU, 30, "正在初始化 AHT20");
 
   // ── 2. 初始化 AHT20（复用 BMP280 创建的 I2C 总线） ──
+  /* 首采结果暂存：主循环变量声明处用它初始化 temperature/humidity/
+     env_temp_valid ⇒ 切页第一帧就有温湿度（不再等主循环 5s 边界）。 */
+  float boot_env_temp = 0.0f;
+  float boot_env_hum = 0.0f;
+  bool boot_env_ok = false;
+
   s_aht20_dev.port = I2C_MASTER_NUM;
   s_aht20_dev.addr = AHT20_ADDRRES;
   s_aht20_dev.cfg.sda_io_num = I2C_MASTER_SDA_IO;
   s_aht20_dev.cfg.scl_io_num = I2C_MASTER_SCL_IO;
   s_aht20_dev.cfg.master.clk_speed = I2C_MASTER_FREQ_HZ;
 
-  // 发送 AHT20 软复位（初始化）
-  uint8_t reset_cmd[] = {0xBA};
-  aht20_write_raw(reset_cmd, 1);
-  vTaskDelay(pdMS_TO_TICKS(20));
+  /* ── ① 软复位 0xBA（以前这里把返回值丢掉 ⇒ 芯片在不在完全不知道）── */
+  const uint8_t reset_cmd[] = {0xBA};
+  const esp_err_t aht_rst = aht20_write_raw(reset_cmd, 1);
+  if (aht_rst != ESP_OK) {
+    ESP_LOGW(TAG, "AHT20 软复位失败: %s（温湿度显示 --，每 5s 仍会重试）",
+             esp_err_to_name(aht_rst));
+    boot_log_line("AHT20复位失败！", false);
+  } else {
+    vTaskDelay(pdMS_TO_TICKS(20)); /* 手册：复位后 ≥20ms 才能发下一条命令 */
 
-  // ── 3. 初始化屏幕 ──
+    /* ── ② 读状态字确认就绪：bit7 busy=0 且 bit3 CAL=1 ── */
+    uint8_t aht_status = 0;
+    const esp_err_t aht_ready = aht20_wait_ready(&aht_status);
+    if (aht_ready == ESP_OK) {
+      s_aht20_present = true;
+
+      /* ── ③ 首采一次（阻塞 ≤200ms）：值直接落到暂存变量 ── */
+      const esp_err_t aht_first =
+          aht20_first_read(&boot_env_temp, &boot_env_hum);
+      if (aht_first == ESP_OK) {
+        boot_env_ok = true;
+        ESP_LOGI(TAG, "AHT20 就绪 (status=0x%02x): 首次读数 %.1fC / %.1f%%",
+                 aht_status, boot_env_temp, boot_env_hum);
+        /* 立刻刷一次卡片：切页时标签里已经有文字，第一帧就有数 */
+        env_publish(boot_env_temp, boot_env_hum, 0.0f, true);
+        /* 引导页结论行：只放中文结论（18 号字一行放不下温度+湿度），
+           首次读数走串口日志，两路都能确认 AHT20 真的出数 */
+        boot_log_line("温湿度传感器就绪！", true);
+        ESP_LOGI("BOOT", "AHT20 首采 %.1f C / %.1f %%", boot_env_temp,
+                 boot_env_hum);
+      } else {
+        ESP_LOGW(TAG, "AHT20 就绪 (status=0x%02x) 但首次读数失败: %s，稍后 5s 重试",
+                 aht_status, esp_err_to_name(aht_first));
+        boot_log_line("AHT20读数失败！", false);
+      }
+    } else {
+      ESP_LOGW(TAG,
+               "AHT20 未就绪 (status=0x%02x, %s)：温湿度显示 --，每 5s 仍会重试",
+               aht_status, esp_err_to_name(aht_ready));
+      boot_log_line("AHT20未就绪！", false);
+    }
+  }
+  boot_report(BOOT_PART_IMU, 40, "正在初始化陀螺仪");
+
+  // ── 3. LSM6DS3（与屏幕共用 LCD_HOST，总线已由 lcd_init() 建好）──
   srand(esp_random());
+  const bool imu_ok = (lsm6ds3_init_and_check() == ESP_OK);
+  if (!imu_ok) {
+    ESP_LOGW(TAG, "LSM6DS3 不可用：表盘/角度显示 --，其余功能继续");
+  }
+  boot_log_line(imu_ok ? "LSM6DS3陀螺仪就绪！" : "LSM6DS3未找到！", imu_ok);
 
-  float temperature = 0.0f, humidity = 0.0f, pressure = 0.0f;
+  /* ── 陀螺零偏校准：预热后采 30 个样本（间隔 1 tick = 10ms）。
+        实测 Z 轴零偏 ~1.5 dps，不校准 yaw 会以 1.5°/s 匀速跑掉。
+        注意 CONFIG_FREERTOS_HZ=100：pdMS_TO_TICKS(5)==0 会让循环变成
+        无延时突发读，实测读到的是 ±100 dps 的上电瞬态噪声（校准必然失败），
+        因此这里必须预热 + 用 vTaskDelay(1) 定节奏。
+        限幅 3 dps：明显在动就不采纳；校准失败只影响精度，不影响功能。 ── */
+  float gyro_bias[3] = {0.0f, 0.0f, 0.0f};
+  boot_report(BOOT_PART_IMU, 55, "正在校准陀螺仪零偏");
+  if (imu_ok) {
+    vTaskDelay(pdMS_TO_TICKS(200)); /* 预热：跳过陀螺上电瞬态 */
+    const int cal_samples = 30;     /* 30 × 10ms ≈ 0.3s */
+    double sum[3] = {0.0, 0.0, 0.0};
+    int cal_ok = 0;
+    for (int i = 0; i < cal_samples; i++) {
+      lsm6ds3_frame_t f;
+      if (lsm6ds3_read_all(s_lsm6ds3, &f) == ESP_OK) {
+        sum[0] += (double)f.gyro.x * 8.75e-3;
+        sum[1] += (double)f.gyro.y * 8.75e-3;
+        sum[2] += (double)f.gyro.z * 8.75e-3;
+        cal_ok++;
+      }
+      /* 校准进度：每 5 个样本上报一次（55% → 100%），GUI 侧还有节流 */
+      if ((i % 5) == 0) {
+        boot_report(BOOT_PART_IMU,
+                    (uint8_t)(55 + (i * 45) / cal_samples), NULL);
+      }
+      vTaskDelay(1); /* 1 tick = 10ms（勿用 pdMS_TO_TICKS(5)，100Hz 下为 0） */
+    }
+    if (cal_ok > cal_samples / 2) {
+      const float bx = (float)(sum[0] / cal_ok);
+      const float by = (float)(sum[1] / cal_ok);
+      const float bz = (float)(sum[2] / cal_ok);
+      if (fabsf(bx) < 3.0f && fabsf(by) < 3.0f && fabsf(bz) < 3.0f) {
+        gyro_bias[0] = bx;
+        gyro_bias[1] = by;
+        gyro_bias[2] = bz;
+        ESP_LOGI(TAG, "陀螺零偏: X %.2f Y %.2f Z %.2f dps (n=%d)", bx, by, bz,
+                 cal_ok);
+        /* 引导页结论行：只放中文结论（18 号字放不下三个零偏数值），
+           零偏值走串口日志（上面那行 ESP_LOGI） */
+        boot_log_line("陀螺仪零偏校准完成！", true);
+      } else {
+        ESP_LOGW(TAG, "陀螺零偏异常(%.2f %.2f %.2f dps)，疑似开机时在动：跳过校准",
+                 bx, by, bz);
+        boot_log_line("陀螺仪零偏校准跳过！", false);
+      }
+    } else {
+      ESP_LOGW(TAG, "陀螺零偏校准样本不足(%d/%d)，跳过", cal_ok, cal_samples);
+      boot_log_line("陀螺仪零偏校准跳过！", false);
+    }
+  }
+
+  boot_report(BOOT_PART_IMU, 100, imu_ok ? "传感器全部就绪" : "陀螺仪不可用");
+
+  /* 引导阶段已首采一次（见上面的 AHT20 段）⇒ 直接用它的结果初始化，
+     主界面第一帧就有温湿度，不必等主循环 5s 边界。气压仍由主循环的
+     BMP280 forced 转换出值（首采只做 AHT20，方案 A 不改气压路径）。 */
+  float temperature = boot_env_temp;
+  float humidity = boot_env_hum;
+  float pressure = 0.0f;
+  bool env_temp_valid = boot_env_ok; /* AHT20 是否已成功读到过值 */
+
+  /* 【锚点 A5】主循环 50ms 节拍（哨兵断点放在这里的常驻行：1 Hz ⇒ GDB 的
+     continue 最多等 ~1 s，不会因为断点被删光而永久挂住）。
+     每拍：一次 SPI 事务读回 14 字节 IMU 帧 → 互补滤波解算姿态 → 刷 GUI，
+           并顺带轮询 AHT20 结果（非阻塞，没转换完就跳过本拍）；
+     每 20 拍（1s）：采样率统计 + WiFi RSSI + 状态栏 + 串口日志（用缓存值）；
+     每 100 拍（5s）：触发 AHT20 一次 + BMP280 单次转换（forced）→ 刷环境卡。
+     gui_* 接口自带互斥锁与变化节流，这里不直接调用任何 LVGL 函数。 */
+  const TickType_t period = pdMS_TO_TICKS(50);
+  const float dt = 0.05f; /* 单位 s，互补滤波用 */
+  TickType_t last_wake = xTaskGetTickCount();
+  TickType_t rate_window_start = last_wake; /* 采样率统计窗口起点 */
+  uint32_t tick = 0;
+  uint32_t imu_frame_cnt = 0;
+  float roll = 0.0f, pitch = 0.0f, yaw = 0.0f;
 
   while (1) {
-    // 读取 AHT20 温湿度
-    esp_err_t ret = aht20_read_temperature_humidity(&temperature, &humidity);
-    if (ret != ESP_OK) {
-      ESP_LOGW(TAG, "AHT20 read failed (ret=%d), using previous values", ret);
-    }
+    /* ── IMU 采样 + 姿态解算 ── */
+    if (imu_ok) {
+      lsm6ds3_frame_t frame;
+      esp_err_t ret_imu = lsm6ds3_read_all(s_lsm6ds3, &frame);
+      if (ret_imu == ESP_OK) {
+        imu_frame_cnt++;
+        /* 灵敏度对应 lsm6ds3_configure() 的默认量程：
+           加速度 ±2g -> 0.061 mg/LSB；陀螺仪 ±245dps -> 8.75 mdps/LSB */
+        const float ax = (float)frame.accel.x * 0.061e-3f;
+        const float ay = (float)frame.accel.y * 0.061e-3f;
+        const float az = (float)frame.accel.z * 0.061e-3f;
+        const float gx = (float)frame.gyro.x * 8.75e-3f - gyro_bias[0];
+        const float gy = (float)frame.gyro.y * 8.75e-3f - gyro_bias[1];
+        const float gz = (float)frame.gyro.z * 8.75e-3f - gyro_bias[2];
 
-    // 读取 BMP280 气压
-    if (s_bmp280_present) {
+        /* 加速度给出的重力方向角 */
+        const float roll_acc = atan2f(ay, az) * 57.29578f;
+        const float pitch_acc =
+            atan2f(-ax, sqrtf(ay * ay + az * az)) * 57.29578f;
 
-      float bmp280_temp = 0.0f;
-      esp_err_t ret_p =
-          bmp280_read_float(&s_bmp280_dev, &bmp280_temp, &pressure, NULL);
-      if (ret_p != ESP_OK) {
-        ESP_LOGW(TAG, "BMP280 read failed (ret=%d)", ret_p);
+        /* 互补滤波（alpha = 0.98）：陀螺积分给高频，加速度做低频校正 */
+        roll = 0.98f * (roll + gx * dt) + 0.02f * roll_acc;
+        pitch = 0.98f * (pitch + gy * dt) + 0.02f * pitch_acc;
+        yaw += gz * dt; /* 无磁力计：航向只能积分，零偏已校准但仍有温漂 */
+        if (yaw >= 180.0f) {
+          yaw -= 360.0f;
+        } else if (yaw < -180.0f) {
+          yaw += 360.0f;
+        }
+
+        const gui_attitude_t attitude = {.roll_deg = roll,
+                                         .pitch_deg = pitch,
+                                         .yaw_deg = yaw,
+                                         .accel_x_g = ax,
+                                         .accel_y_g = ay,
+                                         .accel_z_g = az,
+                                         .valid = true};
+        gui_update_attitude(&attitude);
+
+        const gui_gyro_t gyro = {.gyro_x_dps = gx,
+                                 .gyro_y_dps = gy,
+                                 .gyro_z_dps = gz,
+                                 .valid = true};
+        gui_update_gyro(&gyro);
       } else {
-        pressure /= 1000.0f;
+        ESP_LOGW(TAG, "lsm6ds3_read_all failed: %s", esp_err_to_name(ret_imu));
       }
     }
 
-    ESP_LOGI(TAG,
-             "wifi信号强度: %d dBm, "
-             "温度: %.1f℃  湿度: %.1f%%  气压: %.1f 千帕",
-             wifi_get_rssi(), temperature, humidity, pressure);
+    const uint32_t tick_now = ++tick;
 
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    /* ── AHT20：每拍检查一次结果（未在测量时只是一次空判断，几乎零开销） ──
+       读到新值立刻刷卡片；ESP_ERR_NOT_FINISHED = 还没转换完，静默跳过本拍。 */
+    if (s_aht20_measuring) {
+      const esp_err_t ret_aht = aht20_poll_measurement(&temperature, &humidity);
+      if (ret_aht == ESP_OK) {
+        env_temp_valid = true;
+        env_publish(temperature, humidity, pressure, env_temp_valid);
+      } else if (ret_aht != ESP_ERR_NOT_FINISHED) {
+        ESP_LOGW(TAG, "AHT20 read failed (ret=%d), keeping last values",
+                 ret_aht);
+      }
+    }
+
+    /* ── 每 1s：采样率统计 + 状态栏 + 串口日志（环境量用缓存值，不做总线访问） ── */
+    if (tick_now % 20u == 0u) {
+      /* 采样率按真实经过时间算（原来写死 *2 会把 20Hz 显示成 40Hz；
+         AHT20 已改为非阻塞，窗口现在接近整 1s） */
+      const TickType_t rate_now = xTaskGetTickCount();
+      const uint32_t window_ms =
+          (uint32_t)((rate_now - rate_window_start) * portTICK_PERIOD_MS);
+      const int imu_rate_hz =
+          window_ms ? (int)((imu_frame_cnt * 1000u + window_ms / 2u) / window_ms)
+                    : 0;
+      rate_window_start = rate_now;
+      imu_frame_cnt = 0;
+
+      /* ── 状态栏数据：右上角 = IMU 采样率 + NTP 北京时间（未同步 → --:--），
+            气压卡内右侧 = 开机时长 MM:SS ──
+         时间取不到（还没授时成功）时 time_valid = false，界面显示 --:--。 */
+      uint8_t time_hour = 0;
+      uint8_t time_min = 0;
+      const bool time_ok = time_sync_get_hhmm(&time_hour, &time_min);
+      const gui_status_t status = {
+          .rssi_dbm = wifi_get_rssi(),
+          .wifi_connected = wifi_is_connected(),
+          .uptime_s =
+              (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000u),
+          .imu_rate_hz = imu_rate_hz,
+          .time_valid = time_ok,
+          .hour = time_hour,
+          .minute = time_min};
+      gui_update_status(&status);
+
+      char time_text[8];
+      if (time_ok) {
+        snprintf(time_text, sizeof(time_text), "%02u:%02u",
+                 (unsigned)time_hour, (unsigned)time_min);
+      } else {
+        snprintf(time_text, sizeof(time_text), "--:--");
+      }
+      ESP_LOGI(TAG,
+               "wifi: %d dBm, time: %s, T: %.1fC, H: %.1f%%, P: %.1f kPa, "
+               "IMU %dHz (roll %.1f pitch %.1f yaw %.1f)",
+               wifi_get_rssi(), time_text, temperature, humidity, pressure,
+               imu_rate_hz, roll, pitch, yaw);
+    }
+
+    /* ── 每 5s：触发 AHT20 + BMP280 单次转换（forced）→ 刷环境卡 ──
+       环境温湿度时间常数是分钟级，1Hz 采样没有信息量，只会让 AHT20 长期处于
+       ~10% 的测量占空比（还有轻微自热）。降到 0.2Hz 后占空比 ~2%。
+       触发与读数分离：这里只发触发命令，值由上面那段在约 100ms 后读到并刷卡片。 */
+    if (tick_now % 100u == 0u) {
+      if (!s_aht20_measuring) {
+        const esp_err_t ret_aht = aht20_start_measurement();
+        if (ret_aht != ESP_OK) {
+          /* 引导阶段就没应答过（s_aht20_present=false）的芯片降为 D 级：
+             开机已有 W 级说明，这里再每 5s 刷屏没有信息量 */
+          if (s_aht20_present) {
+            ESP_LOGW(TAG, "AHT20 trigger failed (ret=%d), keeping last values",
+                     ret_aht);
+          } else {
+            ESP_LOGD(TAG, "AHT20 未就绪，跳过本次触发 (ret=%d)", ret_aht);
+          }
+        }
+      }
+
+      if (s_bmp280_present) {
+        esp_err_t ret_p = bmp280_force_measurement(&s_bmp280_dev);
+        if (ret_p == ESP_OK) {
+          /* forced 转换时间 ≈ 2×(1.25 + 2.3×过采样)，×4 时约 21ms：
+             先等 20ms，再按 10ms 轮询最多 3 次兜底，避免读到上一轮数据。 */
+          bool busy = true;
+          vTaskDelay(2); /* 2 tick = 20ms（CONFIG_FREERTOS_HZ=100） */
+          for (int i = 0; i < 3; i++) {
+            if (bmp280_is_measuring(&s_bmp280_dev, &busy) != ESP_OK || !busy) {
+              break;
+            }
+            vTaskDelay(1);
+          }
+          float bmp280_temp = 0.0f;
+          float pressure_pa = 0.0f;
+          ret_p = bmp280_read_float(&s_bmp280_dev, &bmp280_temp, &pressure_pa,
+                                    NULL);
+          if (ret_p == ESP_OK) {
+            pressure = pressure_pa / 1000.0f; /* Pa -> kPa */
+          }
+          (void)bmp280_temp; /* 温度以 AHT20 为准 */
+        }
+        if (ret_p != ESP_OK) {
+          ESP_LOGW(TAG, "BMP280 read failed (ret=%d)", ret_p);
+        }
+      }
+
+      env_publish(temperature, humidity, pressure, env_temp_valid);
+    }
+
+    vTaskDelayUntil(&last_wake, period);
   }
 }
 
@@ -423,6 +1082,7 @@ static void usb_serial_jtag_task(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
+
 
 /*
  * FIFO 测试开关：
@@ -573,8 +1233,22 @@ static void usb_serial_jtag_task(void *pvParameters) {
 //   }
 // }
 
+#if APP_PANIC_DRILL
+/** P3 panic 演练：写空指针 ⇒ StoreProhibited ⇒ panic handler（当前核心）。
+    noinline 让 PC 落在本函数内部，GDB 里 `bt` 一眼能看出是演练触发的。 */
+static void __attribute__((noinline)) panic_drill_null_write(void) {
+  ESP_LOGE(TAG, "P3 演练：人为制造 panic（空指针写）");
+  volatile int *null_ptr = (volatile int *)0;
+  *null_ptr = 0x5A5A5A5A; /* 触发 StoreProhibited 异常 */
+}
+#endif /* APP_PANIC_DRILL */
+
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
+
+  /* 时区尽早装上：数字复位保留 RTC/系统时间，若不先设 TZ，
+     开机最初几十毫秒里的时间会按 UTC 显示（差 8 小时）。 */
+  time_sync_apply_tz();
   // ── 屏幕：esp_lcd_ili9341 (^2.1.0) 初始化 + 官方 test_apps 同款自检 ──
   ESP_ERROR_CHECK(lcd_init());
 #if APP_LCD_SELF_TEST
@@ -582,11 +1256,36 @@ void app_main(void) {
   ESP_ERROR_CHECK(lcd_test_solid_colors());
   ESP_ERROR_CHECK(lcd_test_color_bars());
 #endif
+  /* PSRAM 容量 / 余量：esp_psram_get_size() 返回的是**芯片总容量**（8MB）——
+     原来把它当"可用"打印，所以两个数字必然一模一样（A4 修正）。真正的可用量
+     必须走堆查询 MALLOC_CAP_SPIRAM（rodata 搬到 PSRAM 的部分会被扣掉）。 */
+  const size_t psram_total = esp_psram_get_size();
+  const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  ESP_LOGI(TAG2, "%s, 总容量=%u B, 可用=%u B (%.1f%%)",
+           esp_psram_is_initialized() ? "已启用" : "未启用",
+           (unsigned)psram_total, (unsigned)psram_free,
+           psram_total ? (100.0f * (float)psram_free / (float)psram_total) : 0.0f);
+
 
 #if APP_RUN_LVGL_BENCHMARK
   // 顺序要求：lcd_test_* 注册的 on_color_trans_done 会被 lvgl_port_add_disp
-  // 覆盖，所以自检必须在 LVGL 接管 panel IO 之前跑完，之后也不能再调 lcd_test_*。
+  // 覆盖，所以自检必须在 LVGL 接管 panel IO 之前跑完，之后也不能再调
+  // lcd_test_*。
   lvgl_benchmark_init();
+#endif
+
+#if APP_RUN_IMU_GUI
+  /* 姿态仪 GUI：内部完成 lvgl_port_init + lvgl_port_add_disp，接管显示；
+     之后所有界面更新只能走 gui_* 接口（内部自行加锁）。 */
+  ESP_ERROR_CHECK(gui_init());
+#endif
+  /* 【锚点 A1】引导页此刻才存在（gui_init 里建好）⇒ 初始化日志只能在这里之后
+     上报；LCD 与 PSRAM 都是上面刚验过的，先补两行结论。APP_RUN_IMU_GUI=0 时
+     gui_boot_log() 因引导页不存在而静默丢弃，不影响功能。 */
+  boot_log_line("LCD显示屏就绪！", true);
+  boot_log_psram(psram_total, psram_free);
+#if APP_RUN_IMU_GUI
+  boot_log_line("显示屏GUI就绪！", true);
 #endif
   // lsm6ds3_init_and_check();
   // gpio_config_t int_cfg = {
@@ -604,17 +1303,94 @@ void app_main(void) {
   // ESP_ERROR_CHECK(
   //     gpio_isr_handler_add(PIN_LSM6DS3_INT1, lsm6ds3_int1_isr, NULL));
 
-  xTaskCreatePinnedToCore(wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4,
-                          NULL, PRO_CPU_NUM);
+  const BaseType_t task_wifi_ok = xTaskCreatePinnedToCore(
+      wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4, NULL, PRO_CPU_NUM);
 
-  xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
-                          SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
+  const BaseType_t task_sensor_ok =
+      xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
+                              SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
 
-  xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task", 4096,
-                          NULL, 2, NULL, APP_CPU_NUM);
+  const BaseType_t task_usb_ok = xTaskCreatePinnedToCore(
+      usb_serial_jtag_task, "usb_serial_jtag_task", 4096, NULL, 2, NULL,
+      APP_CPU_NUM);
+
+  /* 三个常驻任务全部建好：栈不足时 xTaskCreatePinnedToCore 返回
+     errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY（以前返回值被丢掉，任务没起来只能
+     靠翻串口日志发现）⇒ 引导页上给一行 x/3 结论。 */
+  const int tasks_started = (int)(task_wifi_ok == pdPASS) +
+                            (int)(task_sensor_ok == pdPASS) +
+                            (int)(task_usb_ok == pdPASS);
+  char tasks_line[32];
+  snprintf(tasks_line, sizeof(tasks_line), "%d个任务已启动！", tasks_started);
+  boot_log_line(tasks_line, tasks_started == 3);
 
   // xTaskCreatePinnedToCore(lsm6ds3_fifo, "lsm6ds3_fifo", 4096, NULL, 5,
   //                         &s_lsm6ds3_fifo_task, APP_CPU_NUM);
+
+#if APP_BOOT_SCREEN && APP_RUN_IMU_GUI
+  /* 【锚点 A4】引导页看门狗（app_main 兼任，不新增任务）──
+     两个耗时环节已在各自任务里并行推进（IMU 初始化+0.6s 校准 ∥ WiFi 连接+NTP 授时），
+     这里只做三件事：
+       1) 动画下限 floor：每 100ms 抬 3%，让进度条始终匀速前进
+          （否则 IMU 端 0.7s 就报满 50%，会看到进度条瞬间跳一半）；
+       2) 完成判定：两半边都到 100% 且已显示 ≥ APP_BOOT_MIN_MS；
+       3) 兜底：超过 APP_BOOT_MAX_MS 直接进主界面（此时没授到时时间显示 --:--）。 */
+  const TickType_t boot_start_tick = xTaskGetTickCount();
+  int32_t floor_pct = 0;
+  bool boot_ready = false;
+  while (1) {
+    const uint32_t boot_ms =
+        (uint32_t)((xTaskGetTickCount() - boot_start_tick) * portTICK_PERIOD_MS);
+    const uint32_t overall = boot_overall_pct();
+
+    if (s_boot_done[BOOT_PART_IMU] && s_boot_done[BOOT_PART_WIFI] &&
+        boot_ms >= APP_BOOT_MIN_MS) {
+      boot_ready = true;
+      break;
+    }
+    if (boot_ms >= APP_BOOT_MAX_MS) {
+      ESP_LOGW(TAG, "引导超时 %u ms（IMU %u%% / WiFi+授时 %u%%），直接进主界面",
+               (unsigned)boot_ms, (unsigned)s_boot_pct[BOOT_PART_IMU],
+               (unsigned)s_boot_pct[BOOT_PART_WIFI]);
+      break;
+    }
+
+    if (floor_pct < 97) {
+      floor_pct += 3; /* 每 100ms +3% ⇒ 约 3.2s 从 0 走到 97% */
+    }
+    const int32_t shown =
+        ((int32_t)overall > floor_pct) ? (int32_t)overall : floor_pct;
+    gui_boot_progress((uint8_t)(shown > 97 ? 97 : shown), NULL);
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+
+  /* 真实完成值覆盖动画下限：进度条补到 100% → 停留 250ms → 淡入主界面 */
+  gui_boot_progress((uint8_t)100, boot_ready ? "初始化完成" : "初始化超时");
+  /* 引导页最后一行结论：全部环节成功 = 绿色 ✅；兜底超时 = 整行红字
+     （无论如何都会切到主界面，未授到时右上角显示 --:--）。 */
+  boot_log_line(boot_ready ? "系统初始化完成！" : "初始化超时，已继续！",
+                boot_ready);
+  vTaskDelay(pdMS_TO_TICKS(250));
+  gui_boot_finish();
+  ESP_LOGI(TAG, "引导完成: %u ms（IMU %u%% / WiFi+授时 %u%%），已进入姿态仪主界面",
+           (unsigned)((xTaskGetTickCount() - boot_start_tick) *
+                      portTICK_PERIOD_MS),
+           (unsigned)s_boot_pct[BOOT_PART_IMU],
+           (unsigned)s_boot_pct[BOOT_PART_WIFI]);
+#else
+  /* 回退路径：APP_BOOT_SCREEN=0（不做引导页）或本次不是 GUI 主线；
+     gui_boot_finish() 幂等，没有主页面时直接返回。 */
+  gui_boot_finish();
+#endif
+
+#if APP_PANIC_DRILL
+  /* P3 panic 演练：先让引导页/主界面正常跑一会儿（便于抓完整启动日志），
+     再人为制造一次 panic。APP_PANIC_DRILL=0（默认）时这段不参与编译。 */
+  ESP_LOGW(TAG, "APP_PANIC_DRILL=1：%d ms 后制造 panic 演练",
+           (int)APP_PANIC_DRILL_DELAY_MS);
+  vTaskDelay(pdMS_TO_TICKS(APP_PANIC_DRILL_DELAY_MS));
+  panic_drill_null_write();
+#endif
 
   // app_main 完成任务创建后退出，释放自身栈空间,多任务数字越大优先级越高。
   vTaskDelete(NULL);
@@ -624,7 +1400,7 @@ void app_main(void) {
 
 to do list
 
-1：LVGL9.5.0的陀螺仪姿态仪GUI界面。
+1：LVGL9.5.0的陀螺仪姿态仪GUI界面,优化。
 
 
 */

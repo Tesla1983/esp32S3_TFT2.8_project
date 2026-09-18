@@ -103,3 +103,13 @@ nimble/
 lib/
 CMock/
 c_exception/
+AGENT/
+debug/*
+.clinerules/
+run_esp32_ai_loop_mcp.cmd
+AGENT/agents.md
+AGENT/progress.md
+tools/make_boot_font.py
+tools/check_boot_log_width.py
+AGENT/progress.md
+AGENT/agents.md
