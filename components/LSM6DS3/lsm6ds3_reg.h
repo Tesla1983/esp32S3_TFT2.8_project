@@ -33,6 +33,15 @@ extern "C" {
 #define LSM6DS3_REG_INT2_CTRL       0x0Eu
 #define LSM6DS3_REG_WHO_AM_I        0x0Fu
 
+/* ---------------- FUNC_CFG_ACCESS(0x01)：寄存器页访问 ----------------
+   bit7 = FUNC_CFG_EN：1 = 允许访问嵌入式功能页。
+   SparkFun 库把该寄存器叫 RAM_ACCESS(0x01)，其 embeddedPage()/basePage()
+   就是往这里写 0x80 / 0x00。
+   ⚠ 切到嵌入式页后主页面寄存器不可访问，用完必须切回主页面。 */
+#define LSM6DS3_REG_FUNC_CFG_ACCESS     0x01u
+#define LSM6DS3_FUNC_CFG_ACCESS_MAIN     0x00u
+#define LSM6DS3_FUNC_CFG_ACCESS_EMBEDDED 0x80u
+
 #define LSM6DS3_REG_CTRL1_XL        0x10u
 #define LSM6DS3_REG_CTRL2_G         0x11u
 #define LSM6DS3_REG_CTRL3_C         0x12u
@@ -96,6 +105,15 @@ extern "C" {
 #define LSM6DS3_ODR_XL_3330HZ      0x90u
 #define LSM6DS3_ODR_XL_6660HZ      0xA0u
 #define LSM6DS3_ODR_XL_13330HZ     0xB0u
+
+/* BW_XL[1:0]（bit1:bit0）：加速度抗混叠带宽选择。
+   取值与 SparkFun CTRL1_XL 位表一致（BW_XL_400Hz = 0x00 … BW_XL_50Hz = 0x03），
+   仅在 CTRL4_C 的 BW_SCAL_ODR = 0 时生效。
+   ⚠ LSM6DS3TR-C 的 bit1/bit0 是 LPF1_BW_SEL / BW0_XL，含义不同，不可照搬。 */
+#define LSM6DS3_BW_XL_400HZ        0x00u
+#define LSM6DS3_BW_XL_200HZ        0x01u
+#define LSM6DS3_BW_XL_100HZ        0x02u
+#define LSM6DS3_BW_XL_50HZ         0x03u
 
 /* ---------------- CTRL2_G : 陀螺仪 ---------------- */
 /* 量程 FS_G[1:0]（bit1~3），ODR_G[7:4]；±125dps 用 FS_125 位(bit1) */
@@ -265,4 +283,10 @@ extern "C" {
 #define LSM6DS3_CTRL3_BDU          0x40u
 
 /* ---------------- CTRL4_C ---------------- */
-#define LSM6DS3_CTRL4_BW_SCAL_ODR  0x04u   /* BW_SCAL_ODR 位 */
+/* CTRL4_C(0x13) 位表（取自 SparkFun/ST 生成的寄存器描述，单 bit 互不重叠）：
+   bit0 STOP_ON_FTH / bit1 MODE3_EN / bit2 I2C_DISABLE / bit3 DRDY_MSK /
+   bit4 FIFO_TEMP_EN / bit5 INT2_ON_INT1 / bit6 SLEEP_G / bit7 BW_SCAL_ODR。
+   注：本宏原先写成 0x04 并标注 BW_SCAL_ODR，实际 0x04 是 I2C_disable，
+   而 BW_SCAL_ODR = 0x80（0 = 用 CTRL1_XL 的 BW_XL[1:0]；1 = 带宽随 ODR 自动缩放）。*/
+#define LSM6DS3_CTRL4_I2C_DISABLE  0x04u
+#define LSM6DS3_CTRL4_BW_SCAL_ODR  0x80u   /* BW_SCAL_ODR 位 */

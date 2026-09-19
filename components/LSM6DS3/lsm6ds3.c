@@ -9,8 +9,6 @@
 
 #include "lsm6ds3_reg.h"
 
-#define LSM6DS3_MAX_REG_READ_BYTES 128u
-
 esp_err_t lsm6ds3_write_reg(lsm6ds3_t *dev, uint8_t reg, uint8_t value) {
   if (dev == NULL) {
     return ESP_ERR_INVALID_ARG;
@@ -245,6 +243,18 @@ esp_err_t lsm6ds3_read_gyro_raw(lsm6ds3_t *dev, lsm6ds3_raw_xyz_t *raw) {
   return ESP_OK;
 }
 
+/* ---- 灵敏度（mg/LSB、mdps/LSB）唯一来源 ------------------------------
+ * 未走 lsm6ds3_configure_custom() 时按 lsm6ds3_configure() 的 ±2g / ±245dps
+ * 用固定常量；否则用按量程换算并存入 dev 的值。
+ */
+static float accel_sens_mg_per_lsb(const lsm6ds3_t *dev) {
+  return (dev->custom) ? dev->accel_mg_per_lsb : 0.061f;
+}
+
+static float gyro_sens_mdps_per_lsb(const lsm6ds3_t *dev) {
+  return (dev->custom) ? dev->gyro_mdps_per_lsb : 8.75f;
+}
+
 esp_err_t lsm6ds3_accel_from_raw(lsm6ds3_t *dev, const lsm6ds3_raw_xyz_t *raw,
                                  lsm6ds3_accel_t *accel) {
   if (dev == NULL || raw == NULL || accel == NULL) {
@@ -253,7 +263,7 @@ esp_err_t lsm6ds3_accel_from_raw(lsm6ds3_t *dev, const lsm6ds3_raw_xyz_t *raw,
 
   /* 灵敏度：未走 configure_custom 时按默认 ±2g 的 0.061 mg/LSB 换算；
    * 否则使用 configure_custom 时按量程存入的 accel_mg_per_lsb。 */
-  const float mg_per_lsb = (dev->custom) ? dev->accel_mg_per_lsb : 0.061f;
+  const float mg_per_lsb = accel_sens_mg_per_lsb(dev);
 
   accel->x_g = raw->x * (mg_per_lsb / 1000.0f);
   accel->y_g = raw->y * (mg_per_lsb / 1000.0f);
@@ -286,7 +296,7 @@ esp_err_t lsm6ds3_gyro_from_raw(lsm6ds3_t *dev, const lsm6ds3_raw_xyz_t *raw,
 
   /* 灵敏度：未走 configure_custom 时按默认 ±245dps 的 8.75 mdps/LSB 换算；
    * 否则使用 configure_custom 时按量程存入的 gyro_mdps_per_lsb。 */
-  const float mdps_per_lsb = (dev->custom) ? dev->gyro_mdps_per_lsb : 8.75f;
+  const float mdps_per_lsb = gyro_sens_mdps_per_lsb(dev);
 
   gyro->x_dps = raw->x * (mdps_per_lsb / 1000.0f);
   gyro->y_dps = raw->y * (mdps_per_lsb / 1000.0f);
@@ -311,6 +321,25 @@ esp_err_t lsm6ds3_read_gyro(lsm6ds3_t *dev, lsm6ds3_gyro_t *gyro) {
   return lsm6ds3_gyro_from_raw(dev, &raw, gyro);
 }
 
+/* ---- 单个原始码换算（等价 SparkFun calcAccel() / calcGyro()） ---- */
+
+float lsm6ds3_accel_raw_to_g(const lsm6ds3_t *dev, int16_t raw) {
+  if (dev == NULL) {
+    return 0.0f;
+  }
+
+  return (float)raw * (accel_sens_mg_per_lsb(dev) / 1000.0f);
+}
+
+float lsm6ds3_gyro_raw_to_dps(const lsm6ds3_t *dev, int16_t raw) {
+  if (dev == NULL) {
+    return 0.0f;
+  }
+
+  /* 不扣零偏；需要扣零偏用 lsm6ds3_gyro_apply_bias()。 */
+  return (float)raw * (gyro_sens_mdps_per_lsb(dev) / 1000.0f);
+}
+
 esp_err_t lsm6ds3_read_temperature(lsm6ds3_t *dev, float *temperature_c) {
   if (temperature_c == NULL) {
     return ESP_ERR_INVALID_ARG;
@@ -332,6 +361,44 @@ esp_err_t lsm6ds3_read_temperature(lsm6ds3_t *dev, float *temperature_c) {
    * 25°C + raw / 16
    */
   *temperature_c = 25.0f + ((float)raw / 16.0f);
+
+  return ESP_OK;
+}
+
+esp_err_t lsm6ds3_read_temp_raw(lsm6ds3_t *dev, int16_t *raw) {
+  if (raw == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  uint8_t buf[2];
+
+  esp_err_t ret =
+      lsm6ds3_read_regs(dev, LSM6DS3_REG_OUT_TEMP_L, buf, sizeof(buf));
+
+  if (ret != ESP_OK) {
+    return ret;
+  }
+
+  *raw = le_i16(buf);
+
+  return ESP_OK;
+}
+
+esp_err_t lsm6ds3_read_temperature_f(lsm6ds3_t *dev, float *temperature_f) {
+  if (temperature_f == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  float c = 0.0f;
+
+  esp_err_t ret = lsm6ds3_read_temperature(dev, &c);
+
+  if (ret != ESP_OK) {
+    return ret;
+  }
+
+  /* C → F：F = C * 9 / 5 + 32 */
+  *temperature_f = (c * 9.0f / 5.0f) + 32.0f;
 
   return ESP_OK;
 }
@@ -470,6 +537,27 @@ static esp_err_t map_gyro_fs(uint16_t dps, uint8_t *enc, float *mdps_per_lsb) {
   return ESP_OK;
 }
 
+/* 带宽 Hz -> CTRL1_XL 的 BW_XL[1:0]（0 视作 400，与 SparkFun default 分支一致） */
+static esp_err_t map_accel_bw(uint16_t hz, uint8_t *enc) {
+  switch (hz) {
+  case 0u:
+  case 400u:
+    *enc = LSM6DS3_BW_XL_400HZ;
+    return ESP_OK;
+  case 200u:
+    *enc = LSM6DS3_BW_XL_200HZ;
+    return ESP_OK;
+  case 100u:
+    *enc = LSM6DS3_BW_XL_100HZ;
+    return ESP_OK;
+  case 50u:
+    *enc = LSM6DS3_BW_XL_50HZ;
+    return ESP_OK;
+  default:
+    return ESP_ERR_INVALID_ARG;
+  }
+}
+
 void lsm6ds3_config_defaults(lsm6ds3_config_t *cfg) {
   if (cfg == NULL) {
     return;
@@ -481,6 +569,8 @@ void lsm6ds3_config_defaults(lsm6ds3_config_t *cfg) {
   cfg->gyro_odr_hz = 104u;
   cfg->gyro_range_dps = 245u;
   cfg->temperature_enabled = true;
+  cfg->accel_bw_hz = 400u;
+  cfg->accel_odr_off = false;
 }
 
 esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
@@ -489,7 +579,7 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
     return ESP_ERR_INVALID_ARG;
   }
 
-  uint8_t accel_odr = 0u, accel_fs = 0u;
+  uint8_t accel_odr = 0u, accel_fs = 0u, accel_bw = 0u;
   uint8_t gyro_odr = 0u, gyro_fs = 0u;
   float accel_mg = 0.0f;
   float gyro_mdps = 0.0f;
@@ -501,6 +591,9 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
     if (ret != ESP_OK)
       return ret;
     ret = map_accel_fs(cfg->accel_range_g, &accel_fs, &accel_mg);
+    if (ret != ESP_OK)
+      return ret;
+    ret = map_accel_bw(cfg->accel_bw_hz, &accel_bw);
     if (ret != ESP_OK)
       return ret;
   }
@@ -533,10 +626,18 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
   if (ret != ESP_OK)
     return ret;
 
-  /* 加速度：禁用则写 0（断电） */
-  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL1_XL,
-                          cfg->accel_enabled ? (uint8_t)(accel_odr | accel_fs)
-                                             : 0u);
+  /* 加速度：禁用则写 0（断电）；否则 ODR + 量程 + 带宽 BW_XL[1:0] */
+  ret = lsm6ds3_write_reg(
+      dev, LSM6DS3_REG_CTRL1_XL,
+      cfg->accel_enabled ? (uint8_t)(accel_odr | accel_fs | accel_bw) : 0u);
+  if (ret != ESP_OK)
+    return ret;
+
+  /* 带宽来源：CTRL4_C 的 BW_SCAL_ODR
+     （0 = 使用上面的 BW_XL[1:0]；1 = 带宽随 ODR 自动缩放，BW_XL 被硬件忽略）。*/
+  ret = lsm6ds3_reg_modify(
+      dev, LSM6DS3_REG_CTRL4_C, LSM6DS3_CTRL4_BW_SCAL_ODR,
+      (cfg->accel_enabled && cfg->accel_odr_off) ? LSM6DS3_CTRL4_BW_SCAL_ODR : 0u);
   if (ret != ESP_OK)
     return ret;
 
@@ -576,6 +677,82 @@ esp_err_t lsm6ds3_reg_modify(lsm6ds3_t *dev, uint8_t reg, uint8_t mask,
     return ret;
   cur = (uint8_t)((cur & (uint8_t)~mask) | (value & mask));
   return lsm6ds3_write_reg(dev, reg, cur);
+}
+
+/* ---- 块读 / 16bit 读（等价 SparkFun readRegisterRegion/readRegisterInt16） ---- */
+
+esp_err_t lsm6ds3_reg_read_block(lsm6ds3_t *dev, uint8_t reg, uint8_t *buf,
+                                 uint16_t len) {
+  if (buf == NULL || len == 0u) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  /* 上限由 lsm6ds3_read_regs() 校验（LSM6DS3_MAX_REG_READ_BYTES）。 */
+  return lsm6ds3_read_regs(dev, reg, buf, (size_t)len);
+}
+
+esp_err_t lsm6ds3_reg_read_i16(lsm6ds3_t *dev, uint8_t reg, int16_t *value) {
+  if (value == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  uint8_t buf[2];
+
+  esp_err_t ret = lsm6ds3_read_regs(dev, reg, buf, sizeof(buf));
+
+  if (ret != ESP_OK) {
+    return ret;
+  }
+
+  /* LSM6DS3 的 16bit 寄存器：低地址 = LSB（小端）。 */
+  *value = le_i16(buf);
+
+  return ESP_OK;
+}
+
+esp_err_t lsm6ds3_reg_read_u16(lsm6ds3_t *dev, uint8_t reg, uint16_t *value) {
+  if (value == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  uint8_t buf[2];
+
+  esp_err_t ret = lsm6ds3_read_regs(dev, reg, buf, sizeof(buf));
+
+  if (ret != ESP_OK) {
+    return ret;
+  }
+
+  *value = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+
+  return ESP_OK;
+}
+
+/* ---- 页切换（FUNC_CFG_ACCESS） ---- */
+
+esp_err_t lsm6ds3_page_set(lsm6ds3_t *dev, lsm6ds3_page_t page) {
+  if (dev == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  switch (page) {
+  case LSM6DS3_PAGE_MAIN:
+    return lsm6ds3_write_reg(dev, LSM6DS3_REG_FUNC_CFG_ACCESS,
+                             LSM6DS3_FUNC_CFG_ACCESS_MAIN);
+  case LSM6DS3_PAGE_EMBEDDED:
+    return lsm6ds3_write_reg(dev, LSM6DS3_REG_FUNC_CFG_ACCESS,
+                             LSM6DS3_FUNC_CFG_ACCESS_EMBEDDED);
+  default:
+    return ESP_ERR_INVALID_ARG;
+  }
+}
+
+esp_err_t lsm6ds3_embedded_page(lsm6ds3_t *dev) {
+  return lsm6ds3_page_set(dev, LSM6DS3_PAGE_EMBEDDED);
+}
+
+esp_err_t lsm6ds3_base_page(lsm6ds3_t *dev) {
+  return lsm6ds3_page_set(dev, LSM6DS3_PAGE_MAIN);
 }
 
 /* ---- 批量读取：OUT_TEMP_L(0x20) 起一次读 14 字节 ---- */

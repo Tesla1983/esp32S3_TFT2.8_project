@@ -19,4 +19,5 @@ dependencies:
   espressif/led_strip: ^3.0.3
   espressif/esp_lcd_ili9341: ^2.1.0
   espressif/esp_lvgl_port: ^2.9.0
-  lvgl/lvgl: ^9.5.0
+  lvgl/lvgl: ^9.6.0
+  espressif/button: ^4.2.1

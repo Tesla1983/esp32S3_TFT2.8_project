@@ -2,7 +2,7 @@ idf_component_register(SRCS "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_te
                             "fonts/lv_font_boot_cjk_18.c"
                     INCLUDE_DIRS "." "fonts"
                     PRIV_REQUIRES lvgl esp_lvgl_port LSM6DS3
-                                  esp_lcd esp_driver_spi
+                                  esp_lcd esp_driver_spi button
                                   esp_event esp_netif esp_wifi nvs_flash esp_psram
                                   esp_driver_usb_serial_jtag)
 

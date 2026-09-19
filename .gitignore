@@ -113,3 +113,5 @@ tools/make_boot_font.py
 tools/check_boot_log_width.py
 AGENT/progress.md
 AGENT/agents.md
+AGENT/agents.md
+AGENT/progress.md

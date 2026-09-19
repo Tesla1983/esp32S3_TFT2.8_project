@@ -1,16 +1,20 @@
 #include "WS2812_led.h"
 #include "bmp280.h"
+#include "button_gpio.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "esp_psram.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "gui.h"
 #include "i2cdev.h"
+#include "iot_button.h"
 #include "lcd.h"
 #include "lcd_test.h"
 #include "led_strip.h"
@@ -23,15 +27,15 @@
 #include "wifi.h"
 #include <driver/usb_serial_jtag.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "esp_heap_caps.h"
-#include "esp_psram.h"
 
 static const char *TAG = "MAIN";
 static const char *TAG1 = "USB_SERIAL_JTAG";
 static const char *TAG2 = "PSRAM";
+static const char *TAG3 = "BUTTON";
 
 #define I2C_MASTER_SCL_IO GPIO_NUM_3 /*!< GPIO number for I2C master clock */
 #define I2C_MASTER_SDA_IO GPIO_NUM_9 /*!< GPIO number for I2C master data  */
@@ -49,8 +53,11 @@ static const char *TAG2 = "PSRAM";
 #define PIN_LSM6DS3_CS GPIO_NUM_7
 #define PIN_LSM6DS3_INT1 GPIO_NUM_46
 
-/* WHO_AM_I 校验重试次数：上电初期 SPI 首帧偶发读到 0x40（见 lsm6ds3_init_and_check）。
-   3 次 × 50ms 足以覆盖偶发失败，又不会明显拖慢开机。 */
+#define PIN_BUTTON GPIO_NUM_4
+
+/* WHO_AM_I 校验重试次数：上电初期 SPI 首帧偶发读到 0x40（见
+   lsm6ds3_init_and_check）。 3 次 × 50ms 足以覆盖偶发失败，又不会明显拖慢开机。
+ */
 #define LSM6DS3_WHO_RETRY 3
 
 #define buffer_jtag_size 1024
@@ -78,13 +85,13 @@ static const char *TAG2 = "PSRAM";
 #define APP_RUN_IMU_GUI 1
 
 /* ── 开机引导页（初始化进度）──────────────────────────────────────────────
-   1 = 上电先显示引导页：IMU 初始化/零偏校准 与 WiFi 连接/NTP 授时 **并行**推进，
-       进度条走完（或 APP_BOOT_MAX_MS 兜底超时）后淡入姿态仪主界面；
+   1 = 上电先显示引导页：IMU 初始化/零偏校准 与 WiFi 连接/NTP 授时
+   **并行**推进， 进度条走完（或 APP_BOOT_MAX_MS 兜底超时）后淡入姿态仪主界面；
    0 = 回退开关：不做引导页，直接进主界面（gui_init() 建好的引导页立刻切走）。
    进度模型：两个耗时环节各占 50%，由各自任务上报自己那半边 0..100，
    app_main 加权汇总 + 动画下限 + 兜底超时。 */
 #define APP_BOOT_SCREEN 1
-#define APP_BOOT_MIN_MS 2000  /* 引导页最短显示时间，避免一闪而过 */
+#define APP_BOOT_MIN_MS 2000 /* 引导页最短显示时间，避免一闪而过 */
 #define APP_BOOT_MAX_MS 16000 /* 最长：WiFi 连接 10s + NTP 授时 5s + 余量 */
 
 /* ── P3 panic 演练开关（默认 0 = 不编译进固件）────────────────────────────
@@ -93,9 +100,11 @@ static const char *TAG2 = "PSRAM";
          ① `ESP_DEBUG_OCDAWARE=y` 时 panic 是否**停住 CPU**（而不是直接重启）；
          ② halt 期间看门狗/复位源会不会把芯片拉回（AGENT/agents.md 规则 14）。
    演练时先起 OpenOCD（不要 -c reset，避免清掉现场）再 attach GDB 看 backtrace；
-   复位（RST 键或重新烧录）即恢复。证据记录见 debug/README.md「P3 panic 演练」。 */
+   复位（RST 键或重新烧录）即恢复。证据记录见 debug/README.md「P3 panic 演练」。
+ */
 #define APP_PANIC_DRILL 0
-#define APP_PANIC_DRILL_DELAY_MS 3000 /* 引导页走完后 3s，便于先抓完整启动日志 */
+#define APP_PANIC_DRILL_DELAY_MS                                               \
+  3000 /* 引导页走完后 3s，便于先抓完整启动日志 */
 
 typedef enum {
   BOOT_PART_IMU = 0, /* I2C/BMP280/AHT20/LSM6DS3 初始化 + 陀螺零偏校准 */
@@ -108,8 +117,9 @@ static uint8_t s_boot_pct[BOOT_PART_NUM]; /* 各半边的 0..100 */
 static bool s_boot_done[BOOT_PART_NUM];
 #endif
 
-/** 总进度 = 两半边的平均值（任意半边没上报过就是 0）。必须定义在 boot_report 之前。
-    关掉引导页（APP_BOOT_SCREEN=0）时没人调用它，用 unused 属性免掉 -Wunused-function。 */
+/** 总进度 = 两半边的平均值（任意半边没上报过就是 0）。必须定义在 boot_report
+   之前。 关掉引导页（APP_BOOT_SCREEN=0）时没人调用它，用 unused 属性免掉
+   -Wunused-function。 */
 static uint32_t __attribute__((unused)) boot_overall_pct(void) {
 #if APP_BOOT_SCREEN
   return ((uint32_t)s_boot_pct[BOOT_PART_IMU] +
@@ -143,11 +153,11 @@ static void boot_report(boot_part_t part, uint8_t pct, const char *msg) {
 }
 #else
 /* 关掉引导页时上报变空操作：调用点保持不动，方便来回切开关 */
-#define boot_report(part, pct, msg) \
-  do {                              \
-    (void)(part);                   \
-    (void)(pct);                    \
-    (void)(msg);                    \
+#define boot_report(part, pct, msg)                                            \
+  do {                                                                         \
+    (void)(part);                                                              \
+    (void)(pct);                                                               \
+    (void)(msg);                                                               \
   } while (0)
 #endif
 
@@ -158,7 +168,8 @@ static void boot_report(boot_part_t part, uint8_t pct, const char *msg) {
  *
  * 串口那一路用独立 TAG "BOOT"，形如：
  *     I (1234) BOOT: AHT20温湿度传感器就绪！ ✅
- * 终端请设成 UTF-8 才能正常显示中文（Windows classic 串口终端默认 GBK 会乱码）。
+ * 终端请设成 UTF-8 才能正常显示中文（Windows classic 串口终端默认 GBK
+ * 会乱码）。
  *
  * 与 boot_report() 的分工：boot_report 只驱动进度条与"当前阶段"（会被下一条
  * 文案覆盖），这里留下的行**不会被覆盖**；GUI 侧是终端式滚动列表，新行在底部
@@ -169,7 +180,8 @@ static void __attribute__((unused)) boot_log_line(const char *text, bool ok) {
 #if APP_BOOT_SCREEN
   gui_boot_log(text, ok);
 #endif
-  /* 串口日志：同一份文案（✅ = 成功行，❌ = 失败行），便于拔了屏也能看初始化结论 */
+  /* 串口日志：同一份文案（✅ = 成功行，❌ =
+   * 失败行），便于拔了屏也能看初始化结论 */
   ESP_LOGI("BOOT", "%s %s", text, ok ? "✅" : "❌");
 }
 
@@ -187,7 +199,8 @@ static void __attribute__((unused)) boot_log_psram(size_t total_bytes,
 }
 
 /**
- * @brief 陀螺仪零偏校准进度回调（由驱动 lsm6ds3_calibrate_gyro 内部按 0..100 回调）。
+ * @brief 陀螺仪零偏校准进度回调（由驱动 lsm6ds3_calibrate_gyro 内部按 0..100
+ * 回调）。
  *
  * 把驱动的校准进度映射到 IMU 环节的 55%..100%，与其它阶段共用 boot_report 的
  * 节流（GUI 侧重复百分比不会产生 LVGL 调用）。ctx 是驱动预留的用户上下文。
@@ -318,14 +331,16 @@ static esp_err_t lsm6ds3_init_and_check(void) {
         break;
       }
     }
-    ESP_LOGW(TAG, "LSM6DS3 初始化第 %d/%d 次失败 (WHO=0x%02X ret=%d cfg=%d)，重试",
+    ESP_LOGW(TAG,
+             "LSM6DS3 初始化第 %d/%d 次失败 (WHO=0x%02X ret=%d cfg=%d)，重试",
              attempt + 1, LSM6DS3_WHO_RETRY, who, who_ret, cfg_ret);
     vTaskDelay(pdMS_TO_TICKS(50));
   }
-  ESP_LOGI(TAG,
-           "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X "
-           "| cfg=%d",
-           who_ret, who, who_m0, who_m3, cfg_ret);
+  ESP_LOGI(
+      TAG,
+      "LSM6DS3 诊断: 正式读 ret=%d val=0x%02X | Mode0=0x%02X | Mode3=0x%02X "
+      "| cfg=%d",
+      who_ret, who, who_m0, who_m3, cfg_ret);
 
   if (who_ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
     ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d",
@@ -542,11 +557,12 @@ static esp_err_t aht20_poll_measurement(float *temperature, float *humidity) {
    也不知道校准有没有完成；而且第一次测量要等主循环 5s 边界才触发，
    进主界面后环境卡要空 4s 左右。现在补成三步：
      ① 软复位 0xBA（手册要求 ≥20ms）；
-     ② 读状态字 0x71 确认就绪：bit7 = busy 必须为 0，bit3 = CAL（校准使能）必须为 1；
-        若 bit3 = 0 说明还没校准，按手册补发一次 0xBE 初始化命令再查；
-     ③ 阻塞式首采一次（触发 0xAC + 每 10ms 轮询，上限同 AHT20_MEASURE_TIMEOUT_TICKS），
-        读到的值直接填进 temperature/humidity ⇒ 切页第一帧就有数。
-   全部耗时实测 ~150ms（就绪 20~60ms + 首采 80~120ms），远小于引导兜底 16s。 */
+     ② 读状态字 0x71 确认就绪：bit7 = busy 必须为 0，bit3 =
+   CAL（校准使能）必须为 1； 若 bit3 = 0 说明还没校准，按手册补发一次 0xBE
+   初始化命令再查； ③ 阻塞式首采一次（触发 0xAC + 每 10ms 轮询，上限同
+   AHT20_MEASURE_TIMEOUT_TICKS）， 读到的值直接填进 temperature/humidity ⇒
+   切页第一帧就有数。 全部耗时实测 ~150ms（就绪 20~60ms + 首采
+   80~120ms），远小于引导兜底 16s。 */
 
 /** 读状态字确认就绪：每轮最多 3 次 ×10ms，两轮之间补发 0xBE */
 #define AHT20_READY_RETRY 3
@@ -576,9 +592,11 @@ static esp_err_t aht20_wait_ready(uint8_t *out_status) {
       vTaskDelay(1); /* 1 tick = 10ms（CONFIG_FREERTOS_HZ=100） */
     }
     if (round == 0) {
-      /* bit3 = 0（未校准）：补发一次初始化/校准命令 0xBE 0x08 0x00，再等 20ms */
+      /* bit3 = 0（未校准）：补发一次初始化/校准命令 0xBE 0x08 0x00，再等 20ms
+       */
       const uint8_t init_cmd[] = {0xBE, 0x08, 0x00};
-      ESP_LOGW(TAG, "AHT20 未校准 (status=0x%02x)，补发初始化命令 0xBE", status);
+      ESP_LOGW(TAG, "AHT20 未校准 (status=0x%02x)，补发初始化命令 0xBE",
+               status);
       aht20_write_raw(init_cmd, sizeof(init_cmd));
       vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -802,14 +820,16 @@ after_bmp280:
         ESP_LOGI("BOOT", "AHT20 首采 %.1f C / %.1f %%", boot_env_temp,
                  boot_env_hum);
       } else {
-        ESP_LOGW(TAG, "AHT20 就绪 (status=0x%02x) 但首次读数失败: %s，稍后 5s 重试",
+        ESP_LOGW(TAG,
+                 "AHT20 就绪 (status=0x%02x) 但首次读数失败: %s，稍后 5s 重试",
                  aht_status, esp_err_to_name(aht_first));
         boot_log_line("AHT20读数失败！", false);
       }
     } else {
-      ESP_LOGW(TAG,
-               "AHT20 未就绪 (status=0x%02x, %s)：温湿度显示 --，每 5s 仍会重试",
-               aht_status, esp_err_to_name(aht_ready));
+      ESP_LOGW(
+          TAG,
+          "AHT20 未就绪 (status=0x%02x, %s)：温湿度显示 --，每 5s 仍会重试",
+          aht_status, esp_err_to_name(aht_ready));
       boot_log_line("AHT20未就绪！", false);
     }
   }
@@ -954,7 +974,8 @@ after_bmp280:
       }
     }
 
-    /* ── 每 1s：采样率统计 + 状态栏 + 串口日志（环境量用缓存值，不做总线访问） ── */
+    /* ── 每 1s：采样率统计 + 状态栏 + 串口日志（环境量用缓存值，不做总线访问）
+     * ── */
     if (tick_now % 20u == 0u) {
       /* 采样率按真实经过时间算（原来写死 *2 会把 20Hz 显示成 40Hz；
          AHT20 已改为非阻塞，窗口现在接近整 1s） */
@@ -962,8 +983,9 @@ after_bmp280:
       const uint32_t window_ms =
           (uint32_t)((rate_now - rate_window_start) * portTICK_PERIOD_MS);
       const int imu_rate_hz =
-          window_ms ? (int)((imu_frame_cnt * 1000u + window_ms / 2u) / window_ms)
-                    : 0;
+          window_ms
+              ? (int)((imu_frame_cnt * 1000u + window_ms / 2u) / window_ms)
+              : 0;
       rate_window_start = rate_now;
       imu_frame_cnt = 0;
 
@@ -986,8 +1008,8 @@ after_bmp280:
 
       char time_text[8];
       if (time_ok) {
-        snprintf(time_text, sizeof(time_text), "%02u:%02u",
-                 (unsigned)time_hour, (unsigned)time_min);
+        snprintf(time_text, sizeof(time_text), "%02u:%02u", (unsigned)time_hour,
+                 (unsigned)time_min);
       } else {
         snprintf(time_text, sizeof(time_text), "--:--");
       }
@@ -1001,7 +1023,8 @@ after_bmp280:
     /* ── 每 5s：触发 AHT20 + BMP280 单次转换（forced）→ 刷环境卡 ──
        环境温湿度时间常数是分钟级，1Hz 采样没有信息量，只会让 AHT20 长期处于
        ~10% 的测量占空比（还有轻微自热）。降到 0.2Hz 后占空比 ~2%。
-       触发与读数分离：这里只发触发命令，值由上面那段在约 100ms 后读到并刷卡片。 */
+       触发与读数分离：这里只发触发命令，值由上面那段在约 100ms 后读到并刷卡片。
+     */
     if (tick_now % 100u == 0u) {
       if (!s_aht20_measuring) {
         const esp_err_t ret_aht = aht20_start_measurement();
@@ -1083,7 +1106,6 @@ static void usb_serial_jtag_task(void *pvParameters) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
-
 
 /*
  * FIFO 测试开关：
@@ -1244,6 +1266,39 @@ static void __attribute__((noinline)) panic_drill_null_write(void) {
 }
 #endif /* APP_PANIC_DRILL */
 
+static void button_event_cb(void *arg, void *user_data) {
+  button_event_t event = (button_event_t)(uintptr_t)user_data;
+  switch (event) {
+  case BUTTON_SINGLE_CLICK:
+    ESP_LOGI(TAG, "按钮单击事件");
+    break;
+  case BUTTON_PRESS_DOWN:
+    ESP_LOGI(TAG, "按钮按下事件");
+    break;
+  case BUTTON_PRESS_UP:
+    ESP_LOGI(TAG, "按钮抬起事件");
+    break;
+  case BUTTON_PRESS_END:
+    ESP_LOGI(TAG, "按钮按下结束事件");
+    break;
+  case BUTTON_DOUBLE_CLICK:
+    ESP_LOGI(TAG, "按钮双击事件");
+    break;
+  case BUTTON_LONG_PRESS_HOLD:
+    ESP_LOGI(TAG, "按钮长按保持事件");
+    break;
+  case BUTTON_LONG_PRESS_UP:
+    ESP_LOGI(TAG, "按钮长按抬起事件");
+    break;
+  case BUTTON_LONG_PRESS_START:
+    ESP_LOGI(TAG, "按钮长按开始事件");
+    break;
+  default:
+    ESP_LOGW(TAG, "未按下按钮: %d", event);
+    break;
+  }
+}
+
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
 
@@ -1265,8 +1320,8 @@ void app_main(void) {
   ESP_LOGI(TAG2, "%s, 总容量=%u B, 可用=%u B (%.1f%%)",
            esp_psram_is_initialized() ? "已启用" : "未启用",
            (unsigned)psram_total, (unsigned)psram_free,
-           psram_total ? (100.0f * (float)psram_free / (float)psram_total) : 0.0f);
-
+           psram_total ? (100.0f * (float)psram_free / (float)psram_total)
+                       : 0.0f);
 
 #if APP_RUN_LVGL_BENCHMARK
   // 顺序要求：lcd_test_* 注册的 on_color_trans_done 会被 lvgl_port_add_disp
@@ -1307,13 +1362,13 @@ void app_main(void) {
   const BaseType_t task_wifi_ok = xTaskCreatePinnedToCore(
       wifi_task, "wifi_task", WIFI_TASK_STACK_SIZE, NULL, 4, NULL, PRO_CPU_NUM);
 
-  const BaseType_t task_sensor_ok =
-      xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
-                              SENSOR_TASK_STACK_SIZE, NULL, 3, NULL, APP_CPU_NUM);
+  const BaseType_t task_sensor_ok = xTaskCreatePinnedToCore(
+      sensor_display_task, "sensor_display_task", SENSOR_TASK_STACK_SIZE, NULL,
+      3, NULL, APP_CPU_NUM);
 
-  const BaseType_t task_usb_ok = xTaskCreatePinnedToCore(
-      usb_serial_jtag_task, "usb_serial_jtag_task", 4096, NULL, 2, NULL,
-      APP_CPU_NUM);
+  const BaseType_t task_usb_ok =
+      xTaskCreatePinnedToCore(usb_serial_jtag_task, "usb_serial_jtag_task",
+                              4096, NULL, 2, NULL, APP_CPU_NUM);
 
   /* 三个常驻任务全部建好：栈不足时 xTaskCreatePinnedToCore 返回
      errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY（以前返回值被丢掉，任务没起来只能
@@ -1330,18 +1385,19 @@ void app_main(void) {
 
 #if APP_BOOT_SCREEN && APP_RUN_IMU_GUI
   /* 【锚点 A4】引导页看门狗（app_main 兼任，不新增任务）──
-     两个耗时环节已在各自任务里并行推进（IMU 初始化+0.6s 校准 ∥ WiFi 连接+NTP 授时），
-     这里只做三件事：
-       1) 动画下限 floor：每 100ms 抬 3%，让进度条始终匀速前进
-          （否则 IMU 端 0.7s 就报满 50%，会看到进度条瞬间跳一半）；
-       2) 完成判定：两半边都到 100% 且已显示 ≥ APP_BOOT_MIN_MS；
-       3) 兜底：超过 APP_BOOT_MAX_MS 直接进主界面（此时没授到时时间显示 --:--）。 */
+     两个耗时环节已在各自任务里并行推进（IMU 初始化+0.6s 校准 ∥ WiFi 连接+NTP
+     授时）， 这里只做三件事： 1) 动画下限 floor：每 100ms 抬
+     3%，让进度条始终匀速前进 （否则 IMU 端 0.7s 就报满
+     50%，会看到进度条瞬间跳一半）； 2) 完成判定：两半边都到 100% 且已显示 ≥
+     APP_BOOT_MIN_MS； 3) 兜底：超过 APP_BOOT_MAX_MS
+     直接进主界面（此时没授到时时间显示 --:--）。 */
   const TickType_t boot_start_tick = xTaskGetTickCount();
   int32_t floor_pct = 0;
   bool boot_ready = false;
   while (1) {
     const uint32_t boot_ms =
-        (uint32_t)((xTaskGetTickCount() - boot_start_tick) * portTICK_PERIOD_MS);
+        (uint32_t)((xTaskGetTickCount() - boot_start_tick) *
+                   portTICK_PERIOD_MS);
     const uint32_t overall = boot_overall_pct();
 
     if (s_boot_done[BOOT_PART_IMU] && s_boot_done[BOOT_PART_WIFI] &&
@@ -1373,11 +1429,11 @@ void app_main(void) {
                 boot_ready);
   vTaskDelay(pdMS_TO_TICKS(250));
   gui_boot_finish();
-  ESP_LOGI(TAG, "引导完成: %u ms（IMU %u%% / WiFi+授时 %u%%），已进入姿态仪主界面",
-           (unsigned)((xTaskGetTickCount() - boot_start_tick) *
-                      portTICK_PERIOD_MS),
-           (unsigned)s_boot_pct[BOOT_PART_IMU],
-           (unsigned)s_boot_pct[BOOT_PART_WIFI]);
+  ESP_LOGI(
+      TAG, "引导完成: %u ms（IMU %u%% / WiFi+授时 %u%%），已进入姿态仪主界面",
+      (unsigned)((xTaskGetTickCount() - boot_start_tick) * portTICK_PERIOD_MS),
+      (unsigned)s_boot_pct[BOOT_PART_IMU],
+      (unsigned)s_boot_pct[BOOT_PART_WIFI]);
 #else
   /* 回退路径：APP_BOOT_SCREEN=0（不做引导页）或本次不是 GUI 主线；
      gui_boot_finish() 幂等，没有主页面时直接返回。 */
@@ -1393,6 +1449,49 @@ void app_main(void) {
   panic_drill_null_write();
 #endif
 
+  button_config_t button_cfg = {
+      .long_press_time = 1000, // 长按时间阈值，单位为毫秒
+      .short_press_time = 300, // 短按时间阈值，单位为毫秒
+  };
+
+  button_gpio_config_t button_gpio_cfg = {
+      .gpio_num = PIN_BUTTON,
+      .active_level = 1,
+      .enable_power_save = false,
+      .disable_pull = false,
+  };
+
+  button_handle_t button_handle = NULL;
+  esp_err_t button_ret =
+      iot_button_new_gpio_device(&button_cfg, &button_gpio_cfg, &button_handle);
+  if (button_ret != ESP_OK) { // 初始化失败 处理
+    ESP_LOGE(TAG, "按钮初始化失败: %s", esp_err_to_name(button_ret));
+    vTaskDelete(NULL);
+    return;
+  }
+
+  iot_button_register_cb(button_handle, BUTTON_SINGLE_CLICK, NULL,
+                         button_event_cb,
+                         (void *)(uintptr_t)BUTTON_SINGLE_CLICK);
+  iot_button_register_cb(button_handle, BUTTON_DOUBLE_CLICK, NULL,
+                         button_event_cb,
+                         (void *)(uintptr_t)BUTTON_DOUBLE_CLICK);
+  iot_button_register_cb(button_handle, BUTTON_LONG_PRESS_START, NULL,
+                         button_event_cb,
+                         (void *)(uintptr_t)BUTTON_LONG_PRESS_START);
+  iot_button_register_cb(button_handle, BUTTON_LONG_PRESS_HOLD, NULL,
+                         button_event_cb,
+                         (void *)(uintptr_t)BUTTON_LONG_PRESS_HOLD);
+  iot_button_register_cb(button_handle, BUTTON_LONG_PRESS_UP, NULL,
+                         button_event_cb,
+                         (void *)(uintptr_t)BUTTON_LONG_PRESS_UP);
+  iot_button_register_cb(button_handle, BUTTON_PRESS_DOWN, NULL,
+                         button_event_cb, (void *)(uintptr_t)BUTTON_PRESS_DOWN);
+  iot_button_register_cb(button_handle, BUTTON_PRESS_UP, NULL, button_event_cb,
+                         (void *)(uintptr_t)BUTTON_PRESS_UP);
+  iot_button_register_cb(button_handle, BUTTON_PRESS_END, NULL, button_event_cb,
+                         (void *)(uintptr_t)BUTTON_PRESS_END);
+  ESP_LOGI(TAG3, "按钮初始化完成，请按下GPIO4 测试");
   // app_main 完成任务创建后退出，释放自身栈空间,多任务数字越大优先级越高。
   vTaskDelete(NULL);
 }
@@ -1401,7 +1500,12 @@ void app_main(void) {
 
 to do list
 
-1：LVGL9.5.0的陀螺仪姿态仪GUI界面,优化。
+1：LVGL9.6.0的陀螺仪姿态仪GUI界面,优化。
+
+2：增加一个按钮控制跳转到第三页面，第三页面铺满显示整个姿态仪的gui，不增加其它传感器的元素。
+
+3：增加一个WS2812初始化页面灯光状态显示，进度条的时候显示黄色，初始化成功后显示绿色，失败显示红色，
+   无论成功失败，灯光都保持结果状态的灯光10秒，然后进入闪烁5秒，最后关闭ws2812状态灯。
 
 
 */

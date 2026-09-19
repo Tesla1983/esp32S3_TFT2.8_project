@@ -11,6 +11,9 @@ extern "C" {
 
 #define LSM6DS3_WHO_AM_I_VALUE 0x69u
 
+/* 单次连续读寄存器的最大字节数（lsm6ds3_reg_read_block 的 len 上限） */
+#define LSM6DS3_MAX_REG_READ_BYTES 128u
+
 typedef struct lsm6ds3_dev_t lsm6ds3_t;
 
 typedef struct {
@@ -63,6 +66,15 @@ typedef struct {
     uint16_t gyro_range_dps;
 
     bool temperature_enabled;
+    /* 加速度抗混叠带宽（CTRL1_XL 的 BW_XL[1:0]）：400/200/100/50 Hz，
+       0 视作 400。对应 SparkFun SensorSettings::accelBandWidth。 */
+    uint16_t accel_bw_hz;
+    /* 带宽来源位（CTRL4_C 的 BW_SCAL_ODR），对应 SparkFun
+       SensorSettings::accelODROff：
+         false = 清 BW_SCAL_ODR，按 accel_bw_hz 取固定带宽（复位默认行为）；
+         true  = 置 BW_SCAL_ODR，带宽随 ODR 自动缩放（accel_bw_hz 被硬件忽略）。*/
+    bool accel_odr_off;
+
 } lsm6ds3_config_t;
 
 /**
@@ -160,6 +172,20 @@ esp_err_t lsm6ds3_read_temperature(
     float *temperature_c
 );
 
+/**
+ * @brief 读温度原始码（换算：25 + raw/16，单位 ℃）＝ SparkFun readRawTemp()。
+ */
+esp_err_t lsm6ds3_read_temp_raw(
+    lsm6ds3_t *dev,
+    int16_t *raw
+);
+
+/** 读华氏温度 ＝ SparkFun readTempF()。 */
+esp_err_t lsm6ds3_read_temperature_f(
+    lsm6ds3_t *dev,
+    float *temperature_f
+);
+
 /* ============================ 配置扩展 ============================ */
 
 /**
@@ -218,6 +244,18 @@ esp_err_t lsm6ds3_gyro_from_raw(
     const lsm6ds3_raw_xyz_t *raw,
     lsm6ds3_gyro_t *gyro
 );
+
+/**
+ * @brief 单个加速度原始码 → g（灵敏度自动跟随量程）＝ SparkFun calcAccel()。
+ *        纯换算，不访问总线；dev 为 NULL 时返回 0.0f。
+ */
+float lsm6ds3_accel_raw_to_g(const lsm6ds3_t *dev, int16_t raw);
+
+/**
+ * @brief 单个陀螺仪原始码 → °/s（**不扣零偏**）＝ SparkFun calcGyro()。
+ *        需要已扣零偏的值时用 lsm6ds3_gyro_apply_bias()。dev 为 NULL 时返回 0.0f。
+ */
+float lsm6ds3_gyro_raw_to_dps(const lsm6ds3_t *dev, int16_t raw);
 
 /* ============================ 陀螺仪零偏校准 ============================ */
 
@@ -319,6 +357,46 @@ esp_err_t lsm6ds3_reg_modify(
     uint8_t mask,
     uint8_t value
 );
+
+/**
+ * @brief 连续读 len 字节（依赖 CTRL3_C 的 IF_INC 自动递增）
+ *        ＝ SparkFun readRegisterRegion()。
+ *        len 上限 LSM6DS3_MAX_REG_READ_BYTES(128)，且不可跨页读取。
+ */
+esp_err_t lsm6ds3_reg_read_block(
+    lsm6ds3_t *dev,
+    uint8_t reg,
+    uint8_t *buf,
+    uint16_t len
+);
+
+/** 读 16bit 有符号寄存器对（低地址 = LSB，小端）＝ SparkFun readRegisterInt16()。 */
+esp_err_t lsm6ds3_reg_read_i16(lsm6ds3_t *dev, uint8_t reg, int16_t *value);
+
+/** 读 16bit 无符号寄存器对（低地址 = LSB，小端）。 */
+esp_err_t lsm6ds3_reg_read_u16(lsm6ds3_t *dev, uint8_t reg, uint16_t *value);
+
+/* ============================ 页切换 ============================ */
+
+/** LSM6DS3 的两套寄存器页。 */
+typedef enum {
+    LSM6DS3_PAGE_MAIN = 0,     /* 主页面：CTRLx / OUTx / FIFO（复位默认） */
+    LSM6DS3_PAGE_EMBEDDED = 1, /* 嵌入式页：写 FUNC_CFG_ACCESS 后可见 */
+} lsm6ds3_page_t;
+
+/**
+ * @brief 切换寄存器页（写 FUNC_CFG_ACCESS(0x01)）。
+ *
+ * ⚠ 切页期间禁止访问另一页的寄存器，用完必须切回 LSM6DS3_PAGE_MAIN；
+ *   否则后续所有配置/读数都会落到错误的页面。
+ */
+esp_err_t lsm6ds3_page_set(lsm6ds3_t *dev, lsm6ds3_page_t page);
+
+/** 切到嵌入式页 ＝ SparkFun embeddedPage()。 */
+esp_err_t lsm6ds3_embedded_page(lsm6ds3_t *dev);
+
+/** 切回主页面 ＝ SparkFun basePage()。 */
+esp_err_t lsm6ds3_base_page(lsm6ds3_t *dev);
 
 /* ============================ FIFO ============================ */
 
