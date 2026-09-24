@@ -1817,11 +1817,53 @@ void app_main(void) {
      开机最初几十毫秒里的时间会按 UTC 显示（差 8 小时）。 */
   time_sync_apply_tz();
   // ── 屏幕：esp_lcd_ili9341 (^2.1.0) 初始化 + 官方 test_apps 同款自检 ──
-  ESP_ERROR_CHECK(lcd_init());
+  /* 🔴 【P0-2 修复】这里**不能**用 ESP_ERROR_CHECK。三条理由：
+     ① LCD 是**外部可插拔部件**（排线/杜邦线），接触不良是这类板子最高频的
+        现场故障，比任何软件缺陷都常见；
+     ② `lcd_init()` 内部本就写了完整错误返回 + `ESP_GOTO_ON_ERROR` + `err:`
+        资源清理（见 lcd.c 末尾），外面再套一层 ESP_ERROR_CHECK 等于把这条
+        精心设计的错误路径整条废掉 —— 是调用方废掉了被调用方的错误处理；
+     ③ ESP_ERROR_CHECK 失败的后果是 `abort()` ⇒ 芯片复位 ⇒ 再失败 ⇒
+        **无限重启**：所有失败模式里唯一"既无法取证（屏不亮、连提示都看不到）、
+        又无法恢复（每次都死在同一处）"的形态。
+     改为显式判错 + 降级：只记一条 E，继续启动。
+
+     降级安全性已逐点核对（无屏时全是无害 no-op，不会 NULL deref）：
+       · gui_init()       → 开头判 lcd_get_panel()==NULL ⇒ 直接返回 INVALID_STATE
+       · gui_update_*     → 入口判 s_lbl_temp / s_dial_case / s_lbl_wifi == NULL
+       · gui_page_show()  → 入口判 s_scr_main / s_scr_attitude == NULL
+       · gui_boot_*       → 入口判 s_bar_boot / s_boot_log == NULL
+       · 下方引导 while   → 由**时间**驱动（boot_ms >= APP_BOOT_MAX_MS），
+                            不依赖进度上报 ⇒ 无屏时照样按时退出，不会卡死
+     可观测性（四条线索全部不依赖屏幕本身）：
+       ① 下方 boot_flow_log_line() 收到 ok=false ⇒ 串口打
+          `BOOT LCD显示屏就绪！ ❌`（拔了屏也能从串口看到根因）；
+       ② 同一行写入 ringlog 留存现场；
+       ③ boot_flow_fail_count() +1 ⇒ 收尾 WS2812 走"初始化失败红灯"；
+       ④ 本条 ESP_LOGE 自身进日志。 */
+  /* 复现"排线接触不良"请开 lcd.h 的 APP_LCD_FAIL_DRILL（默认 0）——
+     注意那是个**在 lcd_init 内部**注入的失败点，不能用"整个不调 lcd_init"
+     来模拟：本文件下方 lsm6ds3_init() 依赖 LCD 先建好 SPI2 总线。 */
+  const esp_err_t lcd_err = lcd_init();
+  const bool lcd_ok = (lcd_err == ESP_OK);
+  if (!lcd_ok) {
+    ESP_LOGE(TAG, "LCD 初始化失败(%s) ⇒ 进入【无屏降级模式】："
+                  "WiFi / 传感器 / 心跳 / 日志继续运行，界面相关调用全部 no-op",
+             esp_err_to_name(lcd_err));
+  }
+
 #if APP_LCD_SELF_TEST
-  // 先跑纯色（校验颜色顺序），再用彩条测试收尾，屏幕最终停留在彩条画面。
-  ESP_ERROR_CHECK(lcd_test_solid_colors());
-  ESP_ERROR_CHECK(lcd_test_color_bars());
+  /* 自检是**测试**代码、不是生产启动路径的一部分（同 P3-2 对 LVGL benchmark
+     的处理）：开关打开时也只在 LCD 初始化成功后才跑，且失败只报 W 不 abort。 */
+  if (lcd_ok) {
+    // 先跑纯色（校验颜色顺序），再用彩条测试收尾，屏幕最终停留在彩条画面。
+    const esp_err_t st_solid = lcd_test_solid_colors();
+    const esp_err_t st_bars = lcd_test_color_bars();
+    if (st_solid != ESP_OK || st_bars != ESP_OK) {
+      ESP_LOGW(TAG, "LCD 自检未通过（纯色=%s 彩条=%s），继续启动",
+               esp_err_to_name(st_solid), esp_err_to_name(st_bars));
+    }
+  }
 #endif
   /* PSRAM 容量 / 余量：esp_psram_get_size() 返回的是**芯片总容量**（8MB）——
      原来把它当"可用"打印，所以两个数字必然一模一样（A4 修正）。真正的可用量
@@ -1854,16 +1896,37 @@ void app_main(void) {
 
 #if APP_RUN_IMU_GUI
   /* 姿态仪 GUI：内部完成 lvgl_port_init + lvgl_port_add_disp，接管显示；
-     之后所有界面更新只能走 gui_* 接口（内部自行加锁）。 */
-  ESP_ERROR_CHECK(gui_init());
+     之后所有界面更新只能走 gui_* 接口（内部自行加锁）。
+
+     🔴 【P0-2 修复】同样**不能**用 ESP_ERROR_CHECK。lcd_ok=false 时
+     gui_init() 必然返回 ESP_ERR_INVALID_STATE（它开头就判
+     lcd_get_panel()==NULL）—— 若在这里 abort，上面刚做的 LCD 降级就被整体
+     抵消：排线松照样无限重启，只是晚几百毫秒才死。
+     ⇒ 这两处必须**成对**改，只改一处等于没改。 */
+  bool gui_ok = false;
+  if (lcd_ok) {
+    const esp_err_t gui_err = gui_init();
+    gui_ok = (gui_err == ESP_OK);
+    if (!gui_ok) {
+      ESP_LOGE(TAG, "GUI 初始化失败(%s) ⇒ 无屏降级模式继续运行",
+               esp_err_to_name(gui_err));
+    }
+  } else {
+    ESP_LOGW(TAG, "LCD 不可用，跳过 GUI 初始化（无屏降级模式）");
+  }
 #endif
   /* 【锚点 A1】引导页此刻才存在（gui_init 里建好）⇒ 初始化日志只能在这里之后
      上报；LCD 与 PSRAM 都是上面刚验过的，先补两行结论。APP_RUN_IMU_GUI=0 时
-     gui_boot_log() 因引导页不存在而静默丢弃，不影响功能。 */
-  boot_flow_log_line("LCD显示屏就绪！", true);
+     gui_boot_log() 因引导页不存在而静默丢弃，不影响功能。
+     【P0-2】ok 参数必须传**真实结果**：原先写死 true，无屏降级时串口会打出
+     "LCD显示屏就绪！ ✅"（假绿灯）—— 比不打更糟，它会把现场排查引向错误方向。
+     现在 lcd_ok=false ⇒ 显示"❌ LCD未就绪（无屏降级）"、fail_count++、
+     收尾红灯，三者与真实状态一致。 */
+  boot_flow_log_line(lcd_ok ? "LCD显示屏就绪！" : "LCD未就绪（无屏降级）",
+                     lcd_ok);
   boot_flow_log_psram(psram_total, psram_free);
 #if APP_RUN_IMU_GUI
-  boot_flow_log_line("显示屏GUI就绪！", true);
+  boot_flow_log_line(gui_ok ? "显示屏GUI就绪！" : "显示屏GUI未就绪", gui_ok);
 #endif
   // lsm6ds3_init_and_check();
 

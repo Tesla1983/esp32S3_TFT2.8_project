@@ -3,17 +3,22 @@
 > 生成：2026-09-24 ｜ 对应固件：`build/esp32S3_TFT2.8_project.elf`
 > SHA256 `c276c91a29fe2282f228b7d1834bc61ce0378e08899f98e549075bd5862555f4`
 > bin 1 601 232 B ｜ 分支 `workbuddy/master-4d2ac383`
+>
+> 🔄 **更新 2026-09-24 18:2x**：**P0-2（LCD 失败不再 abort）已修复并实测**，
+> 新固件 SHA256 `2c9f947e7…`、bin 1 601 696 B（+464 B）；P0-1（8 h 长测）仍未做。
+> 修复内容与实测证据见 §P0-2；复现开关 `APP_LCD_FAIL_DRILL`（`main/lcd.h`，默认 0）。
 
 ## 〇、结论先行
 
 **需要补测，但不需要"鲁棒性测试工程"。**
 
-- 🔴 **最该先做的其实不是测试，而是一处代码缺口**：`main.c` 启动路径上用 `ESP_ERROR_CHECK` 包了三处**依赖 LCD 排线**的调用（`lcd_init` / `lcd_test_solid_colors` / `lcd_test_color_bars`）⇒ 排线一接触不良就是 `abort` → **无限重启**。而 `lcd_init()` 内部明明写了完整的错误返回与资源清理 —— 是调用方把这条错误路径废掉了。**触发概率比"重构引入长时退化"高得多，失败模式也是所有模式里最差的**（无法取证、无法恢复）。见 P0-2。
+- ✅ **已修复（原为最该先做的一项）**：`main.c` 启动路径上用 `ESP_ERROR_CHECK` 包了三处**依赖 LCD 排线**的调用（`lcd_init` / `lcd_test_solid_colors` / `lcd_test_color_bars`）⇒ 排线一接触不良就是 `abort` → **无限重启**。现已改为显式判错 + **无屏降级模式**，并**实测验证**（`APP_LCD_FAIL_DRILL` 演练：零复位、IMU/WiFi/传感器全部照常）。见 P0-2。
 - **需要**：当前固件（含 P2-1 / P2-2 / P3-1 / P3-2 四个重构项）**从未经过长时运行验证** —— 上一次 72 h 长测的采集窗口是 `09-21 07:56 → 09-24 08:03`，其收官报告明确只覆盖「阶段 5 + P0/P1/P2 批」。重构虽已通过机械等价性证明（79/79）与行为等价性（含阴性对照），但那只证明到「30 s 冷启动 + 日志形状」这一层。**一条 8 h 长测即可补齐这个缺口**（见 P0-1）。
-- **需要**：有几类失效模式**代码里已有降级路径、但从未实测** —— 传感器运行期掉线、NVS 擦除后冷启动、反复硬复位（见 P1-2/3/5）。
+- **需要**：有几类失效模式**代码里已有降级路径、但从未实测** —— 传感器运行期掉线、NVS 擦除后冷启动、反复硬复位（见 P1-2/3/5）。**（LCD 降级路径已从本类中移除 —— 本轮已实测。）**
 - **不需要**：Unity 单元测试框架、CI 流水线、堆耗尽 / PSRAM 故障 / 高低温老化注入。理由见 §五。
 
-判据与建议共 **2 项必做（P0，其中 P0-2 是代码修补）+ 4 项按需（P1）+ 5 项不建议（P2）**。
+判据与建议共 **1 项必做（P0-1 长测）+ 4 项按需（P1）+ 5 项不建议（P2）**；
+原 P0-2（代码修补）**已完成**，记录保留在 §P0-2 供追溯。
 
 ---
 
@@ -60,15 +65,15 @@
 | **传感器运行期掉线** | 每事务 1 s 超时（`CONFIG_I2CDEV_TIMEOUT=1000`）+ TWDT 5 s 预算 ⇒ 不会卡死；健康位 `GUI_HEALTH_*_DOWN` 已实现 | ⚠️ 有路径，无实测（**卡死风险低，需验显示与自愈**） |
 | **NVS 标定数据损坏 / 缺失** | 读回校验"系数超出物理合理范围" | ⚠️ **有路径，无实测** |
 | 掉电撞上 NVS 写窗口 | 仅在标定完成时写一次 ⇒ 撞上概率极低 | ⚠️ 低优先 |
-| **LCD 不接 / 排线接触不良** | `lcd_init()` 内部**有**完整错误返回 + 资源清理（`ESP_GOTO_ON_ERROR` / `err:` 标签），但**调用方用 `ESP_ERROR_CHECK` ⇒ abort ⇒ 无限重启** | 🔴 **缺口，已定位到行** |
+| **LCD 不接 / 排线接触不良** | 原为 `ESP_ERROR_CHECK` ⇒ abort ⇒ 无限重启。**已改为显式判错 + 无屏降级**，并用 `APP_LCD_FAIL_DRILL` 实测（零复位；IMU/WiFi/传感器/心跳全不受影响） | ✅ **已修复并实测**（原 🔴 缺口，见 §P0-2） |
 | 堆 / PSRAM 耗尽 | LVGL 分配失败未做专项 | ❌ 未覆盖（后果=重启，可接受） |
 | 供电波动 / 高低温 | 无 | ❌ 未覆盖（需硬件条件，非软件测试能解决） |
 
 ## 四、建议补测 / 修补项（按优先级）
 
-### P0-2 · LCD 失败不再 `abort`（代码缺口，比长测更该先做）🔴
+### P0-2 · LCD 失败不再 `abort`（代码缺口）→ ✅ **已修复并实测**（2026-09-24 18:2x）
 
-**问题**：`main.c` 的启动路径上有三处 `ESP_ERROR_CHECK`，全都依赖 **LCD 排线**这一外部可插拔部件：
+**问题**（原文保留，供追溯）：`main.c` 的启动路径上有三处 `ESP_ERROR_CHECK`，全都依赖 **LCD 排线**这一外部可插拔部件：
 
 | 行 | 调用 | 失败后果 |
 |---|---|---|
@@ -82,25 +87,60 @@
 3. **代价与收益的落差最大** —— `lcd_init()` 里已经写了完整的错误返回、`ESP_GOTO_ON_ERROR` 与 `err:` 资源清理（见 `lcd.c` 的 `err:` 段落）。**是调用方一句 `ESP_ERROR_CHECK` 把这条精心设计的错误路径废掉了。** 改成判断分支的代价极小。
 4. **附带发现**：`lcd_test_*` 是**测试彩条**，却跑在生产启动路径上（每次上电闪彩条、并额外增加两个失败点）。P3-2 批已给 LVGL benchmark 做过同样的"测试代码出生产路径"处理 —— 这里应当一致处理。
 
-**建议处置**（改固件 ⇒ 按红线须重新编译 + 烧录 + 回归）：
-```c
-// 现在：
-ESP_ERROR_CHECK(lcd_init());
-ESP_ERROR_CHECK(lcd_test_solid_colors());
-ESP_ERROR_CHECK(lcd_test_color_bars());
+#### 实际处置（与"建议"的差异已标出）
 
-// 建议：失败即降级（只跑传感器/WiFi/日志 + 明确报错），不要 abort；
-//       lcd_test_* 用编译开关包起来（与 P3-2 的 APP_RUN_LVGL_BENCHMARK 同手法）：
-esp_err_t lcderr = lcd_init();
-if (lcderr != ESP_OK) {
-    ESP_LOGE(TAG, "LCD 初始化失败(%s) ⇒ 进入无屏降级模式", esp_err_to_name(lcderr));
-} else {
-#if APP_RUN_LCD_SELFTEST
-    lcd_test_solid_colors();
-    lcd_test_color_bars();
+```c
+// main.c：三处 ESP_ERROR_CHECK 全部换成显式判错 + 降级
+const esp_err_t lcd_err = lcd_init();
+const bool lcd_ok = (lcd_err == ESP_OK);
+if (!lcd_ok) { ESP_LOGE(TAG, "LCD 初始化失败(%s) ⇒ 进入【无屏降级模式】…"); }
+
+#if APP_LCD_SELF_TEST            // 自检只在 lcd_ok 时跑，且失败只报 W
+  if (lcd_ok) { lcd_test_solid_colors(); lcd_test_color_bars(); }
 #endif
-}
+
+// 🔴 关键：**第二处也必须一起改** —— 否则修复无效
+//    gui_init() 开头判 lcd_get_panel()==NULL ⇒ 必然返回 ESP_ERR_INVALID_STATE，
+//    若仍用 ESP_ERROR_CHECK 包着，排线松照样无限重启，只是晚几百毫秒才死。
+if (lcd_ok) { gui_ok = (gui_init() == ESP_OK); } else { /* 跳过，记 W */ }
+
+// 结论行的 ok 参数必须传**真实结果**：原先写死 true，降级时串口会打
+// "LCD显示屏就绪！ ✅"（假绿灯）—— 比不打更糟，会把现场排查引向错误方向。
+boot_flow_log_line(lcd_ok ? "LCD显示屏就绪！" : "LCD未就绪（无屏降级）", lcd_ok);
 ```
+
+> 说明：建议稿里写的 `#if APP_RUN_LCD_SELFTEST` 宏名**不存在**，工程里既有的开关叫
+> `APP_LCD_SELF_TEST`（main.c:95）—— 直接复用它，避免造第二套名字。
+
+#### 降级安全性：逐点核对（无屏时全是无害 no-op）
+
+| 接口 | 保护点 |
+|---|---|
+| `gui_init()` | 开头 `lcd_get_panel()==NULL` ⇒ 返回 `ESP_ERR_INVALID_STATE` |
+| `gui_update_env/status/attitude` | 入口判 `s_lbl_temp` / `s_lbl_wifi` / `s_dial_case == NULL` |
+| `gui_page_show()` | 入口判 `s_scr_main` / `s_scr_attitude == NULL`（注释原文就写着「**LCD 未起**」） |
+| `gui_boot_progress/log/finish` | 入口判 `s_bar_boot` / `s_boot_log` / `s_scr_main == NULL` |
+| 引导 while 循环 | 由**时间**驱动（`boot_ms >= APP_BOOT_MAX_MS`），不依赖进度上报 ⇒ 不卡死 |
+
+#### 实测证据（本次新增，2026-09-24 18:2x）
+
+新增开关 **`APP_LCD_FAIL_DRILL`**（`main/lcd.h`，默认 0，风格同 `APP_PANIC_DRILL`）：
+在 `lcd_init()` 内部、`esp_lcd_new_panel_ili9341` 成功之后强制 `goto err`
+⇒ 总线与 panel 对象都已建立、只是面板不应答 = **真实排线接触不良的等价场景**，
+且顺带覆盖 `err:` 资源回收路径。
+
+| 判据 | 正常路径（`log_final_p02.txt`） | 降级路径（`log_drill2_p02.txt`） | 结论 |
+|---|---|---|---|
+| 复位次数 / `app_main` 次数 | 0 / 1 | **0 / 1** | ✅ 旧行为（无限重启）已证伪 |
+| 降级链日志 | 无 | `E ... 进入【无屏降级模式】` + `BOOT: LCD未就绪 ❌` + `显示屏GUI未就绪 ❌` | ✅ 四类线索全齐 |
+| IMU 频率 | 20 Hz | **20 Hz** | ✅ 不受影响 |
+| `hb_sensor_attitude` | 540（29 s） | **760（40 s）** | ✅ 仍 20/s 累加 |
+| 引导完成耗时 | 2270 ms | 2320 ms | ✅ 一致 |
+| ringlog 丢弃 | 0 | 0 | ✅ |
+| 栈余量 wifi/sensor/usb | 2104/6068/1832 B | 2096/6052/1824 B | ✅ 差 ≤16 B |
+| E 级日志 | 0 | 1（**就是被演练触发的那条**） | ✅ 无意外错误 |
+
+**三条固件身份**（ELF SHA256 前 9 位）：改前 `c276c91a2` → 首版修复 `3c2d721ec` → 交付版 `2c9f947e7`。
 
 ### P0-1 · 对当前固件重跑一次长测（8 h）★ 必做，零代码改动
 

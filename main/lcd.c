@@ -112,6 +112,16 @@ esp_err_t lcd_init(void) {
   ESP_GOTO_ON_ERROR(esp_lcd_new_panel_ili9341(s_io, &panel_config, &s_panel), err,
                     TAG, "esp_lcd_new_panel_ili9341 failed");
 
+#if APP_LCD_FAIL_DRILL
+  /* 【P0-2 演练】模拟"面板不应答"（= 排线接触不良）：SPI 总线与 panel 对象
+     都已真实建立，只是后续通信走不通。强制 goto err ⇒ 顺带验证资源回收。
+     注入点选在这里的理由见 lcd.h 的 APP_LCD_FAIL_DRILL 说明。 */
+  ESP_LOGW(TAG, "【P0-2 演练】APP_LCD_FAIL_DRILL=1：强制面板通信失败"
+                "（模拟排线接触不良）");
+  ret = ESP_ERR_TIMEOUT;
+  goto err;
+#endif
+
   ESP_GOTO_ON_ERROR(esp_lcd_panel_reset(s_panel), err, TAG, "panel reset failed");
   ESP_GOTO_ON_ERROR(esp_lcd_panel_init(s_panel), err, TAG, "panel init failed");
   ESP_GOTO_ON_ERROR(esp_lcd_panel_swap_xy(s_panel, LCD_SWAP_XY), err, TAG,

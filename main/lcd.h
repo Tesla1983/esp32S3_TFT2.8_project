@@ -79,6 +79,32 @@ extern "C" {
 /*!< 1 = 启用组件自带的厂商初始化序列（esp_lcd_ili9341_init_cmds_1.h），默认序列色彩偏差时再打开 */
 #define LCD_USE_VENDOR_INIT_CMDS 0
 
+/*!< 1 = 【P0-2 演练】强制 lcd_init() 在「面板通信」这一步失败，用于复现
+ *   **排线接触不良**并验证 main.c 的【无屏降级模式】。默认 0。
+ *   （与 APP_PANIC_DRILL / APP_TWDT_STARVE_DRILL 同一风格：把"物理故障场景"
+ *     变成可复现、可重复、不用动机器的开关。）
+ *
+ *   🔴 注入点必须落在 **SPI 总线已建立之后**，不能图省事改成"整个 lcd_init
+ *      不调用"：本模块是 SPI2 总线的**唯一初始化者**（见文件头），而
+ *      `lsm6ds3_init()` 只做 `spi_bus_add_device()` ⇒ 跳过 lcd_init 会让
+ *      LSM6DS3 一起失败（实测 `lsm6ds3_init 失败: ESP_ERR_INVALID_STATE`
+ *      ⇒ IMU 全链挂、IMU=0Hz、hb_sensor_attitude 恒 0）。那是排线松场景里
+ *      **不会发生**的连带故障，用它做演练会得到失真的结论。
+ *      真实故障的形态是：总线正常、面板不应答 ⇒ 失败点选在
+ *      `esp_lcd_new_panel_ili9341` 成功之后（此时 s_io / s_panel 都已建立），
+ *      顺带还能覆盖 lcd_init() 的 `err:` 资源回收路径。
+ *
+ *   打开后**预期**（这是判据，不是描述）：
+ *     · 串口 `LCD: 【P0-2 演练】强制面板通信失败` + `E ... LCD 初始化失败
+ *       (ESP_ERR_TIMEOUT) ⇒ 进入【无屏降级模式】`
+ *     · 串口 `BOOT: LCD未就绪（无屏降级） ❌` / `显示屏GUI未就绪 ❌`
+ *     · **只启动一次、不再复位**（= 本次修复要证伪的旧行为）
+ *     · LSM6DS3 / AHT20 / BMP280 / WiFi / 心跳 / ringlog **全部照常**
+ *       （IMU 仍 20Hz、hb_sensor_attitude 正常累加）—— 证明降级只影响显示
+ *     · WS2812 收尾走"初始化失败红灯"（boot_flow_fail_count() > 0）
+ */
+#define APP_LCD_FAIL_DRILL 0
+
 /**
  * @brief 初始化 SPI 总线、panel IO 与 ILI9341 面板，并点亮屏幕
  * @note  必须在任何屏幕绘制（lcd_test_* / LVGL）之前调用；重复调用返回 ESP_ERR_INVALID_STATE
