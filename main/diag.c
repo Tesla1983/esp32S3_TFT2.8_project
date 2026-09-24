@@ -22,6 +22,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "errlog.h"  /* 本批：错误档案健康度 */
 #include "ringlog.h" /* 阶段 0.5：周期性上报环形缓冲健康度 */
 
 static const char *TAG = "DIAG";
@@ -402,6 +403,27 @@ void diag_periodic(void) {
              rl.head, rl.capacity, lag);
   } else {
     ESP_LOGI(TAG, "ringlog: 未启用（PSRAM 分配失败或未初始化）");
+  }
+
+  /* ── 5. 【本批】错误档案（errlog）的健康度 ──
+     判读纪律（与 ringlog 不同，因为这里有两个语义不同的游标）：
+       · `待上报` > 0 且长期不降 ⇒ 上报方没在消费（或网络一直不通），
+         错误在环里越积越多
+       · `被覆盖` > 0 ⇒ **必须查**：待上报的错误已被轮回冲刷，即
+         "有故障永远上不了报"，说明写入速度持续超过上报速度
+       · `丢` 持续增长 ⇒ 写入侧抢不到锁（与 ringlog 同一含义）
+       · `脱敏` > 0 ⇒ 日志里出现过待脱敏串（通常是 SSID），
+         说明**有组件的原始日志把敏感串带出来了** —— 虽已被打码，
+         但值得确认这是预期内的（本工程 SSID 曾泄漏过一次） */
+  const errlog_stats_t el = errlog_get_stats();
+  if (el.inited) {
+    ESP_LOGI(TAG,
+             "errlog: 写=%" PRIu32 " 丢=%" PRIu32 " 脱敏=%" PRIu32
+             " 待上报=%" PRIu32 " 被覆盖=%" PRIu32 " | head=%" PRIu32 "/%" PRIu32,
+             el.written, el.dropped, el.redacted, el.pending, el.overwritten,
+             el.head, el.capacity);
+  } else {
+    ESP_LOGI(TAG, "errlog: 未启用（PSRAM 分配失败或未初始化）");
   }
 }
 

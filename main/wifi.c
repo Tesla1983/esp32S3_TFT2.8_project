@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "errlog.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -105,6 +106,22 @@ static volatile int s_last_reason = 0;
 /* 用户 wifi_disconnect() 后置 false，wifi_reconnect() 复位；开机默认自动重连 */
 static bool s_auto_reconnect = true;
 
+/* 【本批】错误档案的降频状态。理由见 `wifi_event_handler` 里埋点处的注释：
+   WiFi 长期连不上时退避到 30 s 一次，8 h 最坏能产生近千条网络事件
+   （≈160 KB），足以把 16 KB 错误环冲刷好几轮 ⇒ **必须降频**，否则
+   "最早的那条"永远留不住。
+
+   `s_errlog_net_seen` 是**网络异常累计计数器**：断开、连接看门狗超时、
+   发起连接失败三种表现共用它。它们本质是同一件事（连不上）的不同形态，
+   合用一个计数器才能让"每 64 次最多留 3 条"这个上界成立（三个独立
+   计数器会让上界翻三倍）。
+   它与 `s_retry_total`（成功连上后清零）语义不同 —— **成功也不清零**：
+   要的正是"整段长跑一共出了多少次"这个量。 */
+static uint32_t s_errlog_net_seen = 0;
+/* 上次**已入档**的断开原因。-1 作"从未记录过"的哨兵：IDF 里 reason 来自
+   8 位字段（0~255），不可能取到 -1。 */
+static int s_errlog_last_reason = -1;
+
 static const char *const s_state_names[] = {
     [WIFI_STATE_IDLE] = "IDLE",
     [WIFI_STATE_CONNECTING] = "CONNECTING",
@@ -194,6 +211,16 @@ static esp_err_t wifi_do_connect(void) {
        现在显式记录，并立刻排下一次退避重试。 */
     s_retry_total--; /* 发起都没成功，不占用重连计数（避免计数虚高） */
     ESP_LOGE(TAG, "发起连接失败: %s (%d)", esp_err_to_name(err), (int)err);
+    /* 【本批埋点】本分支对应原实现最隐蔽的盲区：返回码被丢弃 ⇒ **永久
+       离线且无声**（wifi.c 顶部第 40~55 行的设计说明）。入档价值最高。
+       降频：每次调用都会走到这里（一旦 esp_wifi_connect 进不去状态），
+       故用 `%64 == 2` 独立错开断开(=0)/看门狗(=1)的相位，避免三种事件
+       恰好在同一次异常上挤成三条。 */
+    s_errlog_net_seen++;
+    if ((s_errlog_net_seen % 64u) == 2u) {
+      errlog_add('E', TAG, "发起连接失败第 %u 次: %s (%d)",
+                 (unsigned)s_errlog_net_seen, esp_err_to_name(err), (int)err);
+    }
     wifi_schedule_retry();
     return err;
   }
@@ -226,6 +253,27 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
 
     ESP_LOGW(TAG, "已断开：reason=%d（当时状态 %s）", event->reason,
              wifi_state_name(s_state));
+
+    /* 【本批埋点】断开事件入错误档案 —— 长跑里最高频、也最该有据可查的
+       网络事件（本机实测 reason=201 NO_AP_FOUND 6 次、4
+       DISASSOC_DUE_TO_INACTIVITY 1 次）。
+
+       🔴 降频是必需的，不是优化：本事件按退避节奏（500 ms→30 s）发生，
+       若整夜连不上，8 h 可累计近千条 ≈160 KB，足以把 16 KB 环冲刷若干轮，
+       那等于"档案被自己的噪声清空"。
+       两个条件取并集，各自对应一种有价值的语义：
+         · reason **发生变化** ⇒ "故障性质变了"（比"又发生一次"信息量大得多）
+         · 每 64 次里程碑     ⇒ "同一种故障持续存在"的持续性证据
+       两者合起来把 8 h 最坏情况压到 ~20 条，远低于环的 109 条额度。
+       长程总量不必占环额度：RTC 黑匣子与引导结论行已经承担。 */
+    s_errlog_net_seen++;
+    if (event->reason != s_errlog_last_reason ||
+        (s_errlog_net_seen % 64u) == 0u) {
+      s_errlog_last_reason = event->reason;
+      errlog_add('W', TAG, "已断开第 %u 次：reason=%d（当时状态 %s）",
+                 (unsigned)s_errlog_net_seen, event->reason,
+                 wifi_state_name(s_state));
+    }
 
     s_connected = false;
     /* 断开后旧 IP 已无意义。原实现保留旧值，上层若读它就会拿到一个
@@ -286,6 +334,11 @@ esp_err_t wifi_init(const char *ssid, const char *password,
     ESP_LOGE(TAG, "NVS 初始化失败(%s)：本工程不擦 NVS 分区（会丢 gyrocal 标定），"
                   "本次运行 NVS 不可用",
              esp_err_to_name(ret));
+    /* 【本批埋点】NVS 不可用是**会持续影响整段运行**的状态（陀螺温漂标定
+       退化为无历史模型），值得留档。本分支只在首次初始化时进入一次
+       （触发条件：无空闲页 / 版本不匹配），天然无高频问题，不需要降频。 */
+    errlog_add('E', TAG, "NVS 初始化失败(%s)：本次运行 NVS 不可用",
+               esp_err_to_name(ret));
   }
 
   s_wifi_event_group = xEventGroupCreate();
@@ -386,6 +439,15 @@ void wifi_reconnect_tick(void) {
       ESP_LOGW(TAG, "连接看门狗超时（%u ms 内既无 GOT_IP 也无 DISCONNECTED），"
                     "判定本次尝试失败",
                (unsigned)WIFI_CONNECT_WATCHDOG_MS);
+      /* 【本批埋点】与断开同属"连不上"，共用网络异常计数器降频。
+         用 `%64 == 1` 而非 `== 0`：让**第 1 次**就入档（首次超时最有
+         诊断价值），之后每 64 次补一条持续性证据。 */
+      s_errlog_net_seen++;
+      if ((s_errlog_net_seen % 64u) == 1u) {
+        errlog_add('W', TAG, "连接看门狗超时第 %u 次（%u ms 内无任何事件）",
+                   (unsigned)s_errlog_net_seen,
+                   (unsigned)WIFI_CONNECT_WATCHDOG_MS);
+      }
       wifi_schedule_retry();
     }
     break;

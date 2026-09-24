@@ -16,6 +16,7 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
+#include "errlog.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -444,6 +445,7 @@ static esp_err_t lsm6ds3_init_and_check(void) {
   esp_err_t ret = lsm6ds3_init(LCD_HOST, PIN_LSM6DS3_CS, &s_lsm6ds3);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "lsm6ds3_init 失败: %s", esp_err_to_name(ret));
+    errlog_add('E', TAG, "lsm6ds3_init 失败: %s", esp_err_to_name(ret));
     s_lsm6ds3 = NULL;
     return ret;
   }
@@ -482,6 +484,8 @@ static esp_err_t lsm6ds3_init_and_check(void) {
     ESP_LOGE(TAG,
              "三个 WHO_AM_I 都是 0xFF 时：查 CS 是否在读时拉低、MISO 是否恒高"
              "(供电 / SAO 是否接到 SDO / 模块是否损坏)");
+    errlog_add('E', TAG, "LSM6DS3 未找到（WHO_AM_I=0x%02X）：查接线 CS/SCK/MOSI/MISO",
+               (unsigned)who);
     lsm6ds3_deinit(s_lsm6ds3);
     s_lsm6ds3 = NULL;
     return ESP_ERR_NOT_FOUND;
@@ -490,6 +494,8 @@ static esp_err_t lsm6ds3_init_and_check(void) {
   if (cfg_ret != ESP_OK) {
     ESP_LOGE(TAG, "lsm6ds3_configure 失败: %s（重试 %d 次仍失败）",
              esp_err_to_name(cfg_ret), LSM6DS3_WHO_RETRY);
+    errlog_add('E', TAG, "lsm6ds3_configure 失败: %s（重试 %d 次仍失败）",
+               esp_err_to_name(cfg_ret), LSM6DS3_WHO_RETRY);
     return cfg_ret;
   }
 
@@ -1772,6 +1778,8 @@ static void usb_serial_jtag_task(void *pvParameters) {
   if (ret != ESP_OK) {
     ESP_LOGE(TAG1, "USB_SERIAL_JTAG driver install failed: %s",
              esp_err_to_name(ret));
+    errlog_add('E', TAG1, "USB_SERIAL_JTAG driver install failed: %s",
+               esp_err_to_name(ret));
     vTaskDelete(NULL);
     return;
   }
@@ -1795,6 +1803,11 @@ static void usb_serial_jtag_task(void *pvParameters) {
       usb_serial_jtag_write_bytes(buffer, bytes_read, pdMS_TO_TICKS(100));
     } else if (bytes_read < 0) {
       ESP_LOGE(TAG1, "USB_SERIAL_JTAG read error: %d", bytes_read);
+      /* 【本批埋点】这条之后循环 `break` ⇒ 任务结束、**此后本任务的 TWDT
+         喂狗与 ringlog/errlog 吐盘同时停止**。是本文件最严重的一类失败，
+         必须留档（也正因为它 break，天然只会记一次，无需降频）。 */
+      errlog_add('E', TAG1, "USB_SERIAL_JTAG read error: %d（USB 任务退出）",
+                 bytes_read);
       break;
     }
     /* 【阶段 2】喂 TWDT：无论本拍有没有读到数据都会执行到，
@@ -1812,6 +1825,13 @@ static void usb_serial_jtag_task(void *pvParameters) {
        注意：本调用在 twdt_feed **之后**。即便 ringlog 内部出现异常，
        喂狗已经先完成了 ⇒ 结构上不可能演变成 TWDT 误报。 */
     ringlog_pump();
+
+    /* 【本批】错误档案："有新错误就吐一次串口"。
+       同样放在 twdt_feed **之后**（见上面 1802 行），因此即便本模块内部
+       出现异常，喂狗也已经先完成了 ⇒ 结构上不可能演变成 TWDT 误报。
+       稳态（自上次调用以来没有新错误）**立即返回**，不碰串口。
+       注意它是**另一条游标**：插线看过一遍不会吃掉"尚未上报"的额度。 */
+    errlog_pump();
 
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -1900,6 +1920,11 @@ void app_main(void) {
     ESP_LOGE(TAG, "LCD 初始化失败(%s) ⇒ 进入【无屏降级模式】："
                   "WiFi / 传感器 / 心跳 / 日志继续运行，界面相关调用全部 no-op",
              esp_err_to_name(lcd_err));
+    /* 【本批埋点】无屏降级是**整段运行**都处于的状态（不是一次性事件），
+       而它唯一的现场证据就是串口这一行 —— 设备离开 PC 后就无人能证明
+       它到底有没有降级过。入错误档案。本分支天然只进一次，无需降频。 */
+    errlog_add('E', TAG, "LCD 初始化失败(%s)：进入无屏降级模式",
+               esp_err_to_name(lcd_err));
   }
 
 #if APP_LCD_SELF_TEST
@@ -1937,6 +1962,25 @@ void app_main(void) {
      所以**不用** ESP_ERROR_CHECK（日志留存是增强，不是启动前置条件）。 */
   ringlog_init();
 
+  /* 【本批】长跑错误档案（16 KB @PSRAM）。
+     与 ringlog 分开的理由见 errlog.h 顶部：ringlog 是"最近 92 s 的全量
+     现场"（**必须**被覆盖才新鲜），errlog 是"错误档案"（**必须不**被 INFO
+     冲掉）。两者留存语义相反，合用必然互相伤害 ⇒ 各占一块 PSRAM。
+
+     紧跟 ringlog_init() 的依据同 ringlog：① 必须在 PSRAM 就绪之后；
+     ② 越早越好 —— 传感器 / LCD / WiFi 的初始化失败都发生在下面几百
+     毫秒内，晚一步就会漏掉这批最值得留档的启动期故障。
+
+     失败不致命（内部只打一条 W 并永久停用）⇒ **不用** ESP_ERROR_CHECK。
+
+     🔴 errlog_set_redact(ssid)：ESP-IDF 的 `wifi` 组件在连接成功时会
+     **自行**打印 `connected with <SSID>`。本项目的 SSID 曾因采集日志入库
+     泄漏过一次（见 `main/password.h.example` 顶部警示与 `tools/陷阱速查.md`）。
+     错误档案将来要上传到网络 ⇒ 必须在**入环那一刻**就打好码，不能指望
+     下游记得脱敏。这里传入与 `wifi_init()` 同源的编译期常量。 */
+  errlog_init();
+  errlog_set_redact(ssid);
+
 #if APP_RUN_LVGL_BENCHMARK
   // 顺序要求：lcd_test_* 注册的 on_color_trans_done 会被 lvgl_port_add_disp
   // 覆盖，所以自检必须在 LVGL 接管 panel IO 之前跑完，之后也不能再调
@@ -1960,6 +2004,10 @@ void app_main(void) {
     if (!gui_ok) {
       ESP_LOGE(TAG, "GUI 初始化失败(%s) ⇒ 无屏降级模式继续运行",
                esp_err_to_name(gui_err));
+      /* 【本批埋点】与上一条 LCD 失败同一性质：一次失败 ⇒ 整段运行无界面。
+         两者**分别**留档（不是二选一）—— LCD 挂了但 GUI 没跑，和
+         LCD 好着但 LVGL 挂载失败，是两条不同的排查路径。 */
+      errlog_add('E', TAG, "GUI 初始化失败(%s)：无屏降级模式", esp_err_to_name(gui_err));
     }
   } else {
     ESP_LOGW(TAG, "LCD 不可用，跳过 GUI 初始化（无屏降级模式）");

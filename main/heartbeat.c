@@ -7,6 +7,7 @@
 #include <inttypes.h>
 
 #include "diag.h"
+#include "errlog.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -200,6 +201,15 @@ void heartbeat_report(void) {
              " ms，累计成功 %" PRIu32 " 次）—— 任务仍在运行，是业务流水线断了",
              s_desc[i].name, gap_ms, s_desc[i].budget_ms, s_desc[i].expect_ms,
              s_count[i]);
+    /* 【本批埋点】L3 假活告警入错误档案。
+       这是长跑最该留档的一类事件：TWDT 抓不到它（任务在让出，idle 一直在
+       喂狗），只有业务级心跳能判出来 ⇒ 无人值守时一旦发生，事后只能靠
+       档案复盘。频率已被 s_stalled 守卫限制为"每源每停滞窗口一次"，
+       不会刷爆 16 KB 环。 */
+    errlog_add('E', TAG,
+               "【假活告警】%s 已停滞 %" PRId64 " ms（阈值 %" PRIu32
+               " ms，累计成功 %" PRIu32 " 次）",
+               s_desc[i].name, gap_ms, s_desc[i].budget_ms, s_count[i]);
   }
 
   /* 把阶段 2a 的 TWDT ISR 事件顺手搬运到 RTC 黑匣子。

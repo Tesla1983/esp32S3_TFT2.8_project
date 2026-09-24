@@ -1,6 +1,6 @@
 idf_component_register(SRCS "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c"
                             "gui_boot_ui.c" "gui_draw.c" "gui.c" "time_sync.c"
-                            "diag.c" "twdt.c" "heartbeat.c" "ringlog.c"
+                            "diag.c" "twdt.c" "heartbeat.c" "ringlog.c" "errlog.c"
                             "sensor_drivers.c" "boot_flow.c" "main.c"
                             "fonts/lv_font_boot_cjk_18.c"
                             "fonts/lv_font_boot_cjk_26.c"
