@@ -1,10 +1,40 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.8**（2026-09-24：重构批全部收官 —— 6 次模块抽取/拆段 + benchmark 条件化；收尾补仓库完整性修复）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.9**（2026-09-24 傍晚：项目收尾审查 + 凭据泄漏处置 + 鲁棒性评估）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
-> 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）
+> 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。
+
+> **v1.9 变更摘要（2026-09-24 傍晚 · 收尾审查批）**：**本批未改任何固件源码** —— 固件身份保持
+> `c276c91a29fe2282f228b7d1834bc61ce0378e08899f98e549075bd5862555f4`（与已烧录版本一致，**无需重新烧录回归**）。
+> 改动集中在**仓库卫生**与**文档**，并新增 3 个只读自查工具。
+>
+> · 🔴 **仓库完整性：第 3 例同类缺陷，且比前两例更致命** —— `.gitignore` 里一条**裸规则 `wifi.h`**
+>   把唯一存在的 `main/wifi.h`（纯接口头、177 行、**零凭据**）误伤成"从未入库"，而 `main.c` 与 `wifi.c`
+>   都 `#include "wifi.h"` ⇒ **HEAD 处的树依旧编不出来**。已删该规则并把 `wifi.h` 入库。
+>   （前两例：裸 `*docs` 吞掉整个 `docs/`；`make_boot_font.py` 被排除而其 SOP 文档已入库。）
+> · 🔴 **私人 WiFi 名称曾进入 git 历史** —— 泄漏源不是"忘记忽略 `password.h`"，而是
+>   **ESP-IDF 的 `wifi` 组件在 STA 连接成功时自行打印 `I (xxxx) wifi:connected with <SSID>...`**，
+>   而 `.gitignore` 只挡 `*.log`、**挡不住 `.txt` 采集产物**（`out_boot.txt` / `out_stage1.txt` /
+>   `benchmark_log.txt`）⇒ 8 个已删文件的**历史提交**里含 SSID（`5f57f09` 同时在 `master` 上）。
+>   已用 `git filter-branch` 重写全部 refs 清除，并核验**三个分支的 HEAD 树逐字未变**；
+>   最终判据 = 扫 git 对象库**全部** blob（`tools/check_credential_leak.py`）**零命中**。
+>   密码（与 SSID 同文件）**从未泄漏**到任何提交。
+> · **新增 3 个只读自查工具**（`tools/`，均为可复跑判据而非人眼审查）：
+>   `check_head_buildable.py`（SRCS/组件/include 闭合）· `check_credential_leak.py`（工作区 + git 对象库）·
+>   `audit_c_funcs.py`（函数封装度，v1.8 批已建）
+> · **新增 `main/password.h.example` 模板**：凭据文件继续不入库，但仓库里保留模板 ⇒
+>   clone 后 `cp` 一步即可构建，把"缺文件编不动"变成"照文档做一步"。
+> · **新增 `docs/robustness-assessment.md`**：鲁棒性评估 —— 结论是**需要补测，但不需要测试工程**
+>   （2 项 P0 + 4 项 P1 + 5 项明确不建议），含唯一的**代码级缺口**定位（见下条）。
+> · 🔴 **新发现的一处代码缺口（尚未修，属建议项）**：`main.c` 启动路径上三处
+>   `ESP_ERROR_CHECK` 依赖 **LCD 排线**（`lcd_init` / `lcd_test_solid_colors` / `lcd_test_color_bars`，L1820/1823/1824）
+>   ⇒ 排线接触不良即 `abort` → **无限重启**；而 `lcd_init()` 内部本有完整错误返回与资源清理。
+>   详见 `docs/robustness-assessment.md` §P0-2。
+> · ⚠️ **长测适用边界**：72 h 长测采于 `09-21 07:56 → 09-24 08:03`，结论**不覆盖** P3 批（09-24 17:06 编译）
+>   ⇒ 当前固件的长时稳定性**尚未验证**，建议重跑 8 h（见 §P0-1）。
+
 
 > **v1.8 变更摘要（2026-09-24）**：**重构批按优先级表全部实施完毕 —— P0-1/P0-2/P1-1/P1-2/P2-1/P2-2/P3-1/P3-2 八项。**
 > **零行为改动**：全部为纯搬移 / 条件化，无参数改动、无 sdkconfig 改动、无引脚电平速率改动。
@@ -1365,6 +1395,34 @@ P3 交付收尾扫 `git status` 时发现的**独立于本轮重构的既有缺�
 **规模**：本轮补入 **3 838 行源代码** + 3 个字体 `.c`(≈159 KB) + `.ttf` + 2 个 `tools/` 文件。
 **未做**：未提交（只 `git add`）；提交落在 worktree 分支 `workbuddy/master-4d2ac383`，`master` 不受影响。
 **教训**（已入 `tools/陷阱速查.md` 54–57）：`git check-ignore` 无输出 **≠** 已入库，判据要用构建脚本的 `SRCS`/`PRIV_REQUIRES` + `git ls-tree`。
+（追记：上述改动已随后续提交入库，见 §7.7。）
+
+### 7.7 v1.9 批（项目收尾审查 + 凭据泄漏处置 + 鲁棒性评估，2026-09-24 傍晚）
+
+**本批未改固件源码** ⇒ 固件身份不变（`c276c91a…`），无需重新编译烧录。
+判据：`stat` 显示 `main/*.c` 时间戳（17:05:51）**早于** `build/*.elf`（17:06:12）。
+
+| # | 事项 | 证据 / 判据 | 产物 |
+|---|---|---|---|
+| 1 | **仓库完整性第 3 例**：裸规则 `wifi.h` 误伤 `main/wifi.h`（纯接口头、零凭据）⇒ HEAD 编不出来 | `git check-ignore -v main/wifi.h` 命中 `.gitignore:79`；`git log --all --full-history -- main/wifi.h` 空 | 删该规则 + `git add main/wifi.h` |
+| 2 | **凭据泄漏（历史级）**：ESP-IDF 的 `wifi` 组件自行打印 `connected with <SSID>`，而 `.gitignore` 只挡 `*.log`、挡不住 `.txt` 采集产物 ⇒ 8 个已删文件的历史提交含 SSID | 扫全部 refs 的全部 blob；命中 `5f57f09`（**同时在 `master` 上**）与 `5a63ac5`（挂在 `refs/cline/checkpoints/*`） | `git filter-branch` 重写全部 refs + 清 `refs/cline/`（93 个）+ 删 `refs/original` + `reflog expire` + `gc --prune=now` |
+| 3 | **泄漏清除的最终判据** | 扫 git 对象库**全部** blob（183 个，`--batch-all-objects`，含不可达）⇒ **零命中**；且三个分支的 **HEAD tree hash 与重写前逐字一致**（`master 15ab041` / `workbuddy 5863902` / `copilot e087c1f`）⇒ 工作区未动 | `tools/check_credential_leak.py --git-objects` |
+| 4 | **可构建性：从"缺文件"变为"照文档做一步"** | 新增 `main/password.h.example` 模板；凭据文件继续不入库 | `main/password.h.example` |
+| 5 | **新增只读自查工具 ×2** | 均以机器判据替代人眼审查 | `tools/check_head_buildable.py`（SRCS/组件/include 闭合）· `tools/check_credential_leak.py`（工作区 + 对象库） |
+| 6 | **鲁棒性评估** | 结论：需要补测、不需要测试工程（2 P0 + 4 P1 + 5 不建议） | `docs/robustness-assessment.md` |
+
+**本批暴露的两处「必须知道」的边界**：
+1. 🔴 **72 h 长测不覆盖当前固件** —— 采集窗口 `09-21 07:56 → 09-24 08:03`，收官报告只声明验证了「阶段 5 + P0/P1/P2 批」，
+   而 P3 批在 `09-24 17:06` 才编译 ⇒ **当前固件的长时稳定性尚未验证**（建议重跑 8 h，见鲁棒性文档 §P0-1）。
+2. 🔴 **一处代码级缺口（未修）** —— `main.c` L1820/L1823/L1824 用 `ESP_ERROR_CHECK` 包了三个依赖 **LCD 排线**
+   的调用（`lcd_init` / `lcd_test_solid_colors` / `lcd_test_color_bars`）⇒ 排线接触不良即 `abort` → **无限重启**；
+   而 `lcd_init()` 内部本有完整错误返回与 `err:` 资源清理，是**调用方把这条错误路径废掉了**。
+   另：`lcd_test_*` 是测试彩条却跑在生产启动路径上（P3-2 已给 LVGL benchmark 做过同类处理，此处应一致）。
+
+**历史重写的影响面（供后续校核）**：全部 refs 被重写 ⇒ **旧提交 SHA 全部失效**（`rev-list --all --count` 305 → 32，
+减少部分是 93 个编辑器检查点 ref + `--prune-empty` 移除的空提交）。这是**不可逆**操作，
+清理前的完整 `.git` 已备份在 `.workbuddy/backup_git_prepurge/`（该目录被忽略、不入库）；
+⚠️ 备份本身**含该凭据**（以压缩的 git 对象形式存在，字节扫描看不到），确认无误后应删除。
 
 ---
 
