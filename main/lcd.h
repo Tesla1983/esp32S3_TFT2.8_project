@@ -84,8 +84,8 @@ extern "C" {
  *   （与 APP_PANIC_DRILL / APP_TWDT_STARVE_DRILL 同一风格：把"物理故障场景"
  *     变成可复现、可重复、不用动机器的开关。）
  *
- *   🔴 注入点必须落在 **SPI 总线已建立之后**，不能图省事改成"整个 lcd_init
- *      不调用"：本模块是 SPI2 总线的**唯一初始化者**（见文件头），而
+ *   🔴 注入点必须落在 **SPI 总线已建立之后**；**不可改为"整个 lcd_init
+ *      不调用"**。依据：本模块是 SPI2 总线的**唯一初始化者**（见文件头），而
  *      `lsm6ds3_init()` 只做 `spi_bus_add_device()` ⇒ 跳过 lcd_init 会让
  *      LSM6DS3 一起失败（实测 `lsm6ds3_init 失败: ESP_ERR_INVALID_STATE`
  *      ⇒ IMU 全链挂、IMU=0Hz、hb_sensor_attitude 恒 0）。那是排线松场景里
