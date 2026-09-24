@@ -52,6 +52,10 @@ SRC_DIRS = ("main", "components")
 # 这样"clone 出来编不动"就变成"照着文档做一步即可"，而不是缺文件。
 LOCAL_ONLY = {
     "main/password.h": "凭据（模板：main/password.h.example）",
+    # v1.14 批新增：MQTT broker 凭据。与 password.h 同一待遇（精确路径忽略 + 只入库 .example）。
+    # 单独开文件而不追加进 password.h 的理由见该文件头：轮换粒度不同，且本工程约定
+    # "AI 不读 password.h"，追加会先触发对它的读取。
+    "main/mqtt_secret.h": "凭据（模板：main/mqtt_secret.h.example）",
 }
 
 
@@ -232,7 +236,8 @@ def main() -> int:
         print("\n首次构建前需准备（本机私有文件，设计上不入库）：")
         for e in expected:
             print(f"  · {e}")
-        print("  步骤：cp main/password.h.example main/password.h  然后填入凭据")
+        print("  步骤：逐个 cp <同名>.example <该文件>  然后填入凭据"
+              "（如 cp main/password.h.example main/password.h）")
     print("=" * 78)
     if args.list:
         print("\nHEAD 内全部文件：")
