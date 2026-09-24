@@ -108,6 +108,10 @@ Desktop.ini
 .clangd
 .espressif/
 main/password.h
+# 🔴 MQTT broker 凭据：与 password.h 同一待遇（精确忽略 + 仓库里只留
+#    main/mqtt_secret.h.example 模板）。必须写**精确路径**而不是裸文件名 ——
+#    本文件历史上被裸规则吞过真源码两次（裸 `*docs`、裸 `wifi.h`），见上方注记。
+main/mqtt_secret.h
 build_err.txt
 build_log.txt
 size_components_sample.txt

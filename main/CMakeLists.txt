@@ -1,6 +1,7 @@
 idf_component_register(SRCS "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c"
                             "gui_boot_ui.c" "gui_draw.c" "gui.c" "time_sync.c"
                             "diag.c" "twdt.c" "heartbeat.c" "ringlog.c" "errlog.c"
+                            "mqtt_report.c"
                             "sensor_drivers.c" "boot_flow.c" "main.c"
                             "fonts/lv_font_boot_cjk_18.c"
                             "fonts/lv_font_boot_cjk_26.c"
@@ -9,6 +10,17 @@ idf_component_register(SRCS "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_te
                     INCLUDE_DIRS "." "fonts"
                     PRIV_REQUIRES lvgl esp_lvgl_port LSM6DS3 gyro_tempcal imu_source
                                   button_ctl
+                                  # mqtt 放 PRIV 而非 REQUIRES：mqtt_report.h 不
+                                  # 暴露任何 esp_mqtt 类型（只有自己的 struct 与
+                                  # bool），按项目纪律"公开头文件里出现的类型，其
+                                  # 来源组件才放 REQUIRES" ⇒ 私有即可。
+                                  mqtt
+                                  # esp_app_format：只为 mqtt_report.c 里的
+                                  # esp_app_get_description()（上线通告里带固件
+                                  # 身份，便于远程确认"跑的是哪一版"）。
+                                  # 只在 .c 里用到 ⇒ 私有依赖。漏了它的症状是
+                                  # `fatal error: esp_app_desc.h: No such file`。
+                                  esp_app_format
                                   bmp280 i2cdev
                                   esp_lcd esp_driver_spi
                                   esp_event esp_netif esp_wifi nvs_flash esp_psram

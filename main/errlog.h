@@ -238,8 +238,16 @@ void errlog_set_redact(const char *needle);
 
 /** @brief 一条待消费的错误记录（`errlog_peek()` 的输出）。 */
 typedef struct {
-  uint32_t pos;                /**< 记录在环中的**绝对**偏移：既是顺序键，
-                                    也是 `errlog_ack()` 的参数（唯一去重键） */
+  uint32_t pos;                /**< 记录在环中的**末尾**绝对偏移（起始 + 记录头 +
+                                    正文长度）。既标识这条记录（单调递增，可作服务端
+                                    去重键），也是 `errlog_ack()` 的参数。
+                                    🔴 是**末尾**而不是**起始**：`errlog_ack()` 的语义
+                                    是累计确认（"到此位置为止都已投递成功"），传起始
+                                    位置会让游标停在原地 ⇒ 下一轮又取到同一条 ⇒ 无限
+                                    重发；且首条记录起始恰为 0、与游标初值相同，会被
+                                    "只前进"判据整条拒绝，堵死后面所有记录。
+                                    （2026-09-24 实测：同一行连发 60+ 次、次条永不
+                                    上报，见 errlog.c 中 peek 内的详细注记。） */
   uint32_t ts_ms;              /**< 设备开机毫秒（`esp_timer_get_time()/1000`） */
   char level;                  /**< 'E' 或 'W' */
   char text[ERRLOG_LINE_MAX];  /**< "<tag>: <正文>"，NUL 结尾 */
@@ -263,7 +271,8 @@ bool errlog_peek(errlog_rec_t *out);
  * **只前进**：传入的 pos 若不大于当前游标（或越过写指针），本次调用被忽略。
  * 这条约束防的是"误用把游标拽回去"导致的重复上报风暴。
  *
- * @param pos 取自 `errlog_peek()` 的 `errlog_rec_t.pos`
+ * @param pos 取自 `errlog_peek()` 的 `errlog_rec_t.pos`（**记录末尾**位置，
+ *            详见该字段说明；传起始位置会导致无限重发同一条）
  */
 void errlog_ack(uint32_t pos);
 

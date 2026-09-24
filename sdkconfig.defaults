@@ -70,3 +70,24 @@ CONFIG_LWIP_SNTP_MAX_SERVERS=3
 #   esp_task_wdt_isr_user_handler()（我方 IRAM 标志），且下次启动会由
 #   esp_reset_reason() 记为 ESP_RST_TASK_WDT（diag.c 已实现该分支）。
 CONFIG_ESP_TASK_WDT_PANIC=y
+
+# ── ESP-MQTT（错误档案上报，见 main/mqtt_report.c）────────────────────────────
+# 🔴 该组件自 ESP-IDF v6.0 起**移出主仓库**（v6.0.3 的 components/ 下已无 mqtt），
+#    由 main/idf_component.yml 按**精确版本 1.1.0** 从 Registry 拉取。
+#
+# 本项是**编译期**开关（源码 mqtt_client.c:2576 是 `#if MQTT_SKIP_...`），
+# 因此只能在这里设、不能在 C 代码里设。宏映射见组件
+# lib/include/mqtt_config.h:34：
+#     #define MQTT_SKIP_PUBLISH_IF_DISCONNECTED CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED
+#
+# 语义：**未连接时 esp_mqtt_client_publish() 直接返回 -1、不入 outbox**。
+# 保持默认 n 的后果：断线期间 QoS1 消息会攒在 outbox 里，最长
+# OUTBOX_EXPIRED_TIMEOUT_MS(30 s) 后被丢弃 —— 既白占内存，又让"设备以为发了、
+# 服务端其实没收到"这一情形变得不可预测。本工程只在 connected 时发布，
+# 本项是第二道保险（三道阀的完整说明见 mqtt_report.h「阻塞预算」一节）。
+CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED=y
+# 其余 mqtt 参数**刻意不在此处配**：task.stack_size / network.timeout_ms /
+# network.reconnect_timeout_ms / outbox.limit 都在 mqtt_report.c 的配置结构里
+# 显式给出（集中一处、每项带依据注释）。Kconfig 里那些项均被
+# `MQTT_USE_CUSTOM_CONFIG` 门控（默认 n），不打开该门控可避免连带生效一批
+# 默认值 —— 少一个生效面就少一类"改了不生效"的困惑。

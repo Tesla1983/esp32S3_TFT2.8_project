@@ -23,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "errlog.h"  /* 本批：错误档案健康度 */
+#include "mqtt_report.h" /* 本批：错误档案上报通道 */
 #include "ringlog.h" /* 阶段 0.5：周期性上报环形缓冲健康度 */
 
 static const char *TAG = "DIAG";
@@ -424,6 +425,25 @@ void diag_periodic(void) {
              el.head, el.capacity);
   } else {
     ESP_LOGI(TAG, "errlog: 未启用（PSRAM 分配失败或未初始化）");
+  }
+
+  /* ── 6. 【本批】MQTT 上报通道（错误档案的出口）──
+     判读纪律（与 errlog 的 `待上报` 配合看，单看本行不够）：
+       · `连接=0` 且 `启动=1` ⇒ broker 不可达或凭据错，上报通道空转；
+         此时 `errlog` 的 `待上报` 会持续增长
+       · `失败` 持续增长但 `已上报` 不增 ⇒ 连接反复建立/断开
+       · `在飞=1` 长期不变 ⇒ 某条发布的 PUBACK 一直没回来（有 10 s 超时兜底，
+         长期为 1 说明在反复超时）
+       · **`启动=0` 但 `已上报=0`** 是正常开机初期状态（任务在等 WiFi） */
+  const mqtt_report_stats_t ms = mqtt_report_get_stats();
+  if (ms.inited) {
+    ESP_LOGI(TAG,
+             "mqtt: 启动=%d 连接=%d 已上报=%" PRIu32 " 失败=%" PRIu32
+             " 在飞=%" PRIu32,
+             (int)ms.started, (int)ms.connected, ms.published, ms.failed,
+             ms.pending_inflight);
+  } else {
+    ESP_LOGI(TAG, "mqtt: 未启用（初始化失败，见启动期 E 级日志）");
   }
 }
 

@@ -37,6 +37,7 @@
 #include "led_strip.h"
 #include "lsm6ds3.h"
 #include "lsm6ds3_reg.h"
+#include "mqtt_report.h"
 #if APP_RUN_LVGL_BENCHMARK
 #include "lv_demo_benchmark.h"
 #endif
@@ -1980,6 +1981,16 @@ void app_main(void) {
      下游记得脱敏。这里传入与 `wifi_init()` 同源的编译期常量。 */
   errlog_init();
   errlog_set_redact(ssid);
+
+  /* 【需求 ②】MQTT 上报通道：建客户端 + 注册事件 + 创建上报任务。
+     放在 errlog 之后（上报方依赖 errlog 的 peek/ack 接口），但仍**不必等
+     WiFi** —— 上报任务自己会等到 `wifi_is_connected()` 为真才连接 broker。
+     早启动的坏处很具体：没有 IP 时 mqtt 组件会周期性连接失败并打错误日志，
+     污染"串口日志 = 回归基线"这一资产。
+
+     失败不致命（内部只打 E 并停用上报）⇒ **不用** ESP_ERROR_CHECK。
+     传输安全现状（明文 1883）与 TLS 升级路径见 mqtt_report.h 顶部。 */
+  (void)mqtt_report_init();
 
 #if APP_RUN_LVGL_BENCHMARK
   // 顺序要求：lcd_test_* 注册的 on_color_trans_done 会被 lvgl_port_add_disp

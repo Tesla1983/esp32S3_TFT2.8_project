@@ -29,3 +29,10 @@ dependencies:
   # 注意：磁盘上已安装的正是 9.6.0~1，故本改动与现状一致，不触发重装。
   lvgl/lvgl: 9.6.0~1
   espressif/button: ^4.2.1
+  # ESP-MQTT：自 ESP-IDF v6.0 起**已移出主仓库**（v6.0.3 的 components/ 下
+  # 已无 mqtt，只剩 examples），必须经组件管理器从 Registry 拉取。
+  # 与上面 lvgl 同一教训：**精确锁定版本**，范围写宽会在重解析时换成
+  # 另一个修订构建，进而触发 managed_components 重装（09-19 踩过）。
+  # 该组件只声明 `idf >=5.3` 一项依赖，不引入任何传递依赖 ⇒ 重解析时
+  # 不会牵动其余组件（装完须 diff dependencies.lock 验证这一点）。
+  espressif/mqtt: "1.1.0"

@@ -1,10 +1,42 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.13**（2026-09-24 深夜：长跑错误档案 `errlog` —— 16 KB @PSRAM 只存 E/W；MQTT 上报待凭据）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.14**（2026-09-24 深夜：错误档案 **MQTT 上报**已打通并上板验证；顺带修掉 `errlog` 游标语义缺陷）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。
+
+> **v1.14 变更摘要（2026-09-24 深夜 · 错误档案 MQTT 上报批）**：本批**新增固件模块**
+> （`main/mqtt_report.c`/`.h`，接入 `main.c` / `diag.c`；并修正 `main/errlog.c`/`.h` 的
+> **游标语义缺陷**）⇒ 固件身份 `090b1983d…` → **`6b1fb7470…`**，app bin 1 606 896 →
+> **1 728 336 B（+121 440 B）**，已按红线完成**编译 + 烧录 + 回归**（详见 §7.12）。
+> · 需求承接 v1.13 的「后半」：把 PSRAM 错误档案**上报 MQTT 服务器**。用户本轮授权我
+>   直连他的腾讯云 Lighthouse 实例，取回三项硬信息，**不再停在"等料"**。
+> · **凭据已取回并实测**：`mqtt://203.195.211.64:1883`，用户名 `esp32S3`，
+>   **TLS 未启用**（8883 无监听 + `certs/` 空 + conf.d 零 TLS 指令，三方交叉）。
+>   凭据落 `main/mqtt_secret.h`（**不入库**，只留 `main/mqtt_secret.h.example` 模板）。
+> · 🔴 **本批最有价值的产出不是上报本身，而是暴露了 v1.13 埋下的缺陷**：
+>   `errlog_peek()` 返回的是记录**起始**位置，而 `errlog_ack()` 用"只前进"(`pos > s_ack`)
+>   判据 —— 首条记录起始 `pos == 0` 而 `s_ack` 初值也是 `0` ⇒ **整条被拒绝**；即便通过，
+>   游标也停在**这条的开头** ⇒ **无限重发同一条 + 后续全堵死**。实测重发 **60+ 次**、
+>   `待上报` 恒定不降。该缺陷在纯串口路径下**永远暴露不出来**（没人在意重复 dump），
+>   只在"有确认语义的上报方"接上后才显形。见陷阱库第 **97** 条。
+> · 🔴 **"上报"必须独立任务**：`esp_mqtt_client_publish()` 在 connected 分支会**阻塞到
+>   `network.timeout_ms`（默认 10 000 ms）**，放进主循环会直接拖垮喂狗 ⇒ 独立任务
+>   `core0` / prio 2 / 栈 4096。配套**三道阻塞安全阀**（缺一不可）：`timeout_ms=1000`（阻塞
+>   上界）+ `outbox.limit=4096`（满则**立即返回 -2**，不阻塞）+ 编译期
+>   `CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED=y`。
+> · **依赖**：`esp-mqtt` 自 IDF v6.0 **移出主仓库** ⇒ `main/idf_component.yml` 按**精确版本
+>   `1.1.0`** 从 Registry 拉（沿用 lvgl 的版本锁定教训）。`dependencies.lock` 变更范围已核实：
+>   **只新增 `espressif/mqtt` 一项**，其余组件 hash 一个都没动 ⇒ 避开了 2026-09-19 那个
+>   "依赖重解析触发 6563 文件重装"的坑。
+> · **交付版回归全绿**：`0 崩溃 / 0 E 级 / 0 栈溢出`；环全程 `head=0/16384`（自检关闭后**环恒空**，
+>   这正是交付版的预期形态）；服务器订阅端**实收**上线通告且 `fw` 字段与 ELF SHA256 前 8 字节
+>   **逐字吻合**；内部堆 `int=70K(块31K)`、启动期最低 65 811 B（对比无 mqtt 版 78 303 B ⇒
+>   ≈ **−12.5 KB**）、PSRAM 最大块 7 424 K 不变 ⇒ **未碎片化**。
+> · ⚠️ **已知安全取舍（必须向用户明示）**：明文 1883 下 MQTT 密码**公网可嗅探**，且该密码
+>   **明文存在于服务器 `/root/.bash_history`**。TLS 升级路径已写进 `mqtt_report.h` 顶部，
+>   代码侧**只需动 2 处**（uri → `mqtts://` + 挂 CA）。
 
 > **v1.13 变更摘要（2026-09-24 深夜 · 长跑错误档案批）**：本批**新增固件模块**
 > （`main/errlog.c`/`.h`，并接入 `main.c` / `wifi.c` / `heartbeat.c` / `diag.c`）⇒ 固件身份
@@ -1862,6 +1894,11 @@ I (1842) DIAG: errlog: 写=1 丢=0 脱敏=0 待上报=1 被覆盖=0 | head=95/16
 
 #### 待办（需用户输入）
 
+> ✅ **本节待办已于 v1.14 全部结清**（凭据取回 + 上报打通 + 上板验证），
+> 且下方两处"开工前要定的约束"在实施中都得到了实测答案 —— **详见 §7.12**。
+> 保留原文以便对照当时判断，其中第 1 条的"依赖重解析风险"最终**未发生**
+> （`dependencies.lock` 只新增一项，其余 hash 未动）。
+
 **MQTT 上报（需求 ②）尚不能开工**，缺三件硬信息：broker 地址 / 凭据 / 是否 TLS。
 另有两个已知的设计约束要在开工前定：
 
@@ -1874,6 +1911,160 @@ I (1842) DIAG: errlog: 写=1 丢=0 脱敏=0 待上报=1 被覆盖=0 | head=95/16
    79–87 KB）。若走 `mqtts://`，内部堆降到 ~45 KB 且最大块可能被切碎，
    **与 LVGL 大块分配争资源**。明文 `mqtt://` 省这 20 KB，但日志需先脱敏
    （本项目 SSID 曾泄漏过一次）。
+
+---
+
+### 7.12 v1.14 批（错误档案 MQTT 上报 + `errlog` 游标语义修正，2026-09-24 深夜）
+
+#### 需求（用户原话）
+
+> 「连接我的腾讯云，然后拿到这三样，需要你给：broker 地址 / 端口、用户名 / 密码、是否启用 TLS
+> （或说明 broker 开没开 8883）。这三项在你的服务器上」
+
+这是 v1.13 批**遗留项的直接续接**：v1.13 交付时明确说明「MQTT 上报还缺三件硬信息」，
+用户本次授权我直连他的腾讯云实例自行取回。
+
+#### 一、三项凭据的取证（全部为实测，非推测）
+
+| 项目 | 结果 | 取证方式 |
+|---|---|---|
+| broker 地址 | `203.195.211.64` | Lighthouse `describe_instances`（`lhins-h438e5tx`，ap-guangzhou，Debian 11，2C2G，RUNNING） |
+| 端口 | `1883` | `ss -tlnp` 实测 `0.0.0.0:1883`（mosquitto 2.0.11，pid 14407） |
+| 用户名 | `esp32S3` | `cut -d: -f1 /etc/mosquitto/passwd` |
+| 密码 | `<REDACTED-OLD-MQTT-PW>` | `/root/.bash_history` 第 80 行（09-22 配置时留下的 `mosquitto_passwd -c` 命令） |
+| TLS | **未启用** | 三方交叉：8883 无监听 + `certs/`&`ca_certificates/` 只有 README + conf.d 里零 TLS 指令 |
+
+**认证验证（三条独立证据链，不靠单点）**
+
+1. 本机探针（`.workbuddy/mqtt_broker_probe.py`，Python 标准库手写 MQTT 报文）：
+   正确凭据 **CONNACK `rc=0`** + QoS1 **收到 PUBACK**；匿名 **`rc=5`**；错密码 **`rc=5`**。
+2. 服务器 mosquitto 日志：`New client connected from 127.0.0.1:… as auto-… (p2, c1, k60, u'esp32S3')`
+   + `Client <unknown> disconnected, not authorised.` × 2。
+3. 本机 TCP 可达：`/dev/tcp/203.195.211.64/1883` => OPEN。云防火墙 1883/TCP 放行 `0.0.0.0/0`。
+
+> `passwd` 文件用的是 PBKDF2-SHA512（`$7$` 前缀，112 字符），**不可逆推** ——
+> 这也是为什么密码只能从 `.bash_history` 取回，而不能从 hash 反算。
+
+#### 二、🔴 本批最有价值的产出：暴露并修掉 v1.13 埋下的游标缺陷
+
+首轮端到端验证即失败，症状非常明确：
+
+- 服务器订阅端收到**同一条** `{"ts":359,…}` **60+ 次**；
+- 设备侧 `errlog: 待上报=2` **始终不降**，第二条 `ts=3106` **永远上不去**。
+
+根因是两处叠加（都在 v1.13 我自己写的代码里）：
+
+```c
+/* errlog_peek()：返回记录【起始】位置 */          /* errlog_ack()：只前进 */
+out->pos = pos;                                     if (pos > s_ack && pos <= head) { s_ack = pos; }
+```
+
+第一条记录起始 `pos = 0`，而 `s_ack` 初值也是 `0` ⇒ `0 > 0` 为假 ⇒ **整条被拒绝**；
+即便通过，`s_ack = pos` 又把游标停在**这条的开头** ⇒ 下一轮 `peek` 再取到同一条。
+
+**修法**：`out->pos = pos + EL_REC_HEAD + len;` —— 把 `pos` 的语义定为**记录末尾**
+（累计确认），`errlog.h` 的 `errlog_rec_t.pos` 与 `errlog_ack()` 两处契约注释同步更新。
+
+**这个缺陷值得单独记一笔的原因**：它在**纯串口路径下永远暴露不出来** —— `errlog_pump()`
+只是重复打印，没人会在意。只有当"有确认语义的上报方"（MQTT ack）接上之后，重复才变成
+**真实故障**（重发风暴 + 队列堵死）。**任何"游标 + 只前进"的设计都要在接入第一个消费者时
+重新审一遍 peek/ack 的语义配对。**
+
+**修复后实测**：去重统计里 `ts=359` 那条**只出现 1 次**（剩下 36 次是修复前观测窗口内的残留）；
+设备侧 `待上报=1 → 0`、`已上报=1` 后**稳定不涨**。
+
+#### 三、设计要点（`main/mqtt_report.c` / `.h`）
+
+| 项 | 取值 | 依据 |
+|---|---|---|
+| 任务 | `core0` / prio 2 / 栈 4096 / 栈余量实测充足 | 与 GUI/传感器（core1）分离；core0 只有 usb 任务 |
+| `network.timeout_ms` | `1000` | **阻塞上界**：publish 在 connected 分支会阻塞到此时长 |
+| `outbox.limit` | `4096` | 源码 `mqtt_client.c:2606`：满则**立即返回 -2**，不阻塞 |
+| `MQTT_SKIP_PUBLISH_IF_DISCONNECTED` | `y`（`sdkconfig.defaults`） | **编译期**开关（`mqtt_client.c:2576` 是 `#if`），宏映射在组件 `mqtt_config.h:34` |
+| 重连 | 5000 ms；keepalive 60 s | 与 WiFi 重连状态机节奏错开，避免同时抖动 |
+| 节拍 | 1000 ms/拍 | 上报不是实时路径，慢一拍不影响价值 |
+
+- **至少一次投递**：`peek` → `publish` → 收到 `MQTT_EVENT_PUBLISHED`（`msg_id` 匹配）
+  才调 `errlog_ack()`；**断线时不 ack** ⇒ 重连后重发。`MQTT_EVENT_DISCONNECTED` 里把
+  `s_inflight_msg` 复位为 `-1`（丢弃在飞状态），保证重连后能再取。
+- **主题设计**：前缀 `esp32s3/tft28`；上线通告 `…/status` 用 **retain=1**（服务端任意时刻
+  新订阅都能立刻看到设备状态 —— 本次验证里订阅端第一时间收到的正是上一条 retained 通告），
+  错误条目 `…/errlog` 用 **retain=0**。通告带 `esp_app_get_description()->app_elf_sha256`
+  前 8 字节，**远程即可确认"跑的是哪一版"**。
+- **启动时机**：`mqtt_report_init()` 放在 `errlog_init()` 之后（依赖其 peek/ack），但
+  **不必等 WiFi** —— 任务自己先 `while (!wifi_is_connected()) vTaskDelay(500ms)` 再
+  `esp_mqtt_client_start()`。早启动的坏处很具体：没有 IP 时组件会周期性连接失败并打错误日志，
+  污染"串口日志 = 回归基线"这一资产。失败不致命 ⇒ **不用** `ESP_ERROR_CHECK`。
+- **组件依赖**：`PRIV_REQUIRES` 需补 `esp_app_format`（`esp_app_get_description()` 所在），
+  漏了它的症状是 `fatal error: esp_app_desc.h: No such file or directory`。
+
+#### 四、依赖变更（`main/idf_component.yml`）
+
+`esp-mqtt` **自 IDF v6.0 起移出主仓库**（v6.0.3 的 `components/` 下已无 mqtt）⇒ 按
+**精确版本 `1.1.0`** 从 Registry 拉取（沿用 lvgl 的版本锁定教训；该组件只声明 `idf >=5.3`，零传递依赖）。
+
+**`dependencies.lock` 变更范围已核实**（`diff` 判据）：只新增 `espressif/mqtt`（hash
+`fb18bc3b…`，version `1.1.0`、依赖仅 `idf >=5.3`），`direct_dependencies` 加一项、
+`manifest_hash` 变化；**其余组件 hash 一个都没动** ⇒ 无重装风险，避开了 2026-09-19 的坑。
+另：本批**刻意不在 `sdkconfig.defaults` 配** mqtt 的其余参数（task.stack_size /
+network.* / outbox.limit），而是集中在 `mqtt_report.c` 的配置结构里逐项注释 —— Kconfig 里
+那些项均被 `MQTT_USE_CUSTOM_CONFIG`（默认 `n`）门控，**少一个生效面就少一类"改了不生效"的困惑**。
+
+#### 五、交付版回归（实机烧录 + 服务器订阅，双向取证）
+
+固件身份 **`6b1fb74705722de9b8d42ce7df9c460b4a907f0a41d70c80f4794a856fa83cf5`**
+（bin `0x1a6350` = 1 728 336 B）。
+
+**服务器订阅端实收（去重统计）**：
+
+```
+2 esp32s3/tft28/status {"event":"online","fw":"6b1fb74705722de9"}   ← 本交付版，两次启动各一次
+1 esp32s3/tft28/status {"event":"online","fw":"5dc87b319bf442d0"}   ← 订阅瞬间收到的 retained 旧通告
+0 esp32s3/tft28/errlog                                              ← 环为空，符合交付形态
+```
+
+`fw` 字段与 ELF SHA256 前 8 字节**逐字吻合**；`retain=1` 的设计在第一条上得到直接验证。
+
+**设备侧（采集 90 s，`.workbuddy/log_mqtt_delivery.txt`）**：
+
+```
+I (916)   app_init: ELF file SHA256:  6b1fb7470...            ← 与本地计算一致
+I (1330)  MQTT: MQTT 上报模块就绪（等 WiFi 连上后自动启动）
+I (3340)  MQTT: MQTT 上报已启动（mqtt://203.195.211.64:1883）
+I (3400)  MQTT: 已连上 broker：…（错误主题 esp32s3/tft28/errlog）
+I (4280)  MAIN: 引导完成: 2330 ms（IMU 100% / WiFi+授时 100%）
+I (89xxx) DIAG: errlog: 写=0 丢=0 脱敏=0 待上报=0 被覆盖=0 | head=0/16384   ← 全程 68 拍恒为空
+I (89xxx) DIAG: mqtt: 启动=1 连接=1 已上报=0 失败=0 在飞=0                  ← 全程稳定
+```
+
+- **Go/No-Go 判据全部满足**：`0 崩溃（无 Guru/abort/assert）`、**E 级 0 条**、W 级仅 2 条
+  （`wifi:Password length matches WPA2 standards…` 与 `TWDT:[wifi] 尚未订阅 TWDT，喂狗跳过一次`
+  —— 均为已知非故障）、**0 栈溢出**、`rst:0x15` 为采集脚本主动硬复位（预期）。
+- **资源**：内部堆 `int=70K(块31K)`，启动期历史最低 **65 811 B**（对比无 mqtt 版 78 303 B
+  ⇒ 组件净耗约 **−12.5 KB**），**未触及内部最大块 31 744 B** ⇒ 无碎片化；PSRAM 最大块
+  **7 424 K 不变**；栈余量 `wifi 2108 / sensor 5956 / usb 1832 / app_main 2224 B`。
+- 固件身份链：`a6339cb31…`（v1.12）→ `090b1983d…`（v1.13）→ `09aeb0bb7…`（v1.14 首版，含游标缺陷）
+  → **`6b1fb7470…`（v1.14 修正版 = 交付版）**。
+
+#### 六、⚠️ 已知安全取舍（须向用户明示，未擅自处置）
+
+1. **明文 1883**：密码在公网可被嗅探（TLS 未启用，三方交叉证实）。
+2. **密码明文落盘在服务器**：`/root/.bash_history` 第 80/82 行。建议**轮换密码 + 清理 history**。
+3. **TLS 升级路径**已写在 `main/mqtt_report.h` 顶部；代码侧只需动 **2 处**
+   （`MQTT_BROKER_URI` 改 `mqtts://` + 挂 CA 证书）。
+   ⚠️ 代价要提前知道：mbedTLS 默认 `IN_CONTENT_LEN 16384 + OUT_CONTENT_LEN 4096` ⇒
+   光 TLS 缓冲就要 ~20 KB **内部** RAM，而内部堆只有 70 KB ⇒ **与 LVGL 大块分配争资源**。
+   真要走 TLS，应先评估把 `MBEDTLS_SSL_IN_CONTENT_LEN` 降到 4096（mqtt 报文远小于此）。
+4. **服务器临时观测单元已清理**（`systemctl stop mqttverify` + `reset-failed` + 删 `/tmp/mqtt_verify.txt`），
+   mosquitto 服务本体未动。
+
+#### 七、遗留待办
+
+- **8 h 长测仍未执行**：长测门闩按设计只能由用户在 agent 之外开关（本次状态=未开启）。
+  当前固件的长时稳定性**未验证**，建议重跑（判据见 `docs/robustness-assessment.md`）。
+- **MQTT 断线重连未做注入演练**：本次只验证了正常路径。建议后续拔网线/停 mosquitto
+  验证"至少一次投递"与 `outbox` 满时的立即返回行为。
+- 服务器密码轮换与 TLS 决策（见上节），属用户侧动作。
 
 ---
 
