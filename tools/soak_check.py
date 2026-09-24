@@ -124,8 +124,16 @@ LOG_TAG_RE = re.compile(r"^\s*[EWI] \(\d+\)\s*([^:]*?)\s*:")
 #    用「E 级 == 0」一刀切 ⇒ 8 小时公网长跑**必然**误报 ⇒ 训练出"忽略红字"。
 #    改为分层：自身 TAG 的 E 仍要求 == 0；网络组件的 E 允许出现，但**必须有
 #    恢复证据**（见到重连成功）—— 判据没有放松，只是换成了"链路自愈"这件事。
+# 🔴 `transport_base` 是 **IDF `tcp_transport` 组件**（esp-tls / esp-mqtt 的底层
+#    transport 层）的 TAG，**不是本项目代码**。8 h 长跑实测它报了 5 条
+#   `Failed to open a new connection: 32774`，当时被误归入"项目自身" ⇒ 长跑
+#   被判 ❌。已核对项目自身 TAG 全集（main/ 14 个 + components/ 3 个）：
+#   GUI LCD_TEST SENSOR TWDT LCD TIME MAIN HEARTBEAT wifi_manager RINGLOG
+#   BOOT DIAG ERRLOG I2C_SCAN BUTTON IMUSRC GYROCAL —— **不含 transport_base**。
+#   误报（假红）与漏报（假绿）同样有害：都会训练出"忽略检查器"的习惯。
 NETWORK_TAGS = {"mqtt_client", "wifi", "esp_netif", "esp-tls",
-                "esp_http_client", "lwip", "sntp", "esp_sntp"}
+                "esp_http_client", "lwip", "sntp", "esp_sntp",
+                "transport_base", "transport", "esp_transport"}
 
 
 @dataclass

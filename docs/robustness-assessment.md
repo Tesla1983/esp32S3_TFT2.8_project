@@ -199,6 +199,61 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 3. 栈水位全任务 > 512 B
 4. ringlog 丢弃 = 0、IMU FIFO `ovf` 增量 = 0
 
+#### ✅ 8 h 长跑实测结论（2026-09-24 22:50 → 2026-09-25 06:50，本项已结项）
+
+`python tools/soak_check.py --log .workbuddy/log_soak8h.txt --expect-sha 710b9bb5a`
+⇒ **退出码 0，全部判据通过**（日志 22,729,188 B / 207,936 行，覆盖 **28,799,520 ms = 480.0 min = 8.00 h**）。
+
+| 判据 | 实测 | 判定 |
+|---|---|---|
+| 固件身份 | `710b9bb5a`（全程冻结，与期望一致） | ✅ |
+| 崩溃 10 类 | Guru / abort / assert / backtrace / panic / TASK_WDT / INT_WDT / 栈溢出 / 非法访存 / 堆损坏 **全 0** | ✅ |
+| E 级（分层） | 共 **19** 条：**项目自身 0** / 上游网络 **19** | ✅ |
+| E 级恢复证据 | `已连上 broker` **3** 次（含首次）vs 断连 **8** 次 ⇒ 自愈路径被真实触发并成功 | ✅ |
+| diag 最大间隔 | **2010 ms**（阈值 3000）；>3000 ms 中断 **0** 处；采样 23,074 点，等效 0.80 Hz | ✅ |
+| 栈余量（下限 512 B） | 最低 `mqtt` **2660 B**；`wifi` 2092 / `usb` 1832 / `app_main` 2032 / `sensor` 5828 | ✅ |
+| 内部堆「历史最低」 | **全程唯一值 65,431 B**（去重后只有一个取值）⇒ 无下探、无泄漏 | ✅ |
+| PSRAM 最大空闲块 | **全程唯一值 7,424 K**（PSRAM 空闲恒 7541K）⇒ 无碎片化 | ✅ |
+| 心跳频率 | `hb_sensor_attitude` **20.000 Hz** / `hb_env_measurement` **0.400 Hz** / `hb_wifi_link` **0.100 Hz** | ✅ |
+| MQTT 在飞 | 峰值 **0**（≤1）；末值 `启动=1 连接=1 已上报=0 失败=5 在飞=0` | ✅ |
+| errlog 环 | 全程 `写=0 丢=0 待上报=0 被覆盖=0` | ✅ |
+
+**内部堆当前空闲 80K→70K 的判读**：非单调下探 —— 采样序列为 80K → 74K → 65K → 70K（其后 23,000 余点恒 70K），
+属启动期收敛；**「历史最低」全程唯一值 65,431 B** 才是泄漏判据，该值未动 ⇒ 无泄漏。
+
+**两波 MQTT 断连事件（逐条证据）**：
+
+1. **第 41.5 分钟**（基线已知）：`E (2490000) mqtt_client: No PING_RESP, disconnected`
+   → **7.56 s** 后 `I (2497560) MQTT: 已连上 broker` ✅
+2. **第 58.6 → 59.6 分钟（本次新发现，持续 58.7 s 的 broker 侧不可达）**：
+   - `W (3516540) MQTT: 与 broker 断开` 起，共 **7 次**重连尝试，间隔规律 **8510 ms**
+     （3516540 / 3525050 / 3533560 / 3542070 / 3550580 / 3559160 / 3567670）
+   - 每次三连击：`esp-tls: [sock=54] select() timeout` →
+     `transport_base: Failed to open a new connection: 32774` →
+     `mqtt_client: Error transport connect`
+   - t=3559160 额外出现 `mqtt_client: esp_mqtt_connect: mqtt_message_receive() returned 0`
+     + `mqtt_client: MQTT connect failed`
+   - **`I (3575210) MQTT: 已连上 broker`** ⇒ 最终自愈 ✅（末值 `连接=1`）
+   - 期间 `失败` 累计 **5** 次（与 7 次重连尝试同一窗口，非独立故障）
+
+**服务器侧交叉对账**（`cat /var/lib/mqtt-archive/archive.log`，ap-guangzhou `lhins-h438e5tx`）：
+- `…/status` **1** 条 = `{"event":"online","fw":"710b9bb5a30cab02"}` ⇒ **retained 基线**，非长跑新增（须扣除）
+- `…/selftest` **1** 条 = `{"probe":"archive-link-check"}` ⇒ **人工探针**，非长跑事件（须扣除）
+- `…/errlog` **0** 条 ↔ 设备侧 `已上报=0` ⇒ **两侧完全一致** ✅
+- 🔴 **status 只 1 条的原因（代码事实，非丢包）**：`mqtt_report.c:309` 为 `if (!s_announced)`
+  ⇒ 上线通告**每次 boot 只发一次**，重连**不重发**。故长跑期间 3 次连上只对应 1 条 status。
+
+#### 🔴 判据工具的一处误报已修正（假红，非固件缺陷）
+
+首轮检查报「项目自身 TAG 的 E 级 5 条」⇒ 退出码 1。核查：`transport_base`
+**不在**项目自身 TAG 全集内（main/ 14 个 + components/ 3 个：`GUI LCD_TEST SENSOR TWDT LCD
+TIME MAIN HEARTBEAT wifi_manager RINGLOG BOOT DIAG ERRLOG I2C_SCAN BUTTON IMUSRC GYROCAL`），
+它是 **IDF `tcp_transport` 组件**（esp-tls / esp-mqtt 的底层 transport 层）的 TAG
+⇒ 应归入"上游网络组件"。已把 `transport_base` / `transport` / `esp_transport` 补进
+`tools/soak_check.py` 的 `NETWORK_TAGS`，重跑 ⇒ 退出码 0。
+**误报（假红）与漏报（假绿）同样有害**，都会训练出"忽略检查器"的习惯；修改后已跑
+`--selftest` 复核（12 项注入缺陷全命中、无假阳性）。
+
 ### P1-2 · 传感器运行期掉线（热拔）
 
 **为什么**：这是**真实场景**（杜邦线接触不良），代码里有降级路径但从未实测。若降级路径有 bug，表现可能是主循环卡死或白屏 —— 比"显示传感器离线"严重得多。
@@ -376,5 +431,11 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 - **「批量积累 → 上报 → 排空」压力路径仍未验证**：它需要把环灌满（`被覆盖 > 0`），而正常运行时错误率远低于容量（72 h 实测 E 级 0 条；本次 8 h 前 48 分钟环 `写=0`）。
   ⇒ **方案已就绪、未执行**：**`docs/errlog-burst-drill.md`** —— 一次性注入短测（10–30 分钟），含三段精确补丁（唯一锚点已验证）、数值推演、10 条判据，以及**还原后固件身份的处置**（`CONFIG_APP_REPRODUCIBLE_BUILD` 实测未开 ⇒ 重编必然产生不同 SHA，"还原成功"的判据改为**源码逐字节等价**）。
   🔴 该短测的前置门禁是**长测门闩必须已关闭**（`comtool-soak-switch.sh status`）；门闩仍在则**不得执行**，且不得尝试绕过（按设计只有用户本人可在 agent 之外操作该文件）。
+  ⏳ **2026-09-25 07:30 状态（自动化任务实记，未执行）**：8 h 长跑已于 06:50 结束，但
+  门闩**仍处于开启**（`2026-09-24 22:37:53` 建立）⇒ 按门禁第 0 步 (b)，本轮**只做了日志分析**，
+  注入短测**顺延一次**（automation `b5ed0e99-5682`，`scheduledAt` 顺延 30 分钟，name 追加 ` [已顺延]`）。
+  ⇒ **本项仍为「未验证」**，需用户执行 `bash ~/.workbuddy/hooks/comtool-soak-switch.sh off` 后重跑。
+  🔴 已顺延过一次后若门闩仍未关闭，任务**不再自动顺延**，改为报告并等待用户动作
+  （避免无限期空转）。
 - **`MQTT_EVENT_DISCONNECTED` 分支缺少 `errlog_add` 埋点**（本次长跑实测暴露）：断连在串口留了痕（`W (2490000) MQTT: 与 broker 断开`），但**错误环里零留痕**（`errlog` 末值 `写=0` 全程未动）。
   ⇒ **「环里没有错误」不等于「没有错误」** —— 环只收显式 `errlog_add` 的调用点（`errlog.h` 顶部"为什么不用 `esp_log_set_vprintf()` 钩子"已给出官方源码级证据）。补这个埋点要改固件 ⇒ 须单独一批，**不与注入短测混做**。
