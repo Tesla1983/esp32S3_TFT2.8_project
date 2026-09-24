@@ -80,7 +80,12 @@ wifi.h
 .devcontainer/Dockerfile
 *.vscode/
 *.devcontainer/
-*docs
+# 🔴 2026-09-24 修复：原为裸的 `*docs`，它会匹配任何以 docs 结尾的路径，
+#    把顶层的 `docs/` 目录（firmware-architecture.md / log-reference.md /
+#    jtag-debugging.md / dial-perf-analysis.md）整个排除在版本控制外 ——
+#    实测 `git ls-files docs/` 为空，即这些工程知识文档**从未入库**，
+#    一旦本地丢失或换机即全部蒸发。改为精确路径，只忽略历史上那个产物目录。
+/docs_backup/
 .clangd
 .espressif/
 main/password.h
@@ -109,9 +114,26 @@ debug/*
 run_esp32_ai_loop_mcp.cmd
 AGENT/agents.md
 AGENT/progress.md
-tools/make_boot_font.py
-tools/check_boot_log_width.py
+# 🔴 2026-09-24 修复：原先在这里排除了 `tools/make_boot_font.py` —— 它是
+#    `tools/字体构造手册.md` 里整套字库生成 SOP 的**正主脚本**，把脚本排除、
+#    只留手册，等于手册描述的工具在仓库里不存在（与上一轮 `*docs` 同一类缺陷）。
+#    同时删掉 `tools/check_boot_log_width.py` 一行（该文件本机已不存在，是死规则）。
 AGENT/progress.md
 AGENT/agents.md
 AGENT/agents.md
 AGENT/progress.md
+
+# ── .workbuddy/ —— WorkBuddy 作业区（过程数据，不入库）────────────────────────
+# 2026-09-24 实测：11 MB / 150+ 文件，且 `git ls-files .workbuddy` 为空
+# （即从来没有任何一项进过版本控制）。主体是随会话过期的过程产物：
+#   tmp/ 2.2M · ui_preview/ 984K · log_ringlog*.txt 1.5M · build_*.log / flash_*.log
+#   backup_v17_v19_v21_*/ 336K · archive_docs/ · sdkconfig.before_panic
+#   数十份 log_*.txt 串口采集 · *.png 预览图 · main.c.stage1 等中途快照
+# 本项目的**长期结论**不在这里，已分别落在：
+#   docs/firmware-architecture.md（架构 / 进度）
+#   tools/陷阱速查.md（陷阱库）
+#   tools/字体构造手册.md（字库生成 SOP）
+# 因此整目录忽略，避免误把 11 MB 过程数据提交进历史。
+# 若将来某份作业区产物确实要入库，正确做法是**移到 docs/ 或 tools/**，
+# 而不是在这里加白名单。
+/.workbuddy/

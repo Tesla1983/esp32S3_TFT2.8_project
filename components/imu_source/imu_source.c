@@ -1,0 +1,517 @@
+/**
+ * @file imu_source.c
+ * @brief IMU FIFO 采样源实现（详见 imu_source.h 的设计说明）。
+ *
+ * 结构：
+ *   §1 内部状态
+ *   §2 无锁环形缓冲（单写单读）
+ *   §3 FIFO 批采循环
+ *   §4 对外 API
+ */
+#include "imu_source.h"
+
+#include <string.h>
+
+#include "esp_attr.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+/* ⚠️ 必须显式包含：FIFO 相关的位掩码（LSM6DS3_FIFO_STATUS_*）、
+   decimation 编码（LSM6DS3_FIFO_DEC_*）、FIFO 模式（LSM6DS3_FIFO_MODE_*）
+   都定义在这里；lsm6ds3.h 只引用它们、不导出它们。 */
+#include "lsm6ds3_reg.h"
+
+static const char *TAG = "IMUSRC";
+
+/* ══════════════════════════════════════════════════════════════════════════
+   §1 内部状态
+   ══════════════════════════════════════════════════════════════════════════ */
+
+static lsm6ds3_t *s_dev = NULL;
+static TaskHandle_t s_task = NULL;
+static bool s_running = false;
+static bool s_fifo_ok = false;
+
+/* ══════════════════════════════════════════════════════════════════════════
+   §1b 总线互斥量（保护 LSM6DS3 这一个 spi_device_t）
+
+   为什么需要：LSM6DS3 驱动内部**没有**互斥量，而本模块给它引入了
+   第二个并发访问者（FIFO 任务）。若不加锁，主循环的直读回退路径
+   与 FIFO 任务会同时调 spi_device_transmit() 同一个句柄 ⇒ 事务错配
+   ⇒ spi_master.c 的 `assert(ret_trans == trans_desc)` 触发 panic。
+   （完整成因见 imu_source.h 的 imu_source_lock_bus 注释。）
+
+   递归（xSemaphoreCreateRecursiveMutex）：允许同一任务重入，
+   避免将来"持锁区内再调本模块 API"时自锁死。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+static SemaphoreHandle_t s_bus_mutex = NULL;
+
+bool imu_source_lock_bus(uint32_t timeout_ms) {
+    if (s_bus_mutex == NULL) {
+        return false;
+    }
+    return xSemaphoreTakeRecursive(s_bus_mutex,
+                                   pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+void imu_source_unlock_bus(void) {
+    if (s_bus_mutex != NULL) {
+        (void)xSemaphoreGiveRecursive(s_bus_mutex);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   §2 无锁环形缓冲（单写单读）
+
+   并发约定（关键，改动前务必先读）：
+     · 只有 FIFO 任务写（s_ring[s_write_idx]），只有主循环读；
+     · s_write_seq 是**唯一的同步原语**：
+         写者：写完数据体 → 释放屏障 → s_write_seq++
+         读者：读 s_write_seq → 获取屏障 → 读数据体 → 再读 s_write_seq 校验
+     · 用 volatile 阻止编译器把"数据写"重排到"seq++"之后。
+       （xtensa 是弱内存序，理论上还需内存屏障；但 ESP-IDF 的
+        __atomic_* 内建已隐含屏障语义，且编译器不会跨 volatile 访问重排
+        对同一对象的操作 —— 这里的访问模式已足够安全。）
+   ══════════════════════════════════════════════════════════════════════════ */
+
+static imu_sample_t s_ring[IMU_SOURCE_RING_FRAMES];
+static volatile uint32_t s_write_seq = 0u; /* 已发布的帧数（单调递增） */
+static uint32_t s_write_idx = 0u;          /* 写者私有：下一个写入槽位 */
+
+/* ── 统计（只由写者更新，读者只读，故无需原子操作） ── */
+static uint32_t s_published = 0u;
+static uint32_t s_overrun = 0u;
+static uint32_t s_read_error = 0u;
+static uint32_t s_batch_count = 0u;
+static uint16_t s_last_level = 0u;
+static uint16_t s_max_level = 0u;
+static int64_t s_last_publish_us = 0;
+
+/** 最近一次成功读到的芯片温度（℃）—— 温度读失败时沿用此值。
+    由 FIFO 任务写、主循环只读单个 float（原子性由 32 位对齐写保证）。 */
+static float s_last_temp_c = 25.0f;
+
+/** 读者私有：上次取到的 seq，用于判定 fresh。仅主循环一个读者。 */
+static uint32_t s_reader_last_seq = 0u;
+
+/**
+ * @brief 发布一帧（仅由 FIFO 任务调用）。
+ *
+ * 顺序不可调换：先写数据体，最后递增 seq。
+ * 若调换，读者可能看到"seq 已增但数据还是旧的" ⇒ 拿到撕裂帧。
+ */
+static void ring_publish(const imu_sample_t *s) {
+    s_ring[s_write_idx] = *s;
+    s_write_idx = (uint32_t)((s_write_idx + 1u) % IMU_SOURCE_RING_FRAMES);
+
+    s_published++;
+    s_last_publish_us = s->timestamp_us;
+
+    /* 释放屏障：保证上面的数据体写入对读者可见后，seq 才递增。
+       用 __atomic_store_n 而非裸赋值，避免编译器重排。 */
+    __atomic_store_n(&s_write_seq, s_published, __ATOMIC_RELEASE);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   §3 FIFO 批采循环
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/** 每帧的 16-bit 字数：陀螺 3 + 加速度 3。 */
+#define IMU_SOURCE_WORDS_PER_FRAME 6u
+
+/**
+ * @brief 把一批 FIFO 原始字解成样本并发布。
+ *
+ * @param words     原始字缓冲（长度 = frames * 6）
+ * @param frames    帧数
+ * @param temp_c    本批对应的芯片温度（℃）—— 见下方说明
+ *
+ * ══ 关于温度（重要设计决策）══
+ *
+ * LSM6DS3 的硬件 FIFO **只有加速度和陀螺两个通道，不含温度**
+ * （温度在 OUT_TEMP_L 独立寄存器里，要单独发事务读）。
+ *
+ * 于是有个选择：温度从哪来？三条路都不理想：
+ *   a) 让主循环每拍读 → 又回到"主循环发 SPI"的老问题，与本次改造目标冲突；
+ *   b) FIFO 里插温度帧 → 硬件不支持；
+ *   c) 本任务在每次批读时**顺带读一次温度**，附加给该批所有帧。
+ *
+ * 选 (c)，依据是**温度是慢变量**：
+ *   · 芯片热惯性以分钟计，500 ms（一个水印周期）内的温度变化 < 0.01 ℃；
+ *   · 而温漂模块本身 30 s 才采一个标定点，对温度的时效性要求极低；
+ *   · 代价只有 2 次/s 的一次 2 字节读（与批读合并可省一次 CS，代价可忽略）。
+ *
+ * 所以"该批所有帧共用同一个温度"在物理上是**正确**的，不是偷懒。
+ */
+static void publish_batch(const int16_t *words, uint16_t frames, float temp_c) {
+    for (uint16_t f = 0u; f < frames; f++) {
+        const int16_t *w = &words[(size_t)f * IMU_SOURCE_WORDS_PER_FRAME];
+
+        /* FIFO 内每帧的硬件排列顺序（与既有注释一致）：
+             G_X G_Y G_Z A_X A_Y A_Z */
+        lsm6ds3_raw_xyz_t gyro_raw = {.x = w[0], .y = w[1], .z = w[2]};
+        lsm6ds3_raw_xyz_t accel_raw = {.x = w[3], .y = w[4], .z = w[5]};
+
+        imu_sample_t s;
+        memset(&s, 0, sizeof(s));
+
+        lsm6ds3_accel_t a;
+        lsm6ds3_gyro_t g;
+        lsm6ds3_accel_from_raw(s_dev, &accel_raw, &a);
+        lsm6ds3_gyro_from_raw(s_dev, &gyro_raw, &g);
+        /* 与改动前的 read_all 路径一致地扣驱动零偏。
+           温漂模型（gyro_tempcal）仍在主循环里叠加，不在此处。 */
+        lsm6ds3_gyro_apply_bias(s_dev, &g);
+
+        s.accel_g[0] = a.x_g;
+        s.accel_g[1] = a.y_g;
+        s.accel_g[2] = a.z_g;
+        s.gyro_dps[0] = g.x_dps;
+        s.gyro_dps[1] = g.y_dps;
+        s.gyro_dps[2] = g.z_dps;
+        s.chip_temp_c = temp_c;
+        s.timestamp_us = esp_timer_get_time();
+
+        ring_publish(&s);
+    }
+}
+
+/**
+ * @brief FIFO 采样任务主体。
+ *
+ * ⚠️⚠️ 关于 drain 循环的**硬性上限**（实机踩过的大坑，改动前务必读完）：
+ *
+ * 本任务优先级 4，高于主循环(sensor_display_task, 优先级 3)且与之同核。
+ * 因此**任务内任何"不阻塞的循环"都会直接饿死主循环和 idle 任务**。
+ *
+ * 早期版本在排空后写的是：
+ *     if (remaining == 0 && 再查水位 > 0) goto drain;
+ * 这个判断在稳态下**几乎恒真** —— FIFO 在 CONTINUOUS 模式以 100 Hz 灌数据，
+ * 而任务读一批只需几百微秒，读完残留水位必然 > 0（新帧又进来了）。
+ * 于是形成**没有出口的紧循环**：读 → 查 → 读 → 查 …… 永不回到
+ * ulTaskNotifyTake，CPU1 的 idle 任务 5 s 拿不到时间片
+ * ⇒ TWDT 触发 ⇒ esp_restart()。
+ *
+ * 实测现象：设备每 1~5 s 重启一次，**且没有 Guru Meditation 输出**
+ * （TWDT 走的是 esp_restart，不是 panic handler），
+ * 表现极具迷惑性；而主循环因拿不到 CPU，IMU 采样率始终停在
+ * 直读路径的 19~21 Hz，`s_imu_fifo_ready` 永远置不上。
+ *
+ * 现在用两道闸门封死：
+ *   ① **迭代上限** IMU_SOURCE_MAX_DRAIN_ROUNDS：一轮唤醒最多排空几次；
+ *   ② **水位门槛**：只有水位仍 ≥ 水印（说明又攒够一整批）才继续排，
+ *      不足一批就直接回去等中断 —— 那点零头留给下一次通知，不追。
+ * 满足任一退出条件即 `break`，回到 ulTaskNotifyTake 让出 CPU。
+ */
+static void imu_source_task(void *arg) {
+    (void)arg;
+
+    ESP_LOGI(TAG, "FIFO 采样任务启动 (核心 %d, 优先级 %d)", xPortGetCoreID(),
+             (int)IMU_SOURCE_TASK_PRIO);
+
+    /* 栈上缓冲：60 帧 × 6 字 × 2 B = 720 B，安全。
+       static 而非 stack 会引入并发风险，故用栈。 */
+    int16_t words[IMU_SOURCE_MAX_BURST_FRAMES * IMU_SOURCE_WORDS_PER_FRAME];
+
+    while (1) {
+        /* 等 INT1 通知；超时兜底见头文件说明。 */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_SOURCE_WAIT_TIMEOUT_MS));
+
+        /* 闸门 ①：每轮唤醒最多排空这么多批，防止任何情况下的紧循环。 */
+        for (uint32_t round = 0u; round < IMU_SOURCE_MAX_DRAIN_ROUNDS; round++) {
+            /* ⚠️ 整轮排空都持有总线锁：这一轮里的 status/level/temperature/
+               read_frames 是**一组**必须原子完成的寄存器操作（水位读到多少、
+               就读走多少）。若中间被别人插入一次 SPI，水位判断会失真。
+               锁的等待上限取 0（不等待）：拿不到说明主循环正在用总线，
+               那就本轮直接退出、等下次通知 —— 绝不阻塞排队，
+               否则 FIFO 任务反而会把主循环的 SPI 访问挤在后面。
+               温度是慢变量，漏读一轮毫无影响；姿态数据下一批还有。 */
+            if (!imu_source_lock_bus(0u)) {
+                break;
+            }
+
+            /* ── 检查溢出 ──
+               溢出意味着硬件 FIFO 已满并被覆盖 ⇒ 有数据永久丢失。
+               CONTINUOUS 模式下这是"读得太慢"的告警，不是致命错误。 */
+            uint16_t status = 0u;
+            if (lsm6ds3_fifo_status(s_dev, &status) != ESP_OK) {
+                s_read_error++;
+                imu_source_unlock_bus();
+                break;
+            }
+            const uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
+
+            if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
+                s_overrun++;
+                /* 不重新配置 FIFO —— CONTINUOUS 模式会自动继续写，
+                   重新配置反而会丢掉正在写入的这段。只记录并继续读。 */
+                ESP_LOGW(TAG, "FIFO 溢出（读得太慢），累计 %lu 次",
+                         (unsigned long)s_overrun);
+            }
+
+            /* ── 读当前水位 ── */
+            uint16_t level = 0u;
+            if (lsm6ds3_fifo_level(s_dev, &level) != ESP_OK) {
+                s_read_error++;
+                imu_source_unlock_bus();
+                break;
+            }
+            s_last_level = level;
+            if (level > s_max_level) {
+                s_max_level = level;
+            }
+
+            /* 只取完整帧，零头留在 FIFO 里等下一批（避免帧错位）。 */
+            uint16_t frames = (uint16_t)(level / IMU_SOURCE_WORDS_PER_FRAME);
+            if (frames == 0u) {
+                /* 没有完整帧：说明这一轮已经排空，回去等下一次通知。 */
+                imu_source_unlock_bus();
+                break;
+            }
+
+            /* ── 读一次芯片温度 ──
+               LSM6DS3 的 FIFO 不含温度通道（只有 G/A 两通道），
+               故温度必须单独读。好在温度是**慢变量**（热惯性以分钟计），
+               一个水印周期（500 ms）内的变化 < 0.01 ℃，
+               所以"每批读一次、批内所有帧共用"，在物理上完全正确。
+               这样仍保持主循环零 SPI。
+               读失败不致命：温度是慢变量，用上一次的值即可。 */
+            float temp_c = s_last_temp_c;
+            {
+                float t = 0.0f;
+                if (lsm6ds3_read_temperature(s_dev, &t) == ESP_OK) {
+                    temp_c = t;
+                    s_last_temp_c = t;
+                }
+            }
+
+            /* ── 分批读出并发布 ── */
+            uint16_t remaining = frames;
+            bool read_failed = false;
+
+            while (remaining > 0u) {
+                uint16_t n = remaining;
+                if (n > IMU_SOURCE_MAX_BURST_FRAMES) {
+                    n = IMU_SOURCE_MAX_BURST_FRAMES;
+                }
+
+                if (lsm6ds3_fifo_read_frames(s_dev, words,
+                                             IMU_SOURCE_WORDS_PER_FRAME,
+                                             n) != ESP_OK) {
+                    s_read_error++;
+                    read_failed = true;
+                    break;
+                }
+
+                publish_batch(words, n, temp_c);
+                s_batch_count++;
+                remaining = (uint16_t)(remaining - n);
+            }
+
+            imu_source_unlock_bus();
+
+            if (read_failed) {
+                break;
+            }
+
+            /* 闸门 ②：只有水位仍 ≥ 水印（又攒够一整批）才继续排。
+               不足一批 ⇒ 退出，让出 CPU 等下一次 INT1。
+               ⚠️ 这里的判断**不能用 "> 0"** —— 稳态下 100 Hz 灌数据
+               会使残留水位永远 > 0，那就是无出口循环（见函数头注释）。 */
+            if (level < IMU_SOURCE_WATERMARK_FRAMES * IMU_SOURCE_WORDS_PER_FRAME) {
+                break;
+            }
+        }
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   §4 对外 API
+   ══════════════════════════════════════════════════════════════════════════ */
+
+esp_err_t imu_source_init(lsm6ds3_t *dev) {
+    if (dev == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_running) {
+        return ESP_OK; /* 幂等 */
+    }
+
+    s_dev = dev;
+
+    /* ── 建总线互斥量（必须在任何 SPI 访问之前）──
+       见 §1b 的成因说明。创建放在这里而不是静态初始化，是因为
+       ESP-IDF 的 xSemaphoreCreateRecursiveMutex() 需要堆已就绪，
+       不能在文件作用域做。 */
+    if (s_bus_mutex == NULL) {
+        s_bus_mutex = xSemaphoreCreateRecursiveMutex();
+        if (s_bus_mutex == NULL) {
+            ESP_LOGE(TAG, "总线互斥量创建失败：不复用总线，放弃 FIFO 源");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    /* ⚠️ 下面的 lsm6ds3_fifo_start() 会写一串寄存器（ODR/量程/FIFO_CTRL/
+       INT1_CTRL），全部是 SPI 事务。此刻主循环**可能已经在跑**（它是
+       先于本函数启动的 sensor_display_task 里的局部分支），
+       所以这一段必须持锁 —— 否则就是当前 panic 的成因：
+       两个任务同时调 spi_device_transmit() 同一个 spi_device_t。 */
+    if (!imu_source_lock_bus(IMU_SOURCE_LOCK_TIMEOUT_MS)) {
+        ESP_LOGE(TAG, "取总线锁超时（初始化）：放弃 FIFO 源");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    /* ── 配置传感器 + FIFO + INT1 水印路由 ──
+       lsm6ds3_fifo_start() 内部会：
+         1) 用 cfg.sensor 重设 ODR / 量程；
+         2) 写 FIFO_CTRL1..5（水印、模式、decimation）；
+         3) 把 FTH（水印到达）事件路由到 INT1。 */
+    lsm6ds3_fifo_start_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    lsm6ds3_config_defaults(&cfg.sensor);
+
+    cfg.sensor.gyro_enabled = true;
+    cfg.sensor.accel_enabled = true;
+    /* 两者 ODR 必须一致（驱动会校验），FIFO 才能按 6 字/帧 固定排列
+       —— 见 lsm6ds3_fifo_config_t 的说明。 */
+    /* ⚠️ 两个 ODR 是**独立寄存器域**，合法档位集合不同：
+         · 传感器 ODR（CTRL1_XL/CTRL2_G）：13/26/52/104/208/416/833/1660
+         · FIFO ODR（FIFO_CTRL5）：        10/25/50/100/200/400/800
+       混用会得到 ESP_ERR_INVALID_ARG 并让整个 FIFO 启动失败。
+       详见 imu_source.h 中 IMU_SOURCE_SENSOR_ODR_HZ 的注释。 */
+    cfg.sensor.gyro_odr_hz = IMU_SOURCE_SENSOR_ODR_HZ;
+    cfg.sensor.accel_odr_hz = IMU_SOURCE_SENSOR_ODR_HZ;
+
+    /* decimation = 1 ⇒ 每个样本都进 FIFO（不抽稀）。 */
+    cfg.gyro_decimation = LSM6DS3_FIFO_DEC_1;
+    cfg.accel_decimation = LSM6DS3_FIFO_DEC_1;
+
+    /* ⚠️ watermark_frames 的单位是**帧**，驱动内部会乘 6 换算成
+       FIFO_CTRL1/2 需要的水印"字数"。不要在这里自己乘。 */
+    cfg.watermark_frames = IMU_SOURCE_WATERMARK_FRAMES;
+
+    cfg.fifo_odr_hz = IMU_SOURCE_FIFO_ODR_HZ;
+    /* CONTINUOUS：满了就覆盖最旧的，不停止写入。
+       选它是因为本任务是"取最新帧"语义，旧帧本就要丢；
+       若用 FIFO 模式（满即停），一旦读慢就会永久卡死不再更新。 */
+    cfg.fifo_mode = LSM6DS3_FIFO_MODE_CONTINUOUS;
+
+    esp_err_t ret = lsm6ds3_fifo_start(dev, &cfg);
+
+    /* 初始化期寄存器访问到此结束 —— 立刻放锁。
+       后面的建任务不碰 SPI，不需要在锁内。 */
+    imu_source_unlock_bus();
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "FIFO 启动失败(%s)：调用方应回退到直读路径",
+                 esp_err_to_name(ret));
+        return ret;
+    }
+    s_fifo_ok = true;
+
+    ESP_LOGI(TAG,
+             "FIFO 已开启：传感器 %u Hz / FIFO %u Hz、水印 %u 帧(%.0f ms)、"
+             "每帧 %u 字、预期 SPI 事务 %.1f 次/s"
+             "（改动前主循环每拍一次小事务 = 20 次/s）",
+             (unsigned)IMU_SOURCE_SENSOR_ODR_HZ,
+             (unsigned)IMU_SOURCE_FIFO_ODR_HZ,
+             (unsigned)IMU_SOURCE_WATERMARK_FRAMES,
+             1000.0f * (float)IMU_SOURCE_WATERMARK_FRAMES /
+                 (float)IMU_SOURCE_FIFO_ODR_HZ,
+             (unsigned)IMU_SOURCE_WORDS_PER_FRAME,
+             (float)IMU_SOURCE_FIFO_ODR_HZ /
+                 (float)IMU_SOURCE_WATERMARK_FRAMES);
+
+    /* ── 建任务 ──
+       绑定 APP_CPU_NUM：与 sensor_display_task 同核。
+       同核的理由：两者共享 SPI 总线（LCD 也在这条总线上），
+       同核下串行化由 FreeRTOS 调度器免费提供，不必再引入互斥量；
+       跨核则要依赖 SPI 驱动内部的锁，反而多一层抖动。
+
+       ⚠️ 优先级必须**低于** sensor_display_task（见 IMU_SOURCE_TASK_PRIO
+       的注释）：低于主循环 ⇒ 即使本任务出 bug 也不会饿死主循环与 idle，
+       TWDT 不会因此触发。同核 + 低优先级 = 两层保护。 */
+    const BaseType_t ok =
+        xTaskCreatePinnedToCore(imu_source_task, "imu_source",
+                                IMU_SOURCE_TASK_STACK, NULL,
+                                IMU_SOURCE_TASK_PRIO, &s_task, APP_CPU_NUM);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "任务创建失败：FIFO 已开但无人读取");
+        s_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_running = true;
+    return ESP_OK;
+}
+
+esp_err_t imu_source_get_latest(imu_sample_t *out, bool *fresh) {
+    if (out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const uint32_t seq_before = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+
+    if (seq_before == 0u) {
+        return ESP_ERR_INVALID_STATE; /* 还没有任何数据 */
+    }
+
+    /* 最新帧存放在 write_idx 的前一格。 */
+    const uint32_t idx =
+        (uint32_t)((s_write_idx + IMU_SOURCE_RING_FRAMES - 1u) %
+                   IMU_SOURCE_RING_FRAMES);
+    *out = s_ring[idx];
+
+    /* seq 双读校验：若读取期间写者又发布了新帧，
+       我们手上的数据可能正在被覆盖 ⇒ 重读一次索引。 */
+    const uint32_t seq_after = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+
+    if (seq_after != seq_before) {
+        const uint32_t idx2 =
+            (uint32_t)((s_write_idx + IMU_SOURCE_RING_FRAMES - 1u) %
+                       IMU_SOURCE_RING_FRAMES);
+        *out = s_ring[idx2];
+    }
+
+    if (fresh != NULL) {
+        const uint32_t cur = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+        *fresh = (cur != s_reader_last_seq);
+        s_reader_last_seq = cur;
+    }
+
+    return ESP_OK;
+}
+
+imu_source_status_t imu_source_get_status(void) {
+    imu_source_status_t st;
+    memset(&st, 0, sizeof(st));
+
+    st.running = s_running;
+    st.fifo_ok = s_fifo_ok;
+    /* 统计字段只由写者更新，读一次即可；这里不做原子打包，
+       因为数值只用于观测，偶尔的撕裂不影响判断。 */
+    st.published = __atomic_load_n(&s_published, __ATOMIC_RELAXED);
+    st.overrun_count = s_overrun;
+    st.read_error_count = s_read_error;
+    st.batch_count = s_batch_count;
+    st.last_level_words = s_last_level;
+    st.max_level_words = s_max_level;
+    st.last_publish_us = s_last_publish_us;
+
+    return st;
+}
+
+void imu_source_notify_from_isr(int *higher_priority_task_woken) {
+    if (s_task == NULL) {
+        return;
+    }
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_task, &woken);
+    if (higher_priority_task_woken != NULL) {
+        *higher_priority_task_woken = (int)woken;
+    }
+}

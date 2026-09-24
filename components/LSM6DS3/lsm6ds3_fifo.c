@@ -86,6 +86,29 @@ esp_err_t lsm6ds3_fifo_start(lsm6ds3_t *dev, const lsm6ds3_fifo_start_config_t *
       .mode = cfg->fifo_mode};
   ret = lsm6ds3_fifo_configure(dev, &fifo);
   if (ret != ESP_OK) return ret;
+
+  /* ⚠️ 使能中断**锁存**（TAP_CFG1.LIR = 1）—— 这一步是 FIFO+INT1 能用的前提。
+   *
+   * 背景（实机踩过的坑）：
+   *   默认 LIR=0 ⇒ INT1 是**电平型**：FIFO 水位 ≥ 水印就持续拉高，
+   *   直到水位降到水印以下才释放。而"降到水印以下"要靠软件去读 FIFO。
+   *
+   *   若应用层把 GPIO 配成 GPIO_INTR_HIGH_LEVEL，就会形成 ISR 风暴：
+   *     水位高 → ISR 触发 → ISR 只发个通知、不读 FIFO（读 FIFO 是任务的事）
+   *     → 水位仍高 → ISR 立刻再次触发 → ……
+   *   实测后果：`Interrupt wdt timeout on CPU1`，ISR 上下文里
+   *   gpio_isr_loop() 被反复调用，中断看门狗 300 ms 内就 panic，设备重启循环。
+   *
+   *   LIR=1 后 INT1 变成**锁存型**：水印事件把引脚拉高并**保持**，
+   *   但只在事件发生的那一刻产生一次有效电平跳变，
+   *   应用层用 GPIO_INTR_POSEDGE 就能"一个水印事件 = 一次中断"。
+   *   注意：锁存需要读状态源寄存器来清除（本驱动的
+   *   lsm6ds3_fifo_status() 会读 FIFO_STATUS1/2，正好承担这件事），
+   *   所以任务每次批读都会顺带把锁存标志清掉，下一次水印才能再触发。 */
+  ret = lsm6ds3_reg_modify(dev, LSM6DS3_REG_TAP_CFG1, LSM6DS3_TAP_CFG1_LIR,
+                           LSM6DS3_TAP_CFG1_LIR);
+  if (ret != ESP_OK) return ret;
+
   return lsm6ds3_reg_modify(dev, LSM6DS3_REG_INT1_CTRL,
                             LSM6DS3_INT_CTRL_FTH, LSM6DS3_INT_CTRL_FTH);
 }

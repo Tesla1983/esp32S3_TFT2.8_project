@@ -58,15 +58,44 @@ typedef struct {
     bool pressure_valid;
 } gui_env_t;
 
+/* ══════════ 【P1-4】传感器健康位 ══════════
+   解决 R6 / §3.5-3 的原始诉求：「传感器侧的静默降级虽然避免了崩溃，
+   但降级状态没有上报到任何可观测的地方（除引导页一次性文字），
+   主界面只能靠卡片数值不更新间接判断。」
+
+   语义：位为 1 = 该子系统**当前处于降级/故障**；全部为 0 = 正常。
+   ⚠️ 关键设计取舍：**健康位为 0 时界面不渲染任何附加元素**
+      （标记标签的文本置空 ⇒ 宽度为 0），因此正常路径的布局与
+      接入前**逐像素一致**，不存在"为了加观测而改了已验收界面"的风险。
+      §3.5-3 原计划叫 `gui_set_sensor_health()`（独立接口），这里改为
+      随 `gui_status_t` 一起传递 —— 少一条接口，且同一次刷新内的各字段
+      天然一致（不会出现"RSSI 是这一秒的、健康位是上一秒的"）。 */
+#define GUI_HEALTH_IMU_DOWN (1u << 0)    /**< IMU 读取失败/FIFO 停摆（姿态心跳停滞） */
+#define GUI_HEALTH_IMU_OVERRUN (1u << 1) /**< 本秒内 FIFO 发生溢出（批读跟不上） */
+#define GUI_HEALTH_BMP280_DOWN (1u << 2) /**< BMP280 不存在/无应答 */
+#define GUI_HEALTH_AHT20_DOWN (1u << 3)  /**< AHT20 不存在/无应答 */
+#define GUI_HEALTH_ENV_STALL (1u << 4)   /**< 环境量心跳停滞（两器件都不出数） */
+
 /** 状态栏数据。 */
 typedef struct {
     int rssi_dbm;         /* WiFi RSSI，WiFi 未连接时忽略 */
     bool wifi_connected;
     uint32_t uptime_s;
     int imu_rate_hz;      /* 实测 IMU 采样率 */
-    bool time_valid;      /* NTP 时间是否已同步（false → 右上角显示 --:--） */
+    bool time_valid;      /* NTP 时间是否已同步（false → 时间/日期显示占位符） */
     uint8_t hour;         /* 北京时间 0..23（CST-8） */
     uint8_t minute;       /* 0..59 */
+    /* 【冒号秒闪】② 页时钟的秒（0..59）。time_valid=false 时无意义。
+       用途只有一个：让 gui_update_status() 能分辨"这一拍跨过了秒边界"，
+       从而按奇偶秒切换冒号可见性（见 gui_update_status 的 s_cache_sec）。
+       ⚠️ 本字段**只服务于视觉**，不参与任何时间判据 —— 真正的授时有效性
+          仍由 hour/minute 所在的 time_sync 链路决定（time_valid）。 */
+    uint8_t second;       /* 0..59 */
+    uint16_t year;        /* 公历年（如 2026），time_valid=false 时无效 */
+    uint8_t month;        /* 1..12 */
+    uint8_t day;          /* 1..31 */
+    uint8_t weekday;      /* 0..6，0 = 星期日 */
+    uint8_t sensor_health;/* 【P1-4】传感器健康位（GUI_HEALTH_*）；0 = 全部正常 */
 } gui_status_t;
 
 /**
@@ -122,6 +151,35 @@ void gui_boot_finish(void);
 
 /** @return true = 当前显示的还是引导页（false = 已在主界面 / 被禁用） */
 bool gui_boot_active(void);
+
+/* ── 页面切换（按键翻页用）────────────────────────────────────────────
+   屏幕共三态：
+     ① 引导页      —— 上电初始化进度（s_scr_boot，自动切走，不可手动进入）
+     ② 主界面      —— 状态栏 + 表盘 + 角度行 + 环境卡 + 陀螺行（s_scr_main）
+     ③ 姿态仪全屏页 —— 只放大显示姿态仪本身，**不含**其它传感器元素
+
+   ②↔③ 由按键单击切换（见 main.c 的 BUTTON_CTL_EVT_CLICK 分支）。
+   引导页显示期间调用这两个接口**无副作用**（直接忽略）。 */
+
+/** 页面标识 */
+typedef enum {
+    GUI_PAGE_MAIN = 0, /**< 主界面（含全部传感器信息） */
+    GUI_PAGE_ATTITUDE, /**< 姿态仪全屏页（仅姿态，无其它传感器元素） */
+} gui_page_t;
+
+/**
+ * @brief 切换到指定页面（线程安全，内部加锁；幂等；引导页期间忽略）
+ */
+void gui_page_show(gui_page_t page);
+
+/**
+ * @brief 在「主界面 ↔ 姿态仪全屏页」之间切换
+ * @return 切换**之后**所处的页面（引导页期间返回引导页实际将要进入的页面，即 MAIN）
+ */
+gui_page_t gui_page_toggle(void);
+
+/** @return 当前页面（引导页期间返回 GUI_PAGE_MAIN） */
+gui_page_t gui_page_get(void);
 
 #ifdef __cplusplus
 }

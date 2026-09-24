@@ -4,6 +4,12 @@ CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
 CONFIG_SPIRAM=y
+# 开发板：ESP32-S3R16N8（Octal PSRAM，必须用 SPIRAM_MODE_OCT）。
+# 注意：Kconfig 中 SPIRAM_MODE 是 choice，default 为 SPIRAM_MODE_QUAD。
+# 若 IDF_TARGET 被配成 esp32（而非 esp32s3），本行会被 Kconfig 静默丢弃并回落
+# QUAD，且不报错；连带 SPIRAM_RODATA 等 S3 专属项也会整体消失。
+# 已在 2026-09-19 遇到：target 误配 esp32 导致 iram0_0_seg 溢出 68884 字节
+# + usb_serial_jtag_* 未定义引用，修复方式为 `idf.py set-target esp32s3`。
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
@@ -52,3 +58,15 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitionTable.csv"
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
 # 关掉 RFC 4330 的“启动随机延迟”：默认首包要随机等 0~5s，开机引导页取时会变慢。
 # CONFIG_LWIP_SNTP_STARTUP_DELAY is not set
+# ── 任务看门狗（TWDT）超时动作：panic 重启 ──
+# 【阶段 2(c)】开启前已完成完整阻塞路径审计（见 .workbuddy/panic_audit.md）。
+# 关键事实：TWDT 全局只有一个超时（CONFIG_ESP_TASK_WDT_TIMEOUT_S=5），
+# 三个业务任务（wifi/sensor/usb）已订阅，喂狗间隔最坏 500 ms（10 倍余量）；
+# 最坏单拍连续不让出 ≈1010 ms（5 倍余量）；所有 portMAX_DELAY 与超长
+# vTaskDelay 均已消除（usb 改 200ms；WiFi 10s→20×500ms；NTP 改分片）。
+# 实测 75s：TWDT 触发 0 次，IMU 心跳 72/72 个 1s 窗口零缺拍。
+# 语义变化：超时从"仅打印回溯"变为"立即 panic 重启"。
+# 证据链不受影响：task_wdt.c 的 task_wdt_isr() 在 abort 之前调用
+#   esp_task_wdt_isr_user_handler()（我方 IRAM 标志），且下次启动会由
+#   esp_reset_reason() 记为 ESP_RST_TASK_WDT（diag.c 已实现该分支）。
+CONFIG_ESP_TASK_WDT_PANIC=y

@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "TIME";
 
@@ -102,6 +103,49 @@ bool time_sync_valid(void) {
   return s_synced || (time(NULL) >= TIME_SYNC_MIN_VALID_EPOCH);
 }
 
+/* ── 分片等待（供已订阅 TWDT 的任务使用）──
+   不能复用 esp_netif_sntp_sync_wait()：它一次阻塞整个 timeout，
+   在 5s 超时的 TWDT 下必然误报。这里自己轮询 time_sync_valid()，
+   每片只阻塞 slice_ms，片间调用 feed_cb() 喂狗。 */
+esp_err_t time_sync_wait_feeding(uint32_t timeout_ms, uint32_t slice_ms,
+                                 void (*feed_cb)(void)) {
+  if (time_sync_valid()) {
+    s_synced = true;
+    return ESP_OK; /* 已经同步过（含 1h 自动重同步）不用等 */
+  }
+  if (!s_started) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (timeout_ms > TIME_SYNC_WAIT_MAX_MS) {
+    timeout_ms = TIME_SYNC_WAIT_MAX_MS;
+  }
+  if (slice_ms == 0u) {
+    slice_ms = 500u;
+  }
+
+  uint32_t waited = 0;
+  while (waited < timeout_ms) {
+    /* 先喂再等：保证"进入本函数"到"第一次喂狗"之间没有额外延迟 */
+    if (feed_cb != NULL) {
+      feed_cb();
+    }
+    const uint32_t step = (timeout_ms - waited < slice_ms)
+                              ? (timeout_ms - waited)
+                              : slice_ms;
+    vTaskDelay(pdMS_TO_TICKS(step));
+    waited += step;
+
+    if (time_sync_valid()) {
+      s_synced = true;
+      return ESP_OK; /* 成功日志由 sync_cb 打，这里不重复 */
+    }
+  }
+
+  ESP_LOGW(TAG, "SNTP 同步失败(超时 %u ms)：右上角时间显示 --:--",
+           (unsigned)timeout_ms);
+  return ESP_ERR_TIMEOUT;
+}
+
 bool time_sync_get_hhmm(uint8_t *hour, uint8_t *minute) {
   if (hour == NULL || minute == NULL) {
     return false;
@@ -116,5 +160,42 @@ bool time_sync_get_hhmm(uint8_t *hour, uint8_t *minute) {
   }
   *hour = (uint8_t)tm_local.tm_hour;
   *minute = (uint8_t)tm_local.tm_min;
+  return true;
+}
+
+bool time_sync_get_hms(uint8_t *hour, uint8_t *minute, uint8_t *second) {
+  if (hour == NULL || minute == NULL || second == NULL) {
+    return false;
+  }
+  const time_t now = time(NULL);
+  if (now < TIME_SYNC_MIN_VALID_EPOCH) {
+    return false; /* 与 get_hhmm/get_ymd 同一判据，保证 time_valid 一致 */
+  }
+  struct tm tm_local;
+  if (localtime_r(&now, &tm_local) == NULL) {
+    return false;
+  }
+  *hour = (uint8_t)tm_local.tm_hour;
+  *minute = (uint8_t)tm_local.tm_min;
+  *second = (uint8_t)tm_local.tm_sec;
+  return true;
+}
+
+bool time_sync_get_ymd(uint16_t *year, uint8_t *month, uint8_t *day,
+                       uint8_t *weekday) {  if (year == NULL || month == NULL || day == NULL || weekday == NULL) {
+    return false;
+  }
+  const time_t now = time(NULL);
+  if (now < TIME_SYNC_MIN_VALID_EPOCH) {
+    return false; /* 与 time_sync_get_hhmm() 同一判据，保证两者有效位一致 */
+  }
+  struct tm tm_local;
+  if (localtime_r(&now, &tm_local) == NULL) {
+    return false;
+  }
+  *year = (uint16_t)(tm_local.tm_year + 1900);
+  *month = (uint8_t)(tm_local.tm_mon + 1);
+  *day = (uint8_t)tm_local.tm_mday;
+  *weekday = (uint8_t)tm_local.tm_wday; /* 0 = 星期日 */
   return true;
 }

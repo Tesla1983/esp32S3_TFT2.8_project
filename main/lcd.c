@@ -62,10 +62,31 @@ esp_err_t lcd_init(void) {
   ESP_GOTO_ON_ERROR(ret, err, TAG, "spi_bus_initialize failed");
 
   ESP_LOGI(TAG, "安装 panel IO 并创建 ILI9341 面板驱动");
-  // 官方 2.x 的 IO 配置宏已包含 DC 极性默认值（命令拉低/数据拉高）。
-  // on_color_trans_done 故意留空：由使用者（lcd_test_* 或 esp_lvgl_port）自行注册。
-  const esp_lcd_panel_io_spi_config_t io_config =
-      ILI9341_PANEL_IO_SPI_CONFIG(LCD_PIN_CS, LCD_PIN_DC, NULL, NULL);
+  /* 🔴 【重要】不能用 ILI9341_PANEL_IO_SPI_CONFIG 宏！
+   *
+   *  该宏（esp_lcd_ili9341.h:88）把 `.pclk_hz` **硬编码为 40 MHz**：
+   *      #define ILI9341_PANEL_IO_SPI_CONFIG(cs, dc, cb, ctx) \
+   *          { ... .pclk_hz = 40 * 1000 * 1000, ... }
+   *  而本工程 `lcd.h` 里的 `LCD_PIXEL_CLK_HZ` 宏**从未被引用**（是死宏），
+   *  改它不会影响任何行为 —— 2026-09-24 曾因此白烧一次 80 MHz 固件。
+   *
+   *  ⇒ 这里改为**显式初始化**，把 pclk_hz 交给 LCD_PIXEL_CLK_HZ 控制，
+   *     其余字段逐项对齐宏的取值（DC 极性默认值：命令拉低/数据拉高）。
+   *  官方依据见 lcd.h 中 LCD_PIXEL_CLK_HZ 的注释。
+   *
+   *  on_color_trans_done 故意留空：由使用者（esp_lvgl_port）自行注册。 */
+  const esp_lcd_panel_io_spi_config_t io_config = {
+      .cs_gpio_num = LCD_PIN_CS,
+      .dc_gpio_num = LCD_PIN_DC,
+      .spi_mode = 0,
+      .pclk_hz = LCD_PIXEL_CLK_HZ, /*!< 由 lcd.h 控制（40 / 60 / 80 MHz） */
+      .trans_queue_depth = 10,
+      .on_color_trans_done = NULL,
+      .user_ctx = NULL,
+      .lcd_cmd_bits = 8,
+      .lcd_param_bits = 8,
+  };
+  ESP_LOGI(TAG, "panel IO: pclk=%d Hz", (int)io_config.pclk_hz);
   ESP_GOTO_ON_ERROR(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST,
                                              &io_config, &s_io),
                     err, TAG, "esp_lcd_new_panel_io_spi failed");

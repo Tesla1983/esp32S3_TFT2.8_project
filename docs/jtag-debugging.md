@@ -1,0 +1,468 @@
+# ESP32-S3 内置 USB-JTAG 调试指南
+
+> 本文档记录**已在本机实测验证通过**的 JTAG 调试流程。
+> 验证日期：2026-09-19，硬件：ESP32-S3R16N8，ESP-IDF v6.0.3。
+>
+> ⚠️ 与常见教程的差异：本链路**不需要** `openocd-20260703` / `gdb 17.1`。
+> 实测 `openocd v0.12.0-esp32-20260304` + `gdb 16.3_20250913` 完全可用，
+> 且**首次连接即成功**，无需"失败后重试一次"。
+
+---
+
+## 1. 拓扑与端口
+
+板载 USB 线一根同时承载**两个逻辑接口**，这是整套流程的关键前提：
+
+| USB 接口 | 设备名 | Windows 驱动 | 用途 |
+|---|---|---|---|
+| `MI_00` | USB 串行设备 | `usbser` | **COM3** —— 日志/烧录口 |
+| `MI_02` | USB JTAG/serial debug unit | `WinUSB` | JTAG 调试口（OpenOCD 用） |
+
+- 厂商/产品号统一为 `VID_303A&PID_1001`（Espressif）。
+- **`MI_02` 已由 Windows 原生绑定 WinUSB，无需 Zadig 替换驱动。**
+- 两个接口**物理独立**，可同时工作；但见下方铁律。
+
+### 铁律：调试期不要打开串口
+
+```
+pyserial 打开 COM3 ⇒ 触发 DTR/RTS ⇒ 芯片复位 rst:0x15 (USB_UART_CHIP_RESET)
+                ⇒ 正在进行的 GDB 会话被打断
+```
+
+且 **COM3 同一时刻只能被一个进程占用**。因此：
+
+- **"串口抓日志"与"JTAG 在线调试"互斥，不可并行。**
+- 需要看日志时，先结束 GDB/OpenOCD 会话再开串口。
+
+> 💡 附带好处：JTAG 能**直接读取 RTC 段变量**（如本文档第 6 节的 `s_blackbox`），
+> 不占用串口、不打扰程序运行，比打印日志更强的观测手段。
+
+---
+
+## 2. 环境准备（PowerShell）
+
+### 2.1 必需环境变量
+
+`export.ps1` 在本机不可靠，直接手工设置：
+
+```powershell
+$env:IDF_PATH            = "E:\esp\.espressif\v6.0.3\esp-idf"
+$env:IDF_TOOLS_PATH      = "C:\Espressif"
+$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.0.1\venv"
+$env:ESP_IDF_VERSION     = "6.0.3"
+
+# ★ 必须以反斜杠结尾！原因见 2.2
+$env:ESP_ROM_ELF_DIR     = "C:\Espressif\tools\esp-rom-elfs\20241011\"
+```
+
+#### ⚠️ 辨析：`v6.0.1` 与 `v6.0.3` 是两套无关的版本号
+
+注意上面 `IDF_PATH` 是 **6.0.3**，而 `IDF_PYTHON_ENV_PATH` 是 **6.0.1** ——
+**这不是笔误，也不能"对齐"成 6.0.3。**
+
+| | 版本号 | 含义 | 位置 |
+|---|---|---|---|
+| **IDF 本体** | `v6.0.3` | ESP-IDF 框架版本 | `E:\esp\.espressif\v6.0.3\esp-idf` |
+| **Python 工具包** | `v6.0.1` | Espressif 独立发布的 python 环境版本 | `C:\Espressif\tools\python\v6.0.1\` |
+
+**两套编号由 Espressif 分别发布，互不同步。** IDF 从 6.0.1 升到 6.0.3 时，
+python 工具包可能仍停留在 6.0.1 —— 这是正常现象，不代表环境装坏了。
+
+**`v6.0.3` 这个 python 目录根本不存在**：
+
+```
+C:\Espressif\tools\python\
+├── v6.0      ← 存在（Python 3.11.7）
+└── v6.0.1    ← 存在（Python 3.11.7）★ 当前在用
+```
+
+若误写成 `...\python\v6.0.3\venv`，会立刻报：
+
+```
+python_env\... doesn't exist
+```
+
+> 这与本机另一个已知现象同源：`C:\Espressif\python_env\` 也不存在，
+> 所以**不能直接调 `idf.py`**，必须显式指定 venv 的 python.exe。
+
+**不要擅自改用 `v6.0`**（虽然它也存在且依赖齐全）：
+
+- 当前 `v6.0.1` 已全链路验证通过（build / flash / gdb 均基于它），
+  且构建系统已将其钉死在 `build/CMakeCache.txt`：
+  ```
+  _Python3_EXECUTABLE:INTERNAL=C:/Espressif/tools/python/v6.0.1/venv/Scripts/python.exe
+  ```
+- 换 venv 会触发 CMake 重新配置，属**无收益的变量引入**，
+  违反本项目"不破坏已验证稳定性"的约束。
+- 补充观察：`v6.0` 的 `site-packages` 条目数（409）约为 `v6.0.1`（197）的两倍，
+  可能混入其他来源的包，反而不如 `v6.0.1` 明确。
+  两者 base 解释器均来自 PlatformIO（见 `pyvenv.cfg` 的 `home` 字段）。
+
+**别靠猜版本号，直接让文件系统回答：**
+
+```powershell
+# 列出所有可用的 python 工具版本
+Get-ChildItem C:\Espressif\tools\python -Directory
+
+# 确认某个版本可用（venv 下应有 Scripts\python.exe）
+Test-Path C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe
+```
+
+> 📌 同类陷阱：ESP-IDF **工具链**装在 `C:\Espressif`（由 `IDF_TOOLS_PATH` 指定），
+> 而 `E:\esp\.espressif\` 下只有 `v6.0.3\esp-idf` 源码、**没有 tools**。
+> 所以查找 openocd / gdb / esp-rom-elfs 时必须搜 `C:\Espressif`，
+> 只搜 `E:\esp` 会误判成"未安装"。详见 §2.4。
+
+### 2.2 `ESP_ROM_ELF_DIR` 的两个坑（务必读完，否则 GDB 会直接崩）
+
+**症状**：GDB 在加载符号阶段报
+
+```
+add-symbol-file E:/.../components/esp_romesp32s3_rev0_rom.elf: No such file or directory.
+_gdb_test.gdb:12: Error in sourced command file:
+[Inferior 1 (Remote target) detached]
+```
+
+注意那个**粘连的路径** `esp_romesp32s3_rev0_rom.elf` —— 缺少了 `/`。**整个 GDB 会话会在此中止。**
+
+**根因有两处，是叠加的**：
+
+1. **拼接无分隔符。** IDF 的 `components/esp_rom/gen_gdbinit.py:60` 写的是
+
+   ```python
+   r.append(indent(f'add-symbol-file {rom_elfs_dir}{rom_file}', ...))
+   ```
+
+   是 `f'{dir}{file}'` 直接相连 —— 所以该变量**必须自带结尾斜杠**。
+   官方 `tools.json` 也印证了这点：
+
+   ```json
+   "export_vars": { "ESP_ROM_ELF_DIR": "${TOOL_PATH}/" }
+   ```
+
+2. **值本身指错了目录。** 该变量应指向 **`esp-rom-elfs` 工具包**，
+   而不是 IDF 源码里的 `components/esp_rom` —— 后者**只有源码，没有任何 `.elf`**。
+
+本机正确值：
+
+```
+C:\Espressif\tools\esp-rom-elfs\20241011\
+```
+
+> ⚠️ **改完变量必须重新生成 gdbinit**，否则构建目录里留存的仍是旧路径：
+> ```powershell
+> Remove-Item build\gdbinit\symbols -ErrorAction SilentlyContinue
+> & $py "$env:IDF_PATH\tools\idf.py" reconfigure
+> ```
+> 验证：`Select-String -Path build\gdbinit\symbols -Pattern "add-symbol-file"`，
+> 应看到 `.../esp-rom-elfs/.../esp32s3_rev0_rom.elf`。
+
+### 2.3 GDB 必须在 PATH 上
+
+**症状**：`idf.py gdb` 直接崩溃
+
+```
+FileNotFoundError: [WinError 2] 系统找不到指定的文件。
+```
+
+**根因**：`tools/idf_py_actions/debug_ext.py:267` 构造的是**裸命令名**——
+
+```python
+gdb_name = project_desc.get('monitor_toolprefix', '') + 'gdb'   # => "xtensa-esp32s3-elf-gdb"
+```
+
+它只能靠 `PATH` 解析。而且 **`gdb` 子命令没有 `--gdb` 选项**可用于指定绝对路径
+（CLI 上只有 `--batch` / `--gdb-tui` / `--gdbinit` / `-x` / `-ex`）。
+
+**修复**：把 GDB 的 `bin` 前置到 `PATH`：
+
+```powershell
+$env:PATH = "C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-gdb\bin;" + `
+           "C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin;" + `
+           $env:PATH
+```
+
+### 2.4 本机工具位置速查
+
+| 组件 | 路径 |
+|---|---|
+| OpenOCD | `C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20260304\openocd-esp32\` |
+| ├ 可执行 | `...\openocd-esp32\bin\openocd.exe` |
+| └ 脚本目录 | `...\openocd-esp32\share\openocd\scripts\` |
+| GDB | `C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-gdb\bin` |
+| ROM ELF | `C:\Espressif\tools\esp-rom-elfs\20241011\` |
+| Python | `C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe` |
+
+> 📌 **注意两处易混点**：
+> 1. **工具链根目录**：ESP-IDF 工具装在 **`C:\Espressif`**，
+>    而 `E:\esp\.espressif\` 下只有 `v6.0.3\esp-idf`（IDF 源码）、**没有 tools** ——
+>    查找 openocd / gdb / esp-rom-elfs 时必须搜 `C:\Espressif`。
+> 2. **Python 版本号**：`v6.0.1` 是 python 工具包的版本，**与 IDF 的 `v6.0.3` 无关**，
+>    不可对齐。详见 §2.1 的辨析。
+
+---
+
+## 3. 启动 OpenOCD（终端 1）
+
+`board/esp32s3-builtin.cfg` 内容极简，它 source 了 `interface/esp_usb_jtag.cfg`，
+其中 `vid_pid 0x303a 0x1001` 正是本板 USB-JTAG 的身份：
+
+```powershell
+$OCD = "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20260304\openocd-esp32\bin\openocd.exe"
+$SCR = "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20260304\openocd-esp32\share\openocd\scripts"
+
+& $OCD -s $SCR -f board/esp32s3-builtin.cfg
+```
+
+**成功标志**（实测输出）：
+
+```
+Info : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255
+Info : JTAG tap: esp32s3.tap0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : JTAG tap: esp32s3.tap1 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+Info : [esp32s3.cpu0] Examination succeed
+Info : [esp32s3.cpu1] Examination succeed
+Info : Listening on port 3333 for gdb connections
+```
+
+> **注释**：`-s <dir>` 指定脚本搜索路径，`-f board/esp32s3-builtin.cfg` 用相对路径引用板级配置。
+> 双核（`cpu0`/`cpu1`）都会被识别，`tap0`/`tap1` 分别对应。
+
+可选 —— 用 `idf.py` 代管（`OPENOCD_COMMANDS` 在 IDF 6.0 下已不生效，建议直接用上面的原生命令）：
+
+```powershell
+& $py "$env:IDF_PATH\tools\idf.py" -p COM3 openocd
+```
+
+> 保持此终端**持续运行**，不要关闭。
+
+---
+
+## 4. 连接 GDB（终端 2）
+
+### 4.1 先做一件事：比对 ELF 哈希
+
+**否则断点与行号不可信。** 从 app 启动日志读取（需先在非调试期用串口抓一次）：
+
+```
+I (883) app_init: ELF file SHA256:  531f01030...
+```
+
+与本地实算值比对：
+
+```powershell
+(Get-FileHash build\esp32S3_TFT2.8_project.elf -Algorithm SHA256).Hash
+```
+
+两者必须一致。不一致说明日志来自旧固件，重新烧录后再调试。
+
+> 💡 **反向用法（更常用）**：本地算出的 64 位完整哈希，与日志里的**前 9 位**前缀比对即可 ——
+> 日志只打印前 9 位（`8afd02a56...`），但这已足够唯一确认。**烧录后立即抓一次启动日志，
+> 记下这个前缀**，是后续所有调试的可信前提。
+> 项目里 `app_init` 的 `ELF file SHA256` 是**唯一可信的固件新旧判据**
+> （`__DATE__`/`__TIME__` 不可信：ninja 不重编 app_desc 单元）。
+
+### 4.2 自备 gdbinit
+
+**关键约束**：`idf.py gdb --gdbinit <file>` 会**替换** IDF 的 `04_connect`，
+所以**连接序列必须完整写在你的文件里**，不能依赖 `build/gdbinit/connect`。
+
+IDF 预置的 4 个片段仍会自动加载（`01_symbols` / `02_prefix_map` / `03_py_extensions` / `04_connect`），
+其中 `04_connect` 被你的文件顶替。
+
+`_gdb_test.gdb`（本文档使用的完整示例）：
+
+```gdb
+set pagination off
+set confirm off
+set print pretty on
+set remotetimeout 20
+
+# [1] 加载应用符号
+file C:/Users/Administrator/WorkBuddy/Worktrees/esp32S3_TFT2.8_project/master-4d2ac383/build/esp32S3_TFT2.8_project.elf
+
+# [2] 连接 OpenOCD（端口 3333）
+target remote :3333
+
+# [3] 复位并停住
+monitor reset halt
+maintenance flush register-cache
+
+# [4] 当前 PC 与栈回溯
+info registers pc
+bt
+
+# [5] 断点能力验证
+thbreak app_main
+continue
+info frame
+bt 5
+
+# [6] 读变量（含 RTC 黑匣子）
+info locals
+print s_blackbox
+
+# [7] 断点列表
+info breakpoints
+
+monitor resume
+detach
+quit
+```
+
+调用：
+
+```powershell
+$py = "C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe"
+& $py "$env:IDF_PATH\tools\idf.py" -p COM3 gdb --batch --gdbinit _gdb_test.gdb
+```
+
+- `--batch`：处理完 gdbinit 后退出（适合脚本化验证）
+- 交互式调试去掉 `--batch`，并删掉末尾的 `detach` / `quit`
+
+---
+
+## 5. 实测通过项
+
+| 能力 | 实测证据 |
+|---|---|
+| JTAG 识别 | `tap/device found: 0x120034e5`，双核 examination succeed |
+| GDB 连接 | `target remote :3333` 成功 |
+| `reset halt` | PC = `0x40000400 <_ResetVector>` |
+| **硬件断点** | `Hardware assisted breakpoint 1 at 0x42011b30` |
+| **命中断点** | `Thread 2 "main" hit Temporary breakpoint 1` |
+| **行号正确** | `main.c:1308  void app_main(void) {` |
+| **栈回溯** | `app_main` → `main_task (app_startup.c:206)` → `vPortTaskWrapper (port.c:147)` |
+| **变量读取** | 见下节 |
+| RTOS 感知 | OpenOCD 打印 `Detected FreeRTOS version: (10.5.1)` |
+
+---
+
+## 6. 实战：用 JTAG 直接读 RTC 黑匣子
+
+这是 JTAG 相对串口日志的**独有优势** —— 无需打印、不占串口、可随时快照。
+
+在 `app_main` 断点停下后执行 `print s_blackbox`，实测输出：
+
+```
+$1 = {
+  magic = 1145651527,          /* 0x44494147 = "DIAG" */
+  version = 2,
+  boot_count = 2,              /* 累计第 2 次 */
+  session_boot_count = 2,      /* 本次会话第 2 次 */
+  last_reset_reason = 11,      /* ESP_RST_USB */
+  panic_count = 0,
+  twdt_timeout_count = 0,
+  stack_low_water = {2104, 6256, 1836, 2160, 0, 0, 0, 0},
+  stack_low_water_valid = 15,  /* 0b1111，4 个槽位全有效 */
+  heap_internal_min_free = 99075,
+  heap_spiram_min_free = 7906272,
+  heap_internal_min_largest_block = 31744,
+  checksum = 1446
+}
+```
+
+这与同期串口日志的输出**逐项一致**，可作为交叉验证手段。
+
+常用 GDB 命令：
+
+```gdb
+print s_blackbox                  # 整个结构体
+print s_blackbox.boot_count       # 单个字段
+print *diag_blackbox_get()        # 走接口读
+info threads                      # 任务列表（需 freertos_gdb 扩展方可用其增强命令）
+thread 2                          # 切到指定任务
+bt                                # 栈回溯
+```
+
+---
+
+## 7. 已知告警（均无害）
+
+| 告警 | 影响 | 说明 |
+|---|---|---|
+| `python extension "freertos_gdb" not found.` | 仅影响 GDB 内 **FreeRTOS 专用命令**（如增强版任务列表） | 缺 `esp-idf-gdb-extension` 包。**断点/回溯/变量均不受影响**。OpenOCD 侧的 RTOS 感知仍正常（会打印 FreeRTOS 版本） |
+| `could not convert 'main' from the host encoding (CP1252) to UTF-32.` | 无 | GDB 16.3 在中文 Windows 上的已知编码告警，`app_main` 仍被正确识别 |
+| `warning: Overlapping regions in memory map: ignoring` | 无 | 内存映射重叠提示，IDF 常规现象 |
+
+---
+
+## 7.5 用 JTAG 验证看门狗子系统（2026-09-20 新增）
+
+阶段 2 落地后（业务任务订阅 TWDT + L3 心跳闸门 + `PANIC` 开启），
+可**在线**直读看门狗子系统状态，与串口日志做**独立交叉验证**：
+
+```
+(gdb) print s_subscribed          # twdt.c：已订阅任务数，应为 3
+(gdb) print s_twdt_isr_fired      # twdt.c：ISR 置位的 IRAM 标志，应为 false
+(gdb) print s_last_ok_us          # heartbeat.c：各源最后一次成功产出的时间戳
+(gdb) print s_count               # heartbeat.c：各源累计成功产出次数
+(gdb) print s_stalled             # heartbeat.c：各源当前停滞标志，应全 false
+(gdb) print s_blackbox            # diag.c：TWDT超时计数（历史累计，见下）
+```
+
+> ⚠️ **读 `s_blackbox` 的纪律**：`twdt_timeout_count` 是 **RTC_NOINIT 持久累计值**，
+> 跨断电/烧录保留，**不是本次运行的值**。判读方式为「**看是否增长**」而非「看绝对值」。
+> 本项目该值为 **59**（历史遗留：早先 `esp_task_wdt_add_user` 实验的 9 次误报 + 更早调试），
+> 8 h soak 期间**零增长** —— 这是"看门狗未误报"的最强反证之一。
+> 另注意 GDB attach 时若刚做过 `monitor reset run`，**读数可能全零**（见技能记录的陷阱）。
+
+> **调试期不碰串口**（§1 铁律）：JTAG 在线读与串口采集**不可并行**。
+> 8 h soak 是串口路径，全程未开 GDB；两者是**互补的独立证据链**，不是同时进行的。
+
+---
+
+## 8. 排障速查
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `add-symbol-file ... No such file or directory`，路径粘连成 `esp_romesp32s3...` | `ESP_ROM_ELF_DIR` 缺尾斜杠 / 指向了 `components/esp_rom` | 见 §2.2，改值后**必须** `reconfigure` |
+| `FileNotFoundError: [WinError 2]` | GDB 不在 `PATH` | 见 §2.3 |
+| `python_env\... doesn't exist` | `IDF_PYTHON_ENV_PATH` 指错（如写成不存在的 `v6.0.3`） | 见 §2.1 辨析；实际版本为 `v6.0.1` |
+| `auto_probe failed` | 首次连接偶发 | 重试一次即可（本机实测未遇到） |
+| 调试中途复位、GDB 断线 | 有进程打开了 COM3 | 关闭串口工具/`_monitor.py`，见 §1 铁律 |
+| `Error: The specified debug interface was not found` | `MI_02` 驱动被改 | 恢复为 WinUSB（本机原生即是，不需 Zadig） |
+| 断点位置/行号错乱 | 本地 ELF 与在跑的固件不一致 | 见 §4.1，比对 SHA256 |
+| OpenOCD 起不来、端口被占 | 上一次 OpenOCD 未退出 | 结束残留进程，确认 3333/4444 空闲 |
+
+---
+
+## 9. 完整流程速览
+
+```powershell
+# ── 终端 1：OpenOCD（保持运行）──
+& "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20260304\openocd-esp32\bin\openocd.exe" `
+  -s "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20260304\openocd-esp32\share\openocd\scripts" `
+  -f board/esp32s3-builtin.cfg
+
+# ── 终端 2：GDB ──
+$env:IDF_PATH            = "E:\esp\.espressif\v6.0.3\esp-idf"
+$env:IDF_TOOLS_PATH      = "C:\Espressif"
+$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.0.1\venv"   # 6.0.1 ≠ 6.0.3，见 §2.1
+$env:ESP_IDF_VERSION     = "6.0.3"
+$env:ESP_ROM_ELF_DIR     = "C:\Espressif\tools\esp-rom-elfs\20241011\"
+$env:PATH = "C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-gdb\bin;" + `
+           "C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin;" + $env:PATH
+
+& "C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe" `
+  "$env:IDF_PATH\tools\idf.py" -p COM3 gdb --gdbinit _gdb_test.gdb
+```
+
+> 若需先把上面的环境变量固化，可写成 `_env.ps1` 并在两个终端各自 `& .\_env.ps1` 导入。
+
+---
+
+## 附：文档验证记录
+
+- 验证日期：2026-09-19（初版）/ **2026-09-20（新增 §7.5 看门狗子系统在线验证）**
+- 硬件：ESP32-S3R16N8（16 MB Flash + 8 MB Octal PSRAM）
+- ESP-IDF：v6.0.3 / target `esp32s3`
+- 固件 ELF SHA256：`531f01030795ed3463eb3408282503127aa74f8acd7bb172f1fb51a17ba6d11c`
+  （§7.5 对应固件为 `473ca2719...`，即阶段 2 完成后的版本）
+- 结果：**全链路通过**，`EXITCODE=0`，硬件断点命中、行号正确、变量与黑匣子可读
+
+> **与阶段 2 的衔接**：本指南提供的在线调试能力，是阶段 2(c) 开启 `PANIC` 后
+> **验证证据链仍然可用**的关键手段之一（另一条是 `esp_reset_reason()` 存黑匣子）。
+> 源码级依据：`task_wdt.c` 的 `task_wdt_isr()` 中
+> `esp_task_wdt_isr_user_handler()` **在** `task_wdt_timeout_handling(cpus_fail, panic)` **之前**调用
+> ⇒ 即使 panic 触发 abort，IRAM 标志位也一定已置上，GDB 事后仍能读到现场。

@@ -36,6 +36,23 @@ esp_err_t time_sync_start(void);
  */
 esp_err_t time_sync_wait(uint32_t timeout_ms);
 
+/**
+ * @brief 同 time_sync_wait()，但把等待切成 slice_ms 的片，每片调用一次
+ *        feed_cb —— 用于本任务已订阅 TWDT 的场景。
+ *
+ * 背景：time_sync_wait() 内部是 esp_netif_sntp_sync_wait()，最长会一口气
+ * 阻塞整个 timeout_ms（本工程 5s），等于 TWDT 超时值 ⇒ 会误报。
+ * 本函数改为轮询 time_sync_valid()，每片只等 slice_ms（建议 ≤ 500ms，
+ * 相对 5s 超时留 ≥10 倍余量），片间喂狗。
+ *
+ * @param timeout_ms 总超时（封顶 TIME_SYNC_WAIT_MAX_MS）
+ * @param slice_ms   单片等待时长；≤0 时按 500ms 处理
+ * @param feed_cb    每片调用一次的喂狗回调（可为 NULL，表示不喂）
+ * @return ESP_OK 已同步；ESP_TIMEOUT 超时；ESP_ERR_INVALID_STATE 尚未 start
+ */
+esp_err_t time_sync_wait_feeding(uint32_t timeout_ms, uint32_t slice_ms,
+                                 void (*feed_cb)(void));
+
 /** @return true = 系统时间已是真实时间（可放心显示；false 时显示 --:--） */
 bool time_sync_valid(void);
 
@@ -55,6 +72,40 @@ void time_sync_apply_tz(void);
  * @return true 取到有效时间；false 未同步（调用方显示 --:--）
  */
 bool time_sync_get_hhmm(uint8_t *hour, uint8_t *minute);
+
+/**
+ * @brief 取北京时间的年月日 + 星期（供桌面时钟的中文日期行使用）
+ * @param year    [out] 公历年（如 2026）
+ * @param month   [out] 1..12
+ * @param day     [out] 1..31
+ * @param weekday [out] 0..6，0 = 星期日（与 struct tm 的 tm_wday 一致，
+ *                      调用方用「星期日一二三四五六」索引即可）
+ * @return true 取到有效时间；false 未同步（调用方显示占位符）
+ *
+ * 与 time_sync_get_hhmm() 共用同一套"是否已授时"判据，两者不会一个有效一个无效。
+ */
+bool time_sync_get_ymd(uint16_t *year, uint8_t *month, uint8_t *day,
+                       uint8_t *weekday);
+
+/**
+ * @brief 取北京时间的时分秒（供 ② 页时钟的"冒号每秒闪烁"使用）
+ * @param hour   [out] 0..23
+ * @param minute [out] 0..59
+ * @param second [out] 0..59
+ * @return true 取到有效时间；false 未同步
+ *
+ * 与 time_sync_get_hhmm() 共用同一套"是否已授时"判据（now < MIN_VALID_EPOCH
+ * 即判未同步），因此 time_valid 在各接口之间恒定一致。
+ *
+ * 为什么单独开一个接口而不复用 get_hhmm：② 页需要**秒**来驱动 1Hz 冒号闪烁，
+ * 而 get_hhmm 故意不外传秒（避免调用方误把秒当成时序依据）。语义分离，
+ * 两个接口各司其职。
+ *
+ * ⚠️ 调用频率：本函数每次都要 time(NULL) + localtime_r()（约 1~2 µs 量级），
+ *    应只在秒级节拍里调用（本工程 = 主循环每 20 拍 / 1 Hz），
+ *    **不要**放进 50ms 的显示刷新路径。
+ */
+bool time_sync_get_hms(uint8_t *hour, uint8_t *minute, uint8_t *second);
 
 #ifdef __cplusplus
 }

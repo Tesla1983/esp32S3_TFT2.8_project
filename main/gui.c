@@ -8,174 +8,238 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "gui_boot_ui.h"
+#include "gui_draw.h"
+#include "gui_theme.h"
+#include "gui_widgets.h"
 #include "lcd.h"
 #include "lvgl.h"
+#include "time_sync.h"
 
 /* 引导页中文日志字体（18 号思源黑体子集 + FontAwesome 的 LV_SYMBOL_OK 对勾
    字形）：由 tools/make_boot_font.py 生成 → main/fonts/lv_font_boot_cjk_18.c，
    已加进 main/CMakeLists.txt 的 SRCS。工程只启用了 Montserrat（既没有汉字也
-   没有 U+2705 ✅ emoji 字形），引导页的中文行和行尾 ✅ 都必须用这个字体。 */
+   没有 U+2705 ✅ emoji 字形），引导页的中文行和行尾 ✅ 都必须用这个字体。
+   【UI 重构 v1.6】② 页的中文日期行也用它。 */
 LV_FONT_DECLARE(lv_font_boot_cjk_18);
+
+/* 【UI 重构 v1.6】② 页卡标题 + 读数单位的 26 号思源黑体**专用小字库**。
+   用户反馈"卡标题太小…至少要和卡片内的数字字体统一一样大" ⇒ 标题与单位都
+   放大到与 26 号七段数字视觉等大（数字墨迹高 27px，本字体墨迹 24px + 行高 32px）。
+   🔴 **只含 5 个字形**（温度湿度℃%），用 make_boot_font.py 的 `--only-chars` 生成：
+        --size 26 --only-chars "温度湿度℃%" --out main/fonts/lv_font_boot_cjk_26.c
+      为什么必须专用：若沿用 18 号那套（含 1195 常用汉字 + 源码扫描 486 字），
+      26 号产物 = **2662 KB**，与现有 18 号(1445 KB) 合计 4.1 MB **超 4MB app 分区**；
+      而只带这 5 个字形时产物仅 **98 KB**（差 27 倍）。
+      ⚠️ 这个字库**不服务引导页**，扩大字符集时不要顺手把 REQUIRED_CHARS 并进来。
+   实测（解析产物 adv_w，非估算）：汉字/℃ = 26.00px、% = 23.75px、line_height = 32。 */
+LV_FONT_DECLARE(lv_font_boot_cjk_26);
+
+/* 【UI 重构】② 页桌面时钟用的液晶七段数码管字体（DSEG7 Classic Bold，
+   SIL OFL 1.1）。由 lv_font_conv 从 DSEG7Classic-Bold.ttf 生成：
+     **69 号 = 时间 HH:MM**（实测 digits 56.31px + 冒号 13.81px ⇒ "HH:MM" = 237px/整数布局）
+    26 号 = 温湿度读数（"28.5" = 72.50px；不省小数时 4 字形 = 84.75px）
+   🔴 生成命令 / 三个必需参数 / 换字号要同步改哪些地方 ⇒ `tools/字体构造手册.md` §8。
+
+   【v1.8 · 64 → 69 号】用户要求"测试一下改为 69 号"。
+     69 号是本屏（240px 宽）能容纳的**最大整数字号**：
+       整数布局 HH:MM = 4×56 + 13 = 237px，余 3px（单边 1.5px）
+       70 号 = 4×57 + 14 = 242px ⇒ 超宽 2.6px ❌ 会被裁
+     🔴 换字号不是只改这一行：字库文件、本声明名、CMakeLists 路径、
+        下面 5 个度量常量、line_height 推导出的对象高，必须同步改
+        （完整清单见 `tools/字体构造手册.md` §8.3）。 */
+LV_FONT_DECLARE(lv_font_dseg7_69);
+LV_FONT_DECLARE(lv_font_dseg7_26);
 
 static const char *TAG = "GUI";
 
 /* ── 版面常量（竖屏 240x320，单位 px） ── */
-#define DIAL_SIZE 156   /* 姿态表盘（ADI）外框边长 */
-#define DIAL_TOP 26     /* 表盘距屏幕顶部（状态栏之下） */
-#define ANGLE_ROW_Y 192 /* 角度行（R/P/Y）y 坐标 */
+/* 🔴 表盘的几何常量（DIAL_SIZE / DIAL_INSET / DIAL_PX / DIAL_RADIUS /
+   DIAL_MASK_RADIUS / DIAL_PX_PER_DEG / DIAL_ROLL_SIGN / DIAL_TICK_* /
+   DIAL_LADDER_* / DIAL_POINTER_* / DIAL_WING_*）已随自绘引擎搬到 gui_draw.h
+   （2026-09-24 P2-1）—— 本文件通过 #include "gui_draw.h" 使用，不要在本地
+   另立一份（改一处漏一处会导致外框与画布错位）。 */
+/* ③ 页表盘纵向位置：(320 - 228) / 2 = 46 ⇒ 上下各余 46px，屏幕正中。
+   ② 页已不放表盘，但其外框仍在 gui_create_dial() 里以 root 为父创建 ——
+   首次切到 ③ 才迁走，故 ② 页的兜底位置沿用 DIAL_TOP（仅异常路径可达）。 */
+#define ATTITUDE_DIAL_TOP 46 /* ③ 页表盘距屏幕顶部（铺满 + 垂直居中） */
+#define DIAL_TOP 26          /* ② 页兜底位置（正常路径下 ② 页不持有表盘） */
 
-/* ── 初始化引导页版面（240x320）──
-   标题 / 副标题 / 圆角进度条 / 百分比 / 当前阶段 / 初始化日志列表，
+/* ── 【UI 重构】② 页桌面时钟版面（240x320）──
+   从上到下：中文日期行 → 七段 HH:MM 大字 → 卡标题行 → 温湿度双卡。
    全部只读、无触摸交互。
-   「初始化日志」是终端式滚动列表（竖向 flex）：新行追加到底部并滚入视野，
-   旧行整体上移但不被覆盖（超过上限才丢最老一行）。
-   第十七轮：日志行改成 **18 号黑色中文 + 行尾绿色 ✅**，并同时输出到串口
-   （main.c 的 boot_log_line()）。18 号字的宽度是硬约束 —— 全角 18px / 半角
-   约 9-10px，列表全宽 240（内边距 2）⇒ 一行约 12 个全角字，所以 main.c 里的
-   文案按"器件名 + 就绪！"的短句写，数值细节（IP、chip_id、零偏…）留在串口。 */
-#define BOOT_TITLE_Y 36  /* 标题距屏幕顶部 */
-#define BOOT_SUB_DY 26   /* 副标题在标题下方偏移 */
-#define BOOT_BAR_W 200   /* 进度条宽 */
-#define BOOT_BAR_H 14    /* 进度条高（== 圆角半径 7，两端呈胶囊形） */
-#define BOOT_BAR_Y 92    /* 进度条距屏幕顶部 */
-#define BOOT_PCT_Y 108   /* 百分比大字距屏幕顶部 */
-#define BOOT_MSG_Y 142   /* 当前阶段文案距屏幕顶部（18 号中文） */
-#define BOOT_LOG_X 0     /* 日志列表距屏幕左边（全宽，给中文行留最长可用宽度） */
-#define BOOT_LOG_Y 164   /* 日志列表距屏幕顶部 */
-#define BOOT_LOG_W 240   /* 日志列表宽（占满屏宽：240 - 2*2 = 236px 内容宽） */
-#define BOOT_LOG_H 156   /* 日志列表高（约 5 行 18 号字，超出部分竖向滚动） */
-#define BOOT_LOG_PAD 2   /* 日志列表内边距 */
-#define BOOT_LOG_TEXT_MAX 80 /* 单行日志缓冲（中文 3 字节/字 + 行尾 ✅ + 结束符） */
-#define BOOT_LOG_MAX 14      /* 最多保留的日志行数（超出丢最老一行）。
-                                当前开机实际上报 13 行：LCD / PSRAM / GUI / 任务 /
-                                I2C / BMP280 / AHT20 / LSM6DS3 / 陀螺校准 /
-                                WiFi / IP / NTP / 初始化完成（留 1 行余量） */
+   【v1.6】用户反馈"卡标题太小…要求放大后放卡片外围" ⇒ 标题从卡内移到**卡片
+   上方**、字号 18→26（与七段数字视觉等大，数字墨迹高 27px / 26 号中文墨迹 24px）。
+   一行标题同时服务左右两卡（各自水平位置与所属卡左内边距对齐）。 */
+#define CLOCK_DATE_Y 44      /* 中文日期行距屏幕顶部 */
+#define CLOCK_TIME_Y 92      /* 七段 HH:MM 距屏幕顶部（64 号字基线区） */
+#define CLOCK_CARD_Y 232     /* 温湿度双卡距屏幕顶部（卡高 52，底边 284） */
+#define CLOCK_CARD_H 52      /* 卡片高 */
+#define CLOCK_CARD_W 110     /* 卡片宽（左右各 6/124 起，中间留 8px） */
+/* 【v1.6】标题行距屏幕顶部：卡顶边 232 − 标题行高 32 − 间距 2 = 198。
+   验证：标题墨迹（box_h=24，居中于行高 32）占 y∈[202,226]，卡内读数顶边 254
+   ⇒ 无重叠；上方七段时间大字底边 168 ⇒ 余 30px 空隙。 */
+#define CLOCK_TITLE_Y 198
+#define CLOCK_TITLE_H 32     /* 26 号中文 line_height */
 
-#define TILT_WARN_DEG 12.0f  /* 绿 -> 黄 阈值 */
-#define TILT_ALERT_DEG 28.0f /* 黄 -> 红 阈值 */
+/* ── 【v1.7】卡内垂直落位：读数居中 + 单位底边对齐读数 ──
+   用户反馈（逐字）："卡片的高度和里面的读数不适配，留白太多了，符号的大小够大了，
+   但是底部没有和读数对齐"。
 
-/* ── ADI 表盘常量 ──
- * 结构：外框(case) 是普通 lv_obj（圆角 + 边框）；内部 150x150 的“天地球”
- * 用 lv_canvas 自绘（逐行 span 填充 + 少量光栅线），天地倾斜、俯仰梯、
- * 整圈刻度环、机翼符号、滚转指针都在同一缓冲里完成 —— 每帧只给 LVGL
- * 报一个脏矩形，不需要图层/对象旋转，也不依赖任何图片资源。
- * 注意 LVGL 角度约定：0° = 3 点钟方向，角度增大 = 顺时针（lv_arc/lv_scale 同）。 */
-#define DIAL_PX 150             /* 自绘画布边长（= DIAL_SIZE - 2*DIAL_INSET） */
-#define DIAL_INSET 3            /* 外框边框与画布间距 */
-#define DIAL_RADIUS 14          /* 外框圆角 */
-#define DIAL_MASK_RADIUS 11     /* 画布内圆角遮罩半径（否则天地会糊到角上） */
-#define DIAL_PX_PER_DEG 1.0f    /* 俯仰比例：1 px / 1°，±60° 可见 */
-#define DIAL_ROLL_SIGN (-1.0f)  /* 滚转方向：实机目视不对就翻这个符号 */
-#define DIAL_TICK_R_OUT 73      /* 刻度环外半径 */
-#define DIAL_TICK_R_IN_MINOR 69 /* 次刻度内半径（每 10°） */
-#define DIAL_TICK_R_IN_MAJOR 65 /* 主刻度内半径（每 30°） */
-#define DIAL_TICK_STEP_DEG 10   /* 刻度步长（整圈 360°，无缺口） */
-#define DIAL_LADDER_STEP_DEG 10 /* 俯仰梯步长 */
-#define DIAL_LADDER_MAX_DEG 60  /* 俯仰梯最大绘制角度 */
-#define DIAL_LADDER_HALF 24     /* 梯线单侧长度 */
-#define DIAL_LADDER_GAP 6       /* 梯线中间缺口（给机翼符号让位） */
-#define DIAL_LADDER_LABEL_N 6   /* 带数字的梯线数量：±10 / ±20 / ±30 */
-#define DIAL_POINTER_R0 12      /* 滚转指针起始半径 */
-#define DIAL_POINTER_R1 62      /* 滚转指针终止半径 */
-#define DIAL_LADDER_LBL_W 22    /* 俯仰梯数字标签固定宽（文本水平居中） */
-#define DIAL_LADDER_LBL_H 16    /* 俯仰梯数字标签固定高（= 14 号字体行高） */
-#define DIAL_WING_HALF 30       /* 机翼符号半宽 */
-#define DIAL_WING_DROP 6        /* 机翼端头下折长度 */
+   【v1.6 的问题，量化】卡高 52、边框 1px，读数原本 set_pos(x=8, y=22)：
+       读数墨迹    卡内 y ∈ [22, 49)
+       上方留白    22 − 1  = 21px
+       下方留白    51 − 49 =  2px     ⇒ 上 21 : 下 2，严重偏心
+   读数贴到了卡底，上方却空出 21px —— 标题移出卡外后卡内只剩读数，偏心更刺眼。
 
-/* ── 配色 ── */
-#define C_BG lv_color_hex(0x0B0F14)
-#define C_PANEL lv_color_hex(0x151B22)
-#define C_LINE lv_color_hex(0x30363D)
-#define C_TEXT lv_color_hex(0xE6EDF3)
-#define C_DIM lv_color_hex(0x7D8590)
-#define C_OK lv_color_hex(0x2ECC71)
-#define C_WARN lv_color_hex(0xF1C40F)
-#define C_ALERT lv_color_hex(0xE74C3C)
-#define C_ACCENT lv_color_hex(0x58A6FF)
-/* 传感器读数专用亮绿（用户指定 #00FF00，比 C_OK 更亮更饱和）：
-   只用于温度 / 湿度 / 气压三张卡片的文字，勿扩散到其它标签。 */
-#define C_SENSOR_GREEN lv_color_hex(0x00FF00)
+   【v1.7 改法①：读数垂直居中】
+       卡内可用 1..51（50px），读数墨迹高 27px ⇒ 上下各留 11.5px，取整到 12：
+       set_pos y = CLOCK_READ_Y = 12 ⇒ 墨迹 [12, 39)，上留 11 / 下留 12（1px 差）。
 
-/* ── 引导页中文日志配色（用户指定：18 号、黑色）──
-   引导页底色是深色（C_BG 0x0B0F14），黑字直接放上去完全看不见 ⇒ 日志列表做成
-   一块"浅色终端卡片"（近白底 + 黑字）。行尾 ✅ 也用深绿（纯 #00FF00 在白底上
-   发飘看不清），失败行仍是 C_ALERT 红。
-   想换回深色底浅字（黑字不可读，等于取消"黑色"要求）把 BOOT_LOG_DARK_STYLE
-   改成 1 即可：底色/文字/对勾三处一起切。 */
-#define BOOT_LOG_DARK_STYLE 0
-#if BOOT_LOG_DARK_STYLE
-#define C_LOG_BG C_PANEL
-#define C_LOG_LINE C_LINE
-#define C_LOG_TEXT C_TEXT
-#define BOOT_LOG_OK_RGB "00FF00" /* recolor 用：#RRGGBB 形式，不带 0x */
-#else
-#define C_LOG_BG lv_color_hex(0xF4F6F8)
-#define C_LOG_LINE lv_color_hex(0xC9D1D9)
-#define C_LOG_TEXT lv_color_hex(0x000000)
-#define BOOT_LOG_OK_RGB "0B8A3D"
-#endif
+   【v1.7 改法②：单位底边与读数墨迹底边同线】
+       26 号中文 line_height=32 / base_line=8；字形墨迹底边 = 对象底边 − 8 + ofs_y。
+       要让墨迹底边 = 39（= 读数墨迹底边）：
+         ℃ (ofs_y = −1，box_h 21) ⇒ 对象底边 = 39 + 8 − (−1) = 48 ⇒ BOTTOM_RIGHT y = 48 − 52 = **−4**
+         %  (ofs_y =  0，box_h 20) ⇒ 对象底边 = 39 + 8 − 0    = 47 ⇒ BOTTOM_RIGHT y = 47 − 52 = **−5**
+       ⚠️ 两字形的 ofs_y 不同，故 y 偏移**必须分别取 −4 / −5**；沿用同一个数字
+          会让其中一个低 1px（这正是 v1.6 用同一个 −8 时 ℃/% 底边差 1px 的原因）。 */
+#define CLOCK_READ_Y 12      /* 读数（26 号七段）set_pos y —— 卡内垂直居中 */
+#define CLOCK_UNIT_DY_DEG -4 /* "℃" BOTTOM_RIGHT y 偏移（底边对齐读数） */
+#define CLOCK_UNIT_DY_PCT -5 /* "%"  BOTTOM_RIGHT y 偏移（与 ℃ 差 1，因 ofs_y 不同） */
 
-/* ── ADI 专用配色（参考图：上半天空蓝、下半地面棕） ── */
-#define C_SKY lv_color_hex(0x2E7BD6)
-#define C_GND lv_color_hex(0x8B5A2B)
-#define C_HORIZON lv_color_hex(0xE6EDF3)
-#define C_TICK lv_color_hex(0xCFD8E3)
-#define C_LADDER lv_color_hex(0xB8C2CC)
+/* ── 【v1.7】卡内水平：读数起点 + 单位右边距（用最坏串反推） ──
+   这是本版唯一"被迫"的取值：读数与单位**同为 26 号**时，最宽串把卡内 108px
+   吃满，只能二选一（缩单位 / 移读数）。用户已明确"符号的大小够大了"⇒ **不缩单位**，
+   改把读数起点左移。扫描全部 6 种读数串 × 两单位宽得到的可行域：
+     READ_X **必须 ≤ 2**（UNIT_R = 4）才能让最宽串 "28.5" 不撞 ℃：
+         "28.5" = 3×21.19 + 8.94 = 72.50px ⇒ 右界 2 + 72.50 = 74.50
+         ℃ 左界 = 110 − 1 − 4 − 26.00 = 79.00 ⇒ 余 **+4.50px** ✅
+     对照 READ_X = 8（v1.6 值）：右界 80.50 > 77.00 ⇒ **重叠 −3.50px** ❌
+     取值表（UNIT_R = 4 固定）：READ_X = 0→余 6.50 / 1→余 5.50 / **2→余 4.50** / 3→余 3.50
+   选 READ_X = 2 而非 0：数值余量 4.50px 已足够，同时给读数留 1px 左内边距，
+   避免字形紧贴 1px 边框（READ_X=0 时读数会压在边框上）。
+   ⚠️ 代价：读数左内边距由 8px 收到 **1px**，贴卡边、观感比 v1.6 紧。
+      若日后觉得太贴边，**首选改法是换一套窄体七段字库**（把 21.19px/字符压到
+      ~18px），而不是缩单位 —— 缩单位会推翻用户已确认的"符号大小够了"。 */
+#define CLOCK_READ_X 2
+#define CLOCK_UNIT_R 4
+
+/* 🔴 ② 页七段时间为什么需要"墨迹居中"而不是 LVGL 自带的 advance 居中：
+ *
+ *   DSEG7 的 '1' 只有右侧 b/c 两段，在槽内是**右对齐**的
+ *   （lv_font_dseg7_69.c 的 glyph_dsc 里 '1' 是 box_w=10 / ofs_x=40，
+ *    槽宽 adv_w=901/16=56.31px ⇒ 墨迹离槽左边缘 40px。
+ *    【v1.8 64→69 号】两个值都随字号变：原 64 号是 box_w=9 / ofs_x=37 / 槽宽 52.25px）。
+ *
+ *   LVGL 的对齐链（lv_label.c calculate_x_coordinate → lv_text_get_line_width
+ *   → lv_text_get_width → lv_font_get_glyph_width_internal）**只看 adv_w**，
+ *   完全不管 ofs_x。于是：
+ *     · 首位是 '1'（10~19 点）⇒ 墨迹比几何中心右偏 ~18px（64 号时 16.4px）；
+ *     · 首位是 '0'/'2'..'9'  ⇒ 只偏 0.6px（正常）。
+ *   ⇒ 不止是"整体偏右"，还会在 09→10 点、19→20 点整串**横向跳变 ~18px**。
+ *
+ *   修法：保留 LVGL 的 advance 居中（布局骨架不动），再按**当前文本的真实
+ *   墨迹外框**补一个平移量（见 clock_time_ink_offset）。同时用
+ *   lv_obj_set_style_translate_x 施加平移，这样文本内容变化时不会触发
+ *   relayout，只需重设一个样式属性，代价极低。 */
+#define CLOCK_INK_FIX 1      /* 0 = 退回纯 LVGL advance 居中（便于 A/B 对比） */
+
+
+/* 🔴 倾角色阈值 TILT_* 与 ADI 表盘几何常量已搬到 gui_draw.h；
+   全部配色（C_* / DIAL_CASE_BG / BOOT_LOG_*）已搬到 gui_theme.h
+   （2026-09-24 P2-1）。本文件通过包含这两个头文件使用它们。 */
 
 /* ── 屏幕 / 引导页句柄 ──
-   双屏结构：s_scr_boot（初始化进度页）→ s_scr_main（姿态仪主界面）。
+   双屏结构：引导页（s_scr_boot，2026-09-24 P3-1 起自持于 gui_boot_ui.c）
+   → s_scr_main（姿态仪主界面，本文件）。
    引导期间主页面只是“不是活动屏幕”，LVGL 不会渲染它
    （invalidate_area_core() 对非活动/非前一层屏幕直接返回），
    所以引导页的进度条动画与主页面数据更新互不干扰。 */
-static lv_obj_t *s_scr_boot;
 static lv_obj_t *s_scr_main;
-static lv_obj_t *s_bar_boot;     /* 圆角进度条（lv_bar） */
-static lv_obj_t *s_lbl_boot_pct; /* 百分比大字（26 号） */
-static lv_obj_t *s_lbl_boot_msg; /* 当前阶段文案（14 号） */
-static lv_obj_t *s_boot_log;     /* 初始化日志列表（可滚动、竖向 flex） */
-static lv_obj_t *s_boot_log_lines[BOOT_LOG_MAX];              /* 日志行标签 */
-static char s_boot_log_text[BOOT_LOG_MAX][BOOT_LOG_TEXT_MAX]; /* 行的纯文本 */
-static uint8_t s_boot_log_n;     /* 当前日志行数 0..BOOT_LOG_MAX */
-static bool s_boot_active;       /* true = 正在显示引导页 */
+/* 【P0-2】姿态仪全屏页（②↔③ 由按键单击切换，见 gui_page_show）。
+   【UI 重构】③ 页现在**只有表盘**并铺满屏幕：标题、R/P/Y 三行大字已移除。
+   健康位短码保留 —— 但它初值为空串（健康时零宽度、不可见），只有故障时
+   才浮现，因此不占用 ③ 页版面（见 gui_update_status）。
+   注意：ADI 表盘（s_dial_case，含画布与俯仰梯数字）是**同一个对象**，
+   切页时用 lv_obj_set_parent() 在两张屏之间整体迁移 —— 不复制、不新增
+   第二块画布缓冲，因此不引入任何新的 PSRAM 占用。 */
+static lv_obj_t *s_scr_attitude;
+static gui_page_t s_page = GUI_PAGE_MAIN; /* 当前页面（引导页期间恒为 MAIN） */
+
 
 /* ── UI 句柄 ── */
 static lv_display_t *s_disp;
 static lv_obj_t *s_dial_case;   /* ADI 外框（圆角方框 + 边框） */
 static lv_obj_t *s_dial_canvas; /* ADI 自绘画布（天地/刻度/符号/指针） */
-static uint16_t *s_dial_buf;    /* 画布像素缓冲（RGB565，PSRAM；NULL = 不可用） */
+/* 画布缓冲已随自绘引擎搬到 gui_draw.c（2026-09-24 P2-1）：用 gui_draw_buffer() / gui_draw_ready() 访问。 */
 static lv_obj_t *s_ladder_lbl[DIAL_LADDER_LABEL_N]; /* 俯仰梯数字（文本固定） */
 static int32_t s_ladder_deg[DIAL_LADDER_LABEL_N];   /* 每个标签对应的俯仰角 */
-static lv_obj_t *s_lbl_roll;
-static lv_obj_t *s_lbl_pitch;
-static lv_obj_t *s_lbl_yaw;
 static lv_obj_t *s_lbl_wifi;
-static lv_obj_t *s_lbl_clock;
+static lv_obj_t *s_lbl_clock;   /* 状态栏右侧：NTP 授时状态（"NTP OK"/"NTP WAIT"） */
+/* 【UI 重构 v2】温湿度卡：读数与单位**拆成两个 label**。
+   🔴 LVGL 的 lv_label 只有**对象级**字体（样式挂对象上），`lv_label_set_recolor`
+   只能行内换色、**不能换字体**（见 lv_label.c:273）⇒ "七段读数 + 中文单位
+   ℃/%" 无法在一个 label 内实现，必须两个对象。
+   · s_lbl_temp/s_lbl_hum —— 26 号 DSEG7，只放数字（"--.-" / "28.5" / "100"）
+   · s_lbl_temp_unit/s_lbl_hum_unit —— **26 号**思源黑体（v1.6 由 18 号放大），
+     固定文本 "℃" / "%"，创建后**永不改写**（故不参与任何节流缓存）。
+   【v1.6】新增 s_lbl_temp_title/s_lbl_hum_title：**卡片外围**（卡上方一行）的
+   26 号中文标题"温度"/"湿度"，固定文本、永不改写。 */
 static lv_obj_t *s_lbl_temp;
 static lv_obj_t *s_lbl_hum;
-static lv_obj_t *s_lbl_press;
-static lv_obj_t *s_lbl_uptime; /* 气压卡内右侧：开机时长 MM:SS */
-static lv_obj_t *s_lbl_gyro;
+static lv_obj_t *s_lbl_temp_unit;
+static lv_obj_t *s_lbl_hum_unit;
+static lv_obj_t *s_lbl_temp_title;
+static lv_obj_t *s_lbl_hum_title;
+/* 【UI 重构】② 页桌面时钟：中文日期行 + 七段 HH:MM 大字。
+   两者都是 ② 页专属；③ 页不放。 */
+static lv_obj_t *s_lbl_date;    /* 中文日期："2026年-09月-24日 星期四" */
+static lv_obj_t *s_lbl_time_big;/* 七段 HH:MM（64 号 DSEG7） */
+/* 【P1-4】传感器健康位标记：
+   · s_lbl_health      —— 状态栏正中，内容只有一个 "!"；健康时为**空串**
+                          （空标签宽度 0 ⇒ 正常布局逐像素不变）
+   · s_lbl_health_big  —— 姿态仪全屏页③左上角，内容为故障短码（如 "!BMP280"），
+                          健康时同样为**空串** ⇒ ③ 页只看得到表盘 */
+static lv_obj_t *s_lbl_health;
+static lv_obj_t *s_lbl_health_big;
+/* 【UI 重构 v2】③ 页表盘下方的 IMU 采样率（14 号 Montserrat）。
+   文本形如 "IMU 20Hz"；表盘底边 y=274（= ATTITUDE_DIAL_TOP 46 + DIAL_SIZE 228），
+   标签居中放在 y≈288，与表盘留 ~8px 间距。
+   【v2.1】颜色由 C_DIM 改为 C_SENSOR_GREEN（用户要求"下面的 IMU 20Hz 也统一为亮绿色"）。 */
+static lv_obj_t *s_lbl_imu_rate;
+/* 【v2.1】③ 页**右上角**的 IMU 状态文本（14 号 Montserrat）。
+   正常 = "IMU OK" + 亮绿；IMU 故障 = "IMU OFF" + 红。
+   位置 ALIGN_TOP_RIGHT (-6, 8)，与左上角的健康短码（s_lbl_health_big）对称。
+   版面核查：文本 y∈[8, 24]，表盘顶边 y=46 ⇒ 不重叠；x 右端 234 也是表盘右边缘，
+   但 y 方向已错开，故视觉上落在表盘上方的留白带里。 */
+static lv_obj_t *s_lbl_imu_state;
 
 /* ── 更新节流缓存：数值未变就不碰 LVGL（省渲染时间、避免闪烁） ── */
-static int32_t s_cache_roll10 = INT32_MIN;
-static int32_t s_cache_pitch10 = INT32_MIN;
-static int32_t s_cache_yaw10 = INT32_MIN;
 static int32_t s_cache_dial_roll20 = INT32_MIN; /* 表盘：roll 量化到 0.5° */
 static int32_t s_cache_dial_pitch20 = INT32_MIN;
 static int32_t s_cache_dial_valid = -1; /* -1 未绘 / 0 数据无效 / 1 有效 */
 static int32_t s_cache_rssi = INT32_MIN;
 static bool s_cache_wifi;
-static int32_t s_cache_uptime_s = -1; /* 开机秒数：进节流键，保证秒数每秒都刷新 */
 static int32_t s_cache_temp10 = INT32_MIN;
 static int32_t s_cache_hum10 = INT32_MIN;
-static int32_t s_cache_press10 = INT32_MIN;
-static int32_t s_cache_gx10 = INT32_MIN;
-static int32_t s_cache_gy10 = INT32_MIN;
-static int32_t s_cache_gz10 = INT32_MIN;
-static int32_t s_cache_rate = -1;
-static int32_t s_cache_hhmm = -1;   /* 右上角时间：hour*60+minute，-1 = 未同步 */
-static int32_t s_cache_boot_pct = -1; /* 引导页进度：百分比 */
-static char s_cache_boot_msg[24];     /* 引导页进度：阶段文案 */
+static int32_t s_cache_rate = -1;   /* 状态栏 NTP 授时标志：0 = 未授时 / 1 = 已授时
+                                       （原名承载 IMU 采样率；采样率显示已移 ③ 页） */
+static int32_t s_cache_imu_rate = INT32_MIN; /* ③ 页 IMU 采样率节流键（Hz）。
+                                                与 s_cache_rate 不是一回事：后者已是
+                                                NTP 标志，不能复用。 */
+/* 【v2.1】③ 页右上角 IMU 状态文本节流键：-1 = 未刷新过 / 0 = IMU OFF / 1 = IMU OK。
+   判据 = `sensor_health & GUI_HEALTH_IMU_DOWN`（IMU 读取失败 / FIFO 停摆）。
+   ⚠️ 刻意**不**把 `GUI_HEALTH_IMU_OVERRUN` 算作失败：溢出是"本秒内曾有丢弃"，
+      采样仍在跑（OVERRUN 是瞬时可恢复事件），把它显示成 "IMU OFF" 会误报离线。
+      溢出已有独立通道（左上角短码 "!OVF"）。 */
+static int32_t s_cache_imu_state = -1;
+static int32_t s_cache_hhmm = -1;   /* ② 页时钟：hour*60+minute，-1 = 未同步 */
+static int32_t s_cache_sec = -1;    /* ② 页时钟：秒（0..59），-1 = 未刷新过。
+                                       与 s_cache_hhmm 共同构成"时间通道"的
+                                       节流键：分变化 ⇒ 改文本，秒变化 ⇒ 只切
+                                       冒号明暗。见 gui_update_status。 */
+static int32_t s_cache_ymd = -1;    /* ② 页日期：(year*10000+month*100+day)*10+weekday，-1 = 未同步 */
+static int32_t s_cache_health = -1; /* 【P1-4】健康位：-1 = 未刷新过 */
 
 /** 建“纯色卡片”：清掉 LVGL 默认样式后再自己画背景/边框/圆角。 */
 static lv_obj_t *gui_add_panel(lv_obj_t *parent, int32_t x, int32_t y,
@@ -194,20 +258,143 @@ static lv_obj_t *gui_add_panel(lv_obj_t *parent, int32_t x, int32_t y,
   return panel;
 }
 
-/** 建标签（字体/颜色一次到位）。
- *  注意：颜色**必须**用形参 color —— 这里曾经写死成亮绿色 LABEL_COLOR_GREEN，
- *  调用方传的颜色被静默忽略（未使用的形参编译器不报警），是显示不正常的根源。 */
-static lv_obj_t *gui_add_label(lv_obj_t *parent, const char *text,
-                               const lv_font_t *font, lv_color_t color) {
-  lv_obj_t *label = lv_label_create(parent);
-  lv_label_set_text(label, text);
-  lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
-  lv_obj_set_style_text_color(label, color, LV_PART_MAIN);
-  return label;
+
+/* ══════════ ② 页时间：墨迹居中（修 '1' 在首位导致的右偏 + 整点跳变） ══════════
+ *
+ * 【问题】DSEG7 的 '1' 只有右侧 b/c 两段，在槽内**右对齐**：
+ *     槽宽 adv=52px，而 '1' 的墨迹 box_w=9 / ofs_x=37
+ *     ⇒ 墨迹离槽左边缘 37px、离右边缘 6px（右留白与其它数字一致）。
+ *   其余数字 box_w=40 / ofs_x=6 ⇒ 墨迹左留白恒为 6px。
+ *   所以「'1' 在首位」时整串左侧凭空多出 31px 死区（37−6），
+ *   而 LVGL 的居中只看 advance（lv_label.c → lv_text_get_width → adv_w 求和），
+ *   完全不管 ofs_x ⇒ 视觉上整串被推右 15.4px。
+ *
+ * 【不止偏，还会跳】'1' 在首位时整串**墨迹变窄 31.7px**（176.9 vs 208.6）。
+ *   若只给它补一个**固定**平移量，问题是"宽度变了、平移没跟着变"，
+ *   于是 09:59→10:00 与 19:59→20:00 两个整点仍会横向跳 15.6px。
+ *   ⇒ 必须让平移量跟着**墨迹宽度**走，不能是常数。
+ *
+ * 【正解】绕过 LVGL 的 advance 居中，改为按墨迹外框直接算文本起点：
+ *     x_start = 屏宽/2 − 墨迹宽/2 − 首字形墨迹左偏移
+ *   其中
+ *     墨迹宽       = Σadv − 首字形墨迹左偏移 − (末字形槽宽 − 末字形墨迹右偏移)
+ *     首字形左偏移 = 6（一般数字）/ 37（'1'）
+ *     末字形右偏移 = 6（所有数字一致，已实测）
+ *   代入后**每个时刻的中心都精确等于 120.0，且无跳变**（见
+ *   .workbuddy/ui_preview/ink_center_compare.py 的验证输出）。
+ *
+ * 【怎么施加】LVGL 的标签只有整体定位，没有逐字平移。做法：
+ *   ① 用 advance 居中算出"LVGL 会放在哪"（= (240−line_w)/2）；
+ *   ② 减去"墨迹居中要求的位置"（上面的 x_start）；
+ *   ③ 差值用 lv_obj_set_style_translate_x 补上。
+ *   translate_x 是绘制期偏移，不触发文本 relayout、不改变对象坐标，
+ *   因此对 lv_obj_align / LV_TEXT_ALIGN_CENTER 的结果零副作用。
+ *
+ * ⚠️ 以下度量全部取自 lv_font_dseg7_69.c 的 glyph_dsc（**实测**，非估算）。
+ *    重新生成 69 号字体后必须重跑 .workbuddy/lvgl_center_replica.py 核对。
+ *    自检命令：grep -A1 'U+0030\|U+0031' main/fonts/lv_font_dseg7_69.c
+ *
+ *  【v1.8 · 64 → 69 号实测对照】——6 个常量里只有 2 个变了：
+ *      adv_w 实测：数字 836→**901**、冒号/空格 205→**221**、'1' ofs_x 37→**40**
+ *      DIGIT_ADV 52→**56**        COLON_ADV 13→13（221/16=13.81 整除仍 13）
+ *      ONE_INK_LO 37→**40**       DIGIT_INK_LO 6→6
+ *      DIGIT_INK_HI_RSB 6→6（901/16=56，56−(6+44)=6）
+ *      ⇒ 整数布局 HH:MM = 4×56+13 = **237px**，余 3px（单边 1.5px）
+ *      （预测值 239.09px 略偏宽 2px：等比外推未计入 lv_font_conv 的整除取整）
+ */
+#define DSEG7_69_DIGIT_INK_LO 6
+/* '1'（U+0031）：墨迹左留白（= ofs_x 40，实测 40；取整后与 box_w 无关） */
+#define DSEG7_69_ONE_INK_LO 40
+/* 所有数字的槽宽与右留白一致（901/16=56；box_w=44/ofs_x=6 ⇒ 56−50=6） */
+#define DSEG7_69_DIGIT_ADV 56
+#define DSEG7_69_DIGIT_INK_HI_RSB 6
+/* 冒号槽宽（adv_w=221，右移 4 位取整后 = 13，与 64 号同值） */
+#define DSEG7_69_COLON_ADV 13
+/* 屏宽（与 LCD_H_RES 同源；此处不引 lcd.h，避免 gui.c 多一个依赖） */
+#define CLOCK_SCREEN_W 240
+
+/** 取某个七段字符的 advance（与固件字体表一致，硬编码保证零运行时开销）。
+ *  非七段字符（如未同步占位符里的 '-'）走 fallback：返回 0 表示"不参与"。
+ *
+ *  🔴 ' '（空格）必须与 ':' 返回**同一个值**：冒号秒闪就是靠两者互换实现的
+ *     （见 gui_update_status 的长注释）。69 号字库里两者的 .adv_w 实测都是 221/16=13.81px。
+ *     若这里给空格返回 0，clock_time_ink_shift 会走"含非七段字符 ⇒ 不修正"的
+ *     早退分支，冒号隐藏那一拍的居中修正会**整体失效** ⇒ 整串左右跳 15px。
+ *     自检：main/fonts/lv_font_dseg7_69.c 里 ' ' 与 ':' 的 .adv_w 必须相等。 */
+static int32_t dseg7_69_adv(char c) {
+  if (c >= '0' && c <= '9') {
+    return DSEG7_69_DIGIT_ADV;
+  }
+  if (c == ':' || c == ' ') {
+    return DSEG7_69_COLON_ADV;
+  }
+  return 0;
 }
 
-/** 顶部状态栏：左 WiFi/RSSI，右 = IMU 实测采样率 + NTP 北京时间（24 小时制）。
-    开机时长已移到气压卡内右侧（见 gui_create_cards），不再占用状态栏。 */
+/** 取某个七段字符的**墨迹左留白**（墨迹左边缘距其槽左边缘）。
+ *  空格无墨迹（box_w=0），返回 0；它不会成为首字符（"HH:MM" 首位必是数字
+ *  或占位符 '-'），所以这个返回值实际不会被 clock_time_ink_shift 用到。 */
+static int32_t dseg7_69_ink_lo(char c) {
+  if (c == ' ') {
+    return 0;
+  }
+  return (c == '1') ? DSEG7_69_ONE_INK_LO : DSEG7_69_DIGIT_INK_LO;
+}
+
+/** 计算时间串的墨迹居中平移量（加到 LVGL advance 居中的结果上）。
+ *
+ *  返回 0 表示"无需修正"（含非数字串，如 "--:--"）。
+ *  非数字串不修正：'-' 在 DSEG7 里是居中横线（ofs_x=11/box_w=30/槽宽 52），
+ *  近似对称，且未授时时本来就不该关心亚像素对齐。 */
+static int32_t clock_time_ink_shift(const char *text) {
+  if (text == NULL || text[0] == '\0') {
+    return 0;
+  }
+  /* 只处理 "HH:MM" 这一种形状；其它（占位符）直接放行 */
+  int32_t adv_sum = 0;
+  int32_t n = 0;
+  for (const char *p = text; *p != '\0'; ++p) {
+    const int32_t a = dseg7_69_adv(*p);
+    if (a == 0) {
+      return 0; /* 含非七段字符 ⇒ 不是时间串，不修正 */
+    }
+    adv_sum += a;
+    ++n;
+  }
+  if (n < 2) {
+    return 0;
+  }
+
+  const char first = text[0];
+
+  /* 墨迹宽 = Σadv − 首字墨迹左留白 − 末字右留白 */
+  const int32_t first_lo = dseg7_69_ink_lo(first);
+  const int32_t ink_w = adv_sum - first_lo - DSEG7_69_DIGIT_INK_HI_RSB;
+
+  /* 墨迹居中要求文本起点（advance 意义下）落在这里 */
+  const int32_t want = CLOCK_SCREEN_W / 2 - ink_w / 2 - first_lo;
+  /* LVGL advance 居中实际会给的位置 */
+  const int32_t got = (CLOCK_SCREEN_W - adv_sum) / 2;
+  /* 差值 = 需要补的平移 */
+  return want - got;
+}
+
+/** 把墨迹平移量施加到标签上（见上方长注释的"怎么施加"）。 */
+static void clock_time_apply_ink_fix(lv_obj_t *label, const char *text) {
+#if CLOCK_INK_FIX
+  if (label == NULL) {
+    return;
+  }
+  lv_obj_set_style_translate_x(label, clock_time_ink_shift(text), LV_PART_MAIN);
+#else
+  LV_UNUSED(label);
+  LV_UNUSED(text);
+#endif
+}
+
+/** 顶部状态栏：左 WiFi/RSSI，右 = NTP 授时状态（"NTP OK" 已授时 / "NTP WAIT" 未授时）。
+    IMU 实测采样率已按用户要求移到 ③ 页表盘下方（见 gui_create_attitude_ui），
+    不再占用状态栏。 */
 static void gui_create_statusbar(lv_obj_t *root) {
   lv_obj_t *bar = gui_add_panel(root, 0, 0, LCD_H_RES, 22, C_PANEL);
   lv_obj_set_style_radius(bar, 0, LV_PART_MAIN);
@@ -216,125 +403,25 @@ static void gui_create_statusbar(lv_obj_t *root) {
   s_lbl_wifi = gui_add_label(bar, "WIFI --", &lv_font_montserrat_14, C_DIM);
   lv_obj_align(s_lbl_wifi, LV_ALIGN_LEFT_MID, 6, 0);
 
-  s_lbl_clock = gui_add_label(bar, "IMU --Hz --:--", &lv_font_montserrat_14,
-                              C_DIM);
+  /* 初值 "NTP WAIT" + 红：与 gui_update_status 的未授时分支配对，
+     开机未授时阶段不会先显示一帧错误的绿色 "NTP OK"。
+     宽度实测（14 号 Montserrat）："NTP WAIT" = 71.94px、"NTP OK" = 55.25px，
+     右对齐起点分别在 x=162.06 / 178.75，均不与左侧 WIFI（最宽 97.25px）相撞。 */
+  s_lbl_clock = gui_add_label(bar, "NTP WAIT", &lv_font_montserrat_14, C_ALERT);
   lv_obj_align(s_lbl_clock, LV_ALIGN_RIGHT_MID, -6, 0);
+
+  /* 【P1-4】健康位提示：状态栏正中。文本初值为空串 ⇒ 健康时是**零宽度**
+     不可见标签，正常路径的布局与接入前逐像素一致。 */
+  s_lbl_health = gui_add_label(bar, "", &lv_font_montserrat_14, C_ALERT);
+  lv_obj_align(s_lbl_health, LV_ALIGN_CENTER, 0, 0);
 }
 
-/* ══════════ ADI 表盘自绘内核 ══════════
- * 画布是 150x150 的 RGB565 缓冲，坐标原点在画布左上角（与外框/屏幕无关）。
- * 下面这些函数都是同步的纯内存写，调用方必须已经持有 LVGL 锁；内容改完后
- * 只需 lv_obj_invalidate() 一次，LVGL 就按一个脏矩形渲染并刷到屏幕上。 */
-
-static lv_color_t gui_tilt_color(float tilt_deg); /* 定义在后面，这里先声明 */
-static float gui_clampf(float v, float lo, float hi);
-
-static inline uint16_t gui_d16(lv_color_t c) { return lv_color_to_u16(c); }
-
-/** 写一个像素（越界自动丢弃）。 */
-static void gui_dput(int32_t x, int32_t y, uint16_t c) {
-  if (x < 0 || y < 0 || x >= DIAL_PX || y >= DIAL_PX) {
-    return;
-  }
-  s_dial_buf[(size_t)y * DIAL_PX + (size_t)x] = c;
-}
-
-/** 行内水平填充 [x0,x1]：自动排序、自动裁剪到画布内。 */
-static void gui_dspan(int32_t y, int32_t x0, int32_t x1, uint16_t c) {
-  if (s_dial_buf == NULL || y < 0 || y >= DIAL_PX || x1 < 0 ||
-      x0 > DIAL_PX - 1) {
-    return;
-  }
-  if (x0 > x1) {
-    const int32_t t = x0;
-    x0 = x1;
-    x1 = t;
-  }
-  if (x0 < 0) {
-    x0 = 0;
-  }
-  if (x1 > DIAL_PX - 1) {
-    x1 = DIAL_PX - 1;
-  }
-  uint16_t *p = &s_dial_buf[(size_t)y * DIAL_PX + (size_t)x0];
-  for (int32_t x = x0; x <= x1; x++) {
-    *p++ = c;
-  }
-}
-
-/** 第 y 行被圆角遮罩允许的 x 范围；圆角之外的像素留给外框底色。 */
-static void gui_dmask_row(int32_t y, int32_t *x_lo, int32_t *x_hi) {
-  const int32_t r = DIAL_MASK_RADIUS;
-  int32_t dy = 0; /* 到最近圆角圆心的垂直距离 */
-  if (y < r) {
-    dy = r - y;
-  } else if (y >= DIAL_PX - r) {
-    dy = y - (DIAL_PX - 1 - r);
-  }
-  *x_lo = 0;
-  *x_hi = DIAL_PX - 1;
-  if (dy > 0) {
-    const int32_t inset = r - (int32_t)sqrtf((float)(r * r - dy * dy));
-    *x_lo = inset;
-    *x_hi = DIAL_PX - 1 - inset;
-  }
-}
-
-/** 粗线光栅化：Bresenham + w×w 方笔（w = 1..3），越界自动裁剪。 */
-static void gui_dline(int32_t x0, int32_t y0, int32_t x1, int32_t y1,
-                      uint16_t c, int32_t w) {
-  if (s_dial_buf == NULL || w < 1) {
-    return;
-  }
-  const int32_t half = w / 2;
-  int32_t dx = LV_ABS(x1 - x0);
-  int32_t dy = -LV_ABS(y1 - y0);
-  const int32_t sx = (x0 < x1) ? 1 : -1;
-  const int32_t sy = (y0 < y1) ? 1 : -1;
-  int32_t err = dx + dy;
-  for (;;) {
-    for (int32_t oy = -half; oy < w - half; oy++) {
-      for (int32_t ox = -half; ox < w - half; ox++) {
-        gui_dput(x0 + ox, y0 + oy, c);
-      }
-    }
-    if (x0 == x1 && y0 == y1) {
-      break;
-    }
-    const int32_t e2 = 2 * err;
-    if (e2 >= dy) {
-      err += dy;
-      x0 += sx;
-    }
-    if (e2 <= dx) {
-      err += dx;
-      y0 += sy;
-    }
-  }
-}
-
-/** 姿态表盘（ADI）：自绘天地 + 俯仰梯 + 整圈刻度环 + 机翼符号 + 滚转指针。 */
-/* ══════════ ADI 表盘绘制 ══════════ */
-
-/** 申请画布缓冲（45 KB）：优先 PSRAM，失败退化到内部堆。 */
-static bool gui_dial_alloc(void) {
-  if (s_dial_buf != NULL) {
-    return true;
-  }
-  const size_t bytes = (size_t)DIAL_PX * (size_t)DIAL_PX * sizeof(uint16_t);
-  s_dial_buf = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
-  if (s_dial_buf == NULL) {
-    ESP_LOGW(TAG, "PSRAM 不足，ADI 画布退化到内部堆（%u B）", (unsigned)bytes);
-    s_dial_buf = (uint16_t *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
-  }
-  if (s_dial_buf == NULL) {
-    ESP_LOGE(TAG, "ADI 画布分配失败（%u B），表盘只保留外框", (unsigned)bytes);
-    return false;
-  }
-  ESP_LOGI(TAG, "ADI 画布 %dx%d RGB565 = %u B", DIAL_PX, DIAL_PX,
-           (unsigned)bytes);
-  return true;
-}
+/* ══════════ ADI 表盘自绘内核 → gui_draw.c（2026-09-24 P2-1 抽出） ══════════
+ * gui_d16 / gui_dput / gui_dspan / gui_dmask_row / gui_dline 与画布缓冲分配
+ * 全部搬到 main/gui_draw.c；本文件只保留 **LVGL 对象层**：
+ *   · gui_create_dial()        —— 建外框 + 画布对象 + 俯仰梯数字标签
+ *   · gui_dial_place_labels()  —— 标签落位（球面投影，属布局不属像素）
+ * 画布缓冲改由 gui_draw_init() 申请、gui_draw_buffer() 取用、gui_draw_ready() 判可用。 */
 
 /** 把俯仰梯数字摆到对应梯线的外侧端点：文字保持水平（不跟着天地转），
  *  位置随球面旋转 + 平移，跑出窗口就隐藏。 */
@@ -349,14 +436,27 @@ static void gui_dial_place_labels(float roll_deg, float pitch_deg) {
   const float sf = sinf(phi); /* 球面“上”方向 = (sf, -cf) */
   const float cf = cosf(phi); /* 球面“右”方向 = (cf,  sf) */
   const float off_y = pitch_deg * DIAL_PX_PER_DEG; /* 与 gui_adi_render 保持一致 */
+  /* 【UI 重构】画布 150 → 220（k = 1.4667），下面两处原为硬编码的常量按 k 缩放：
+       隐藏半径 66.0f → 108.0f（≈ 45 半径 × 1.4667 的标签可视圈，超过即贴住
+                                刻度环/窗口外）
+     若不同步，放大后会看到"标签该消失却不消失"。
+
+     【v1.9】外移距离 8.0f → 12.0f。
+     【v2.0】12.0f 提为具名常量 `DIAL_LADDER_LBL_DX`（值 26），
+             使"标签横向落位"成为可独立调节项 —— 详见该常量处的完整诊断。
+             🔴 注意：(HALF + DX) 里 DX 乘的是 cf = cos(roll)
+                ⇒ roll → ±90° 时该项趋零，标签会自动贴近梯线端点，
+                  这是**球面坐标系的正确行为**（标签转到侧上方时本就该收进来），
+                  不是 bug。 */
+  const float lbl_out = (float)DIAL_LADDER_HALF + (float)DIAL_LADDER_LBL_DX;
   for (int32_t i = 0; i < DIAL_LADDER_LABEL_N; i++) {
     const float len = (float)s_ladder_deg[i] * DIAL_PX_PER_DEG;
-    /* 梯线中心 → 沿球面“右”方向外移到线端外侧 8px */
-    const float px = cx + len * sf - (DIAL_LADDER_HALF + 8.0f) * cf;
-    const float py = cy + off_y - len * cf - (DIAL_LADDER_HALF + 8.0f) * sf;
+    /* 梯线中心 → 沿球面“右”方向外移到线端，再外移 DIAL_LADDER_LBL_DX */
+    const float px = cx + len * sf - lbl_out * cf;
+    const float py = cy + off_y - len * cf - lbl_out * sf;
     const float dx = px - cx;
     const float dy = py - cy;
-    if (sqrtf(dx * dx + dy * dy) > 66.0f) { /* 贴住刻度环/窗口外就不显示 */
+    if (sqrtf(dx * dx + dy * dy) > 108.0f) { /* 贴住刻度环/窗口外就不显示 */
       lv_obj_add_flag(s_ladder_lbl[i], LV_OBJ_FLAG_HIDDEN);
       continue;
     }
@@ -370,134 +470,7 @@ static void gui_dial_place_labels(float roll_deg, float pitch_deg) {
   }
 }
 
-/** 重绘整帧 ADI：天地 → 地平线 → 俯仰梯 → 刻度环 → 顶部索引 → 机翼符号 → 滚转指针。
- *  roll/pitch 为角度制；valid=false 时机翼符号与指针变灰（表示数据无效）。 */
-static void gui_adi_render(float roll_deg, float pitch_deg, bool valid) {
-  if (s_dial_buf == NULL) {
-    return;
-  }
-  const float deg2rad = 0.017453292519943295f;
-  const float cx = (float)(DIAL_PX - 1) * 0.5f; /* 画布中心 */
-  const float cy = (float)(DIAL_PX - 1) * 0.5f;
-  /* 球面姿态：roll 让天地绕视轴转，pitch 让地平线整体平移（1 px / 1°） */
-  const float phi = DIAL_ROLL_SIGN * roll_deg * deg2rad;
-  const float sf = sinf(phi);
-  const float cf = cosf(phi);
-  const float off_y = pitch_deg * DIAL_PX_PER_DEG; /* 抬头(pitch>0) → 地平线下移(y 变大) */
-  const float ux = sf, uy = -cf; /* 球面“上”方向：指向天顶 */
-  const float rx = cf, ry = sf;  /* 球面“右”方向：沿地平线向右 */
-  const uint16_t c_sky = gui_d16(C_SKY);
-  const uint16_t c_gnd = gui_d16(C_GND);
-  const uint16_t c_out = gui_d16(C_PANEL); /* 圆角外的底色 = 外框底色 */
-  const uint16_t c_hor = gui_d16(C_HORIZON);
-  const uint16_t c_tick = gui_d16(C_TICK);
-  const uint16_t c_lad = gui_d16(C_LADDER);
-  const uint16_t c_txt = gui_d16(C_TEXT);
-  const uint16_t c_sym =
-      gui_d16(valid ? gui_tilt_color(sqrtf(roll_deg * roll_deg +
-                                           pitch_deg * pitch_deg))
-                    : C_DIM);
-  const int32_t cxi = DIAL_PX / 2; /* 整数中心，给机翼符号/索引用 */
-  const int32_t cyi = DIAL_PX / 2;
-
-  /* ── 1) 天/地填充 ──
-   * 球面“上”坐标 s(x) = (x-cx)·sinφ - dy·cosφ（dy = y-cy-地平线偏移）；
-   * s > 0 为天。s(x) 对 x 是线性的，所以每行最多两个 span。 */
-  for (int32_t y = 0; y < DIAL_PX; y++) {
-    int32_t x_lo, x_hi;
-    gui_dmask_row(y, &x_lo, &x_hi);
-    const float dy = (float)y - cy - off_y;
-    const float s0 = ((float)x_lo - cx) * sf - dy * cf;
-    const float s1 = ((float)x_hi - cx) * sf - dy * cf;
-    if (s0 > 0.0f && s1 > 0.0f) {
-      gui_dspan(y, x_lo, x_hi, c_sky);
-    } else if (s0 <= 0.0f && s1 <= 0.0f) {
-      gui_dspan(y, x_lo, x_hi, c_gnd);
-    } else {
-      /* 该行被地平线切成两段：s(x)=0 → x = cx + dy·cosφ/sinφ */
-      const float xf = gui_clampf(cx + dy * cf / sf, -1000.0f, 1000.0f);
-      const int32_t xc = (int32_t)lroundf(xf);
-      if (s0 > 0.0f) { /* 左天右地 */
-        gui_dspan(y, x_lo, xc, c_sky);
-        gui_dspan(y, xc + 1, x_hi, c_gnd);
-      } else { /* 左地右天 */
-        gui_dspan(y, x_lo, xc, c_gnd);
-        gui_dspan(y, xc + 1, x_hi, c_sky);
-      }
-    }
-    /* 圆角外复位成外框底色，避免残留上一帧的像素 */
-    gui_dspan(y, 0, x_lo - 1, c_out);
-    gui_dspan(y, x_hi + 1, DIAL_PX - 1, c_out);
-  }
-
-  /* ── 2) 地平线：过 (cx, cy+off_y) 沿球面“右”方向的白色 2px 线 ── */
-  gui_dline((int32_t)lroundf(cx - 110.0f * rx),
-            (int32_t)lroundf(cy + off_y - 110.0f * ry),
-            (int32_t)lroundf(cx + 110.0f * rx),
-            (int32_t)lroundf(cy + off_y + 110.0f * ry), c_hor, 2);
-
-  /* ── 3) 俯仰梯：每 10° 一条，中心留缺口、两端带小竖线 ── */
-  for (int32_t p = -DIAL_LADDER_MAX_DEG; p <= DIAL_LADDER_MAX_DEG;
-       p += DIAL_LADDER_STEP_DEG) {
-    if (p == 0) {
-      continue; /* 0° 就是地平线本身 */
-    }
-    const float len = (float)p * DIAL_PX_PER_DEG; /* 相对地平线的球面高度 */
-    const float bx = cx + len * ux;
-    const float by = cy + off_y + len * uy;
-    const float cap = (p > 0) ? 5.0f : -5.0f; /* 端头竖线朝外 */
-    for (int32_t side = 0; side < 2; side++) {
-      const float sgn = (side == 0) ? -1.0f : 1.0f;
-      const float ox = sgn * DIAL_LADDER_HALF * rx;
-      const float oy = sgn * DIAL_LADDER_HALF * ry;
-      const int32_t ex = (int32_t)lroundf(bx + ox);
-      const int32_t ey = (int32_t)lroundf(by + oy);
-      gui_dline((int32_t)lroundf(bx + sgn * DIAL_LADDER_GAP * rx),
-                (int32_t)lroundf(by + sgn * DIAL_LADDER_GAP * ry), ex, ey, c_lad,
-                2);
-      gui_dline(ex, ey, (int32_t)lroundf(bx + ox + cap * ux),
-                (int32_t)lroundf(by + oy + cap * uy), c_lad, 2);
-    }
-  }
-
-  /* ── 4) 整圈刻度环：每 10° 一格，每 30° 一格加长（0° 在 12 点钟，顺时针） ── */
-  for (int32_t a = 0; a < 360; a += DIAL_TICK_STEP_DEG) {
-    const float rad = (float)a * deg2rad;
-    const float tx = sinf(rad); /* a=0 → (0,-1)：指向正上 */
-    const float ty = -cosf(rad);
-    const bool major = ((a % 30) == 0);
-    const int32_t r_in = major ? DIAL_TICK_R_IN_MAJOR : DIAL_TICK_R_IN_MINOR;
-    gui_dline((int32_t)lroundf(cx + (float)r_in * tx),
-              (int32_t)lroundf(cy + (float)r_in * ty),
-              (int32_t)lroundf(cx + (float)DIAL_TICK_R_OUT * tx),
-              (int32_t)lroundf(cy + (float)DIAL_TICK_R_OUT * ty), c_tick,
-              major ? 2 : 1);
-  }
-
-  /* ── 5) 顶部固定索引（▼，尖朝下指向滚转指针） ── */
-  gui_dline(cxi - 6, cyi - 63, cxi, cyi - 53, c_txt, 2);
-  gui_dline(cxi + 6, cyi - 63, cxi, cyi - 53, c_txt, 2);
-
-  /* ── 6) 机翼符号：固定水平不跟天地转，颜色 = 倾角等级（绿/黄/红/灰） ──
-   *  想要更接近字母 W 的造型，把下面 4 行换成两组斜线即可：
-   *  gui_dline(cxi-30, cyi+6, cxi-15, cyi, c_sym, 3);
-   *  gui_dline(cxi-15, cyi, cxi,    cyi+6, c_sym, 3);
-   *  gui_dline(cxi,    cyi+6, cxi+15, cyi, c_sym, 3);
-   *  gui_dline(cxi+15, cyi, cxi+30, cyi+6, c_sym, 3);  */
-  gui_dline(cxi - DIAL_WING_HALF, cyi, cxi + DIAL_WING_HALF, cyi, c_sym, 3);
-  gui_dline(cxi - DIAL_WING_HALF, cyi, cxi - DIAL_WING_HALF,
-            cyi + DIAL_WING_DROP, c_sym, 3);
-  gui_dline(cxi + DIAL_WING_HALF, cyi, cxi + DIAL_WING_HALF,
-            cyi + DIAL_WING_DROP, c_sym, 3);
-  gui_dline(cxi, cyi, cxi, cyi, c_sym, 3); /* 中心方块 */
-
-  /* ── 7) 滚转指针：沿球面“上”方向从中心指向顶部索引 ── */
-  gui_dline((int32_t)lroundf(cx + (float)DIAL_POINTER_R0 * ux),
-            (int32_t)lroundf(cy + (float)DIAL_POINTER_R0 * uy),
-            (int32_t)lroundf(cx + (float)DIAL_POINTER_R1 * ux),
-            (int32_t)lroundf(cy + (float)DIAL_POINTER_R1 * uy),
-            valid ? c_txt : gui_d16(C_DIM), 3);
-}
+/* gui_adi_render() → gui_draw.c（2026-09-24 P2-1 抽出，接口见 gui_draw.h）。 */
 
 static void gui_create_dial(lv_obj_t *root) {
   /* 外框：圆角方框，尺寸/位置与旧版完全一致（156x156，顶部居中） */
@@ -505,15 +478,23 @@ static void gui_create_dial(lv_obj_t *root) {
   lv_obj_remove_style_all(s_dial_case);
   lv_obj_set_size(s_dial_case, DIAL_SIZE, DIAL_SIZE);
   lv_obj_align(s_dial_case, LV_ALIGN_TOP_MID, 0, DIAL_TOP);
-  lv_obj_set_style_bg_color(s_dial_case, C_PANEL, LV_PART_MAIN);
+  /* 底色用 DIAL_CASE_BG（= 边框色），与 gui_adi_render() 的 c_out 同源：
+     圆角处理残留的亚像素缝会与边框同色 ⇒ 视觉上并入边框宽度，看不见。
+     🔴 两处必须同源，否则圆角外会残留另一种颜色的碎边。 */
+  lv_obj_set_style_bg_color(s_dial_case, DIAL_CASE_BG, LV_PART_MAIN);
   lv_obj_set_style_bg_opa(s_dial_case, LV_OPA_COVER, LV_PART_MAIN);
   lv_obj_set_style_radius(s_dial_case, DIAL_RADIUS, LV_PART_MAIN);
   lv_obj_set_style_border_width(s_dial_case, DIAL_INSET, LV_PART_MAIN);
   lv_obj_set_style_border_color(s_dial_case, C_LINE, LV_PART_MAIN);
   lv_obj_set_style_pad_all(s_dial_case, 0, LV_PART_MAIN);
   lv_obj_remove_flag(s_dial_case, LV_OBJ_FLAG_SCROLLABLE);
+  /* 🔴 【UI 重构】表盘只属于 ③ 页：② 页是桌面时钟、没有表盘位置，
+     所以创建后**立刻隐藏**。首次切到 ③ 时由 gui_attitude_place_dial()
+     迁移到 s_scr_attitude 并解除隐藏；切回 ② 时重新隐藏。
+     不加这一句的话，② 页会一直显示这块 228x228 表盘（它会盖住时钟）。 */
+  lv_obj_add_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
 
-  if (!gui_dial_alloc()) {
+  if (!gui_draw_init()) {
     return; /* 缓冲没拿到：只留外框，其它面板不受影响 */
   }
 
@@ -523,7 +504,7 @@ static void gui_create_dial(lv_obj_t *root) {
   lv_obj_set_size(s_dial_canvas, DIAL_PX, DIAL_PX);
   lv_obj_center(s_dial_canvas);
   lv_obj_remove_flag(s_dial_canvas, LV_OBJ_FLAG_SCROLLABLE);
-  lv_canvas_set_buffer(s_dial_canvas, s_dial_buf, DIAL_PX, DIAL_PX,
+  lv_canvas_set_buffer(s_dial_canvas, gui_draw_buffer(), DIAL_PX, DIAL_PX,
                        LV_COLOR_FORMAT_RGB565);
 
   /* 俯仰梯数字：文本固定（±10/±20/±30），只有位置随姿态更新 */
@@ -534,7 +515,7 @@ static void gui_create_dial(lv_obj_t *root) {
   for (int32_t i = 0; i < DIAL_LADDER_LABEL_N; i++) {
     s_ladder_deg[i] = ladder_deg[i];
     s_ladder_lbl[i] = gui_add_label(s_dial_case, ladder_txt[i],
-                                    &lv_font_montserrat_14, C_TEXT);
+                                    DIAL_LADDER_LBL_FONT, C_TEXT);
     lv_obj_set_size(s_ladder_lbl[i], DIAL_LADDER_LBL_W, DIAL_LADDER_LBL_H);
     lv_obj_set_style_text_align(s_ladder_lbl[i], LV_TEXT_ALIGN_CENTER,
                                 LV_PART_MAIN);
@@ -550,124 +531,96 @@ static void gui_create_dial(lv_obj_t *root) {
   lv_obj_invalidate(s_dial_canvas);
 }
 
-/** 角度行 + 环境数据卡 + 陀螺仪行。 */
+/** 【UI 重构】② 页 = 桌面时钟：中文日期行 + 七段 HH:MM 大字 + 温湿度双卡。
+ *
+ *  版面（240x320，从上到下）：
+ *    y=0..21   状态栏（gui_create_statusbar，保留）
+ *    y=44      中文日期："2026年-09月-24日 星期四"（18 号 boot_cjk 字体，居中）
+ *    y=92      七段时间 HH:MM（64 号 DSEG7，居中等宽，占 221.8px）
+ *    y=232     温度卡(6,232,110,52) / 湿度卡(124,232,110,52)
+ *
+ *  已移除（相对旧版 ② 页）：ADI 表盘、R/P/Y 角度行、气压卡、开机时长、陀螺仪行。
+ *  其中表盘已迁移到 ③ 页独占；气压/陀螺/角度按用户要求不再显示（数据仍在
+ *  main.c 采集与串口日志里，只是不上这一页）。 */
 static void gui_create_cards(lv_obj_t *root) {
-  /* 角度行：滚转 / 俯仰 / 航向（航向为 6 轴积分，会缓慢漂移）。
-     三列完全同色同格式（C_TEXT + "+000.0"），列位 8/86/168 —— 不要单独弱化某一列。 */
-  s_lbl_roll = gui_add_label(root, "R +000.0", &lv_font_montserrat_20, C_TEXT);
-  lv_obj_set_pos(s_lbl_roll, 8, ANGLE_ROW_Y);
+  /* 中文日期行：居中，18 号思源黑体（年/月/日/星期/一二三四五六 均已在字库中）。
+     文本初值为占位符，授时成功后由 gui_update_status 写入真实日期。 */
+  s_lbl_date = gui_add_label(root, "----年--月--日 --", &lv_font_boot_cjk_18,
+                             C_DIM);
+  lv_obj_set_size(s_lbl_date, LCD_H_RES, 24);
+  lv_obj_set_style_text_align(s_lbl_date, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+  lv_obj_align(s_lbl_date, LV_ALIGN_TOP_MID, 0, CLOCK_DATE_Y);
 
-  s_lbl_pitch = gui_add_label(root, "P +000.0", &lv_font_montserrat_20, C_TEXT);
-  lv_obj_set_pos(s_lbl_pitch, 86, ANGLE_ROW_Y);
+  /* 七段时钟 HH:MM：**69 号** DSEG7，整行居中。
+     宽度实测（解析 lv_font_dseg7_69.c 的 adv_w 表，非估算）：
+       数字 901/16 = 56.31 px（fmt_txt 取整后 56），冒号 221/16 ≈ 13.8 px（取整 13）
+       "HH:MM" = 4×56 + 13 = 237 px < 可用 240 px ⇒ 单边余量 1.5 px。
+     🔴 余量只剩 3px（v1.7 的 64 号有 19px），**再放大一档即超宽被裁**：
+        70 号 = 4×57+14 = 242px。这是本屏上限，不是保守取值。
+     用 LV_TEXT_ALIGN_CENTER + 全宽标签实现**几何**居中；
+     🔴 再叠加墨迹居中修正（首位是 '1' 时右偏 ~18px，见 clock_time_ink_shift）——
+        单靠 LV_TEXT_ALIGN_CENTER 会让 10~19 点整串偏右，且整点跳变。
+     对象高 76 → **84**：69 号 line_height = 70（DSEG7 的 line_height 等于字号级），
+        原来 76 是按 64 号 line_height 64 留 12px 得来的，字号变大必须同步放大，
+        否则 LVGL 会按对象高裁剪字形。84 = 70 + 14，与 64 号同样留 14px 余量。 */
+  s_lbl_time_big = gui_add_label(root, "--:--", &lv_font_dseg7_69,
+                                 C_SENSOR_GREEN);
+  lv_obj_set_size(s_lbl_time_big, LCD_H_RES, 84);
+  lv_obj_set_style_text_align(s_lbl_time_big, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+  lv_obj_align(s_lbl_time_big, LV_ALIGN_TOP_MID, 0, CLOCK_TIME_Y);
+  clock_time_apply_ink_fix(s_lbl_time_big, "--:--");
 
-  s_lbl_yaw = gui_add_label(root, "Y +000.0", &lv_font_montserrat_20, C_TEXT);
-  lv_obj_set_pos(s_lbl_yaw, 168, ANGLE_ROW_Y);
+  /* AHT20：温度卡 + 湿度卡（两卡并排，6px 左边距 + 8px 中缝）。
+     【UI 重构 v1.6】按用户反馈重排（逐字："卡标题太小，我要求放大后放卡片外围，
+       至少要和卡片内的数字字体统一一样大，读数后面正确显示了符号，但是符号太小了"）：
+       · 标题 "温度"/"湿度" —— **移到卡片上方（外围）**，字号 18 → **26**
+         （26 号思源黑体，两字各 26.00px ⇒ 52px；墨迹高 24px vs 数字 27px ⇒ 视觉等大）
+       · 读数 26 号七段（数字 21.19px / 小数点 8.94px）
+       · 单位 "℃"/"%"/ —— 字号 18 → **26**（实测 ℃ = 26.00px、% = 23.75px）
+     【UI 重构 v1.7】按用户二次反馈修卡内版面（逐字："卡片的高度和里面的读数不适配，
+       留白太多了，符号的大小够大了，但是底部没有和读数对齐"）：
+       · 读数 set_pos y: 22 → **CLOCK_READ_Y (12)** —— 卡内垂直居中（上 11 / 下 12）
+       · 单位 y 偏移: 统一 −8 → **℃ −4 / % −5** —— 墨迹底边与读数同线（卡内 39）
+     卡内可用宽度 = 110 − 2×1(边框) = **108px**。
+     🔴 **v1.6 注释里的宽度数据有一处勘误**：小数点 adv_w 实测 143/16 = **8.94px**，
+        不是 5.19px（5.19 是小数点**墨迹宽** box_w=5，被误当成 advance）。
+        按 8.94 重算最坏串：
+          "28.5" = 3×21.19 + 8.94 = **72.50px**（v1.6 声称 68.76px）
+          加 ℃ 26.00 = **98.50px**，仍在 108px 内 ✅（但余量 9.50px 而非 13.24px）
+          "100"  = 3×21.19      = 63.56px，加 % 23.75 = 87.31px ✅
+        ⇒ v1.6 "负数越界问题自然消失"的结论**不成立**：负两位数带小数（"-11.7"）
+          实为 93.69px，加 ℃ 共 119.69px **超出卡内 108px**。该问题由 v1.7
+          在 gui_fmt_tenths_fit() 里对负两位数省小数解决（"-11.7" → "-12"）。 */
+  /* 标题行：卡片外围（上方一行），水平位置与所属卡的左内边距 8 对齐。
+     单独创建在 root 上（不是卡的子对象）—— "放卡片外围"的字面要求。 */
+  s_lbl_temp_title = gui_add_label(root, "温度", &lv_font_boot_cjk_26,
+                                   C_SENSOR_GREEN);
+  lv_obj_set_pos(s_lbl_temp_title, 6 + 8, CLOCK_TITLE_Y);
+  s_lbl_hum_title = gui_add_label(root, "湿度", &lv_font_boot_cjk_26,
+                                  C_SENSOR_GREEN);
+  lv_obj_set_pos(s_lbl_hum_title, 124 + 8, CLOCK_TITLE_Y);
 
-  /* AHT20：温度卡 + 湿度卡
-     温度 / 湿度 / 气压三张卡片的文字统一 C_SENSOR_GREEN（0x00FF00 亮绿，用户指定） */
-  lv_obj_t *card_temp = gui_add_panel(root, 6, 212, 110, 52, C_PANEL);
-  lv_obj_t *t_title = gui_add_label(card_temp, "TEMP", &lv_font_montserrat_14,
-                                    C_SENSOR_GREEN);
-  lv_obj_set_pos(t_title, 6, 2);
-  s_lbl_temp = gui_add_label(card_temp, "--.-C", &lv_font_montserrat_20,
+  lv_obj_t *card_temp = gui_add_panel(root, 6, CLOCK_CARD_Y, CLOCK_CARD_W,
+                                      CLOCK_CARD_H, C_PANEL);
+  s_lbl_temp = gui_add_label(card_temp, "--.-", &lv_font_dseg7_26,
                              C_SENSOR_GREEN);
-  lv_obj_set_pos(s_lbl_temp, 6, 22);
+  lv_obj_set_pos(s_lbl_temp, CLOCK_READ_X, CLOCK_READ_Y);
+  s_lbl_temp_unit = gui_add_label(card_temp, "℃", &lv_font_boot_cjk_26,
+                                  C_SENSOR_GREEN);
+  lv_obj_align(s_lbl_temp_unit, LV_ALIGN_BOTTOM_RIGHT, -CLOCK_UNIT_R,
+               CLOCK_UNIT_DY_DEG);
 
-  lv_obj_t *card_hum = gui_add_panel(root, 124, 212, 110, 52, C_PANEL);
-  lv_obj_t *h_title = gui_add_label(card_hum, "HUM", &lv_font_montserrat_14,
-                                    C_SENSOR_GREEN);
-  lv_obj_set_pos(h_title, 6, 2);
-  s_lbl_hum = gui_add_label(card_hum, "--.-%", &lv_font_montserrat_20,
+  lv_obj_t *card_hum = gui_add_panel(root, 124, CLOCK_CARD_Y, CLOCK_CARD_W,
+                                     CLOCK_CARD_H, C_PANEL);
+  s_lbl_hum = gui_add_label(card_hum, "--.-", &lv_font_dseg7_26,
                             C_SENSOR_GREEN);
-  lv_obj_set_pos(s_lbl_hum, 6, 22);
-
-  /* BMP280：气压卡（单行） */
-  lv_obj_t *card_press = gui_add_panel(root, 6, 268, 228, 26, C_PANEL);
-  s_lbl_press = gui_add_label(card_press, "P ---.- kPa",
-                              &lv_font_montserrat_14, C_SENSOR_GREEN);
-  lv_obj_align(s_lbl_press, LV_ALIGN_LEFT_MID, 6, 0);
-
-  /* 开机时长放进同一张气压卡的内侧右边：同字体同色（卡片文字统一亮绿）。
-     字宽实测（montserrat_14）："P 98.5 kPa" = 73.6 px、"03:12" = 33.8 px，
-     卡片宽 228 px ⇒ 两标签间距 ≥ 108 px（100 分钟时 "100:00" = 45.6 px，
-     间距仍 ≥ 96 px），任何取值都不会重叠。 */
-  s_lbl_uptime = gui_add_label(card_press, "00:00", &lv_font_montserrat_14,
-                               C_SENSOR_GREEN);
-  lv_obj_align(s_lbl_uptime, LV_ALIGN_RIGHT_MID, -6, 0);
-
-  /* 底部：陀螺仪三轴角速度（dps） */
-  s_lbl_gyro = gui_add_label(root, "G X +0.0 Y +0.0 Z +0.0 dps",
-                             &lv_font_montserrat_14, C_DIM);
-  lv_obj_set_pos(s_lbl_gyro, 8, 296);
+  lv_obj_set_pos(s_lbl_hum, CLOCK_READ_X, CLOCK_READ_Y);
+  s_lbl_hum_unit = gui_add_label(card_hum, "%", &lv_font_boot_cjk_26,
+                                 C_SENSOR_GREEN);
+  lv_obj_align(s_lbl_hum_unit, LV_ALIGN_BOTTOM_RIGHT, -CLOCK_UNIT_R,
+               CLOCK_UNIT_DY_PCT);
 }
 
-/** 初始化引导页：标题 + 圆角百分比进度条 + 当前阶段 + 初始化日志列表
-    （必须在 lvgl_port_lock 内调用）。
-    进度由 main.c 的 boot_report()/看门狗上报（gui_boot_progress），
-    初始化结论由 main.c 的 boot_log_line() 上报（gui_boot_log），这里只管版面。 */
-static void gui_create_boot_ui(void) {
-  s_scr_boot = lv_obj_create(NULL);
-  lv_obj_set_style_bg_color(s_scr_boot, C_BG, LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(s_scr_boot, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_remove_flag(s_scr_boot, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t *title = gui_add_label(s_scr_boot, "ATTITUDE SENSOR",
-                                  &lv_font_montserrat_20, C_TEXT);
-  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, BOOT_TITLE_Y);
-
-  lv_obj_t *subtitle = gui_add_label(s_scr_boot, "ESP32-S3 / SENSOR INIT",
-                                     &lv_font_montserrat_14, C_DIM);
-  lv_obj_align(subtitle, LV_ALIGN_TOP_MID, 0, BOOT_TITLE_Y + BOOT_SUB_DY);
-
-  /* 圆角胶囊进度条：track = C_PANEL + 1px 边框，indicator = C_ACCENT，
-     主/指示器都用 LV_RADIUS_CIRCLE（高 14 ⇒ 半径 7，两端半圆）。 */
-  s_bar_boot = lv_bar_create(s_scr_boot);
-  lv_obj_remove_style_all(s_bar_boot);
-  lv_obj_set_size(s_bar_boot, BOOT_BAR_W, BOOT_BAR_H);
-  lv_obj_align(s_bar_boot, LV_ALIGN_TOP_MID, 0, BOOT_BAR_Y);
-  lv_bar_set_range(s_bar_boot, 0, 100);
-  lv_bar_set_value(s_bar_boot, 0, LV_ANIM_OFF);
-  lv_obj_set_style_bg_color(s_bar_boot, C_PANEL, LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(s_bar_boot, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(s_bar_boot, 1, LV_PART_MAIN);
-  lv_obj_set_style_border_color(s_bar_boot, C_LINE, LV_PART_MAIN);
-  lv_obj_set_style_radius(s_bar_boot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s_bar_boot, C_ACCENT, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_opa(s_bar_boot, LV_OPA_COVER, LV_PART_INDICATOR);
-  lv_obj_set_style_radius(s_bar_boot, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-  lv_obj_remove_flag(s_bar_boot, LV_OBJ_FLAG_SCROLLABLE);
-
-  s_lbl_boot_pct = gui_add_label(s_scr_boot, "0%", &lv_font_montserrat_26, C_TEXT);
-  lv_obj_align(s_lbl_boot_pct, LV_ALIGN_TOP_MID, 0, BOOT_PCT_Y);
-
-  s_lbl_boot_msg = gui_add_label(s_scr_boot, "正在初始化…",
-                                 &lv_font_boot_cjk_18, C_DIM);
-  lv_obj_align(s_lbl_boot_msg, LV_ALIGN_TOP_MID, 0, BOOT_MSG_Y);
-
-  /* 初始化日志列表：竖向 flex + 竖向滚动 —— 新行追加到底部并滚入视野，
-     旧行整体上移但**不被覆盖**（终端式滚动），滚动条隐藏省空间。
-     底色用浅色（C_LOG_BG）+ 黑字（C_LOG_TEXT）：18 号黑色中文在深底上看不见。 */
-  s_boot_log = lv_obj_create(s_scr_boot);
-  lv_obj_remove_style_all(s_boot_log);
-  lv_obj_set_pos(s_boot_log, BOOT_LOG_X, BOOT_LOG_Y);
-  lv_obj_set_size(s_boot_log, BOOT_LOG_W, BOOT_LOG_H);
-  lv_obj_set_style_bg_color(s_boot_log, C_LOG_BG, LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(s_boot_log, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_radius(s_boot_log, 0, LV_PART_MAIN);
-  lv_obj_set_style_border_width(s_boot_log, 1, LV_PART_MAIN);
-  lv_obj_set_style_border_color(s_boot_log, C_LOG_LINE, LV_PART_MAIN);
-  lv_obj_set_style_border_side(s_boot_log, LV_BORDER_SIDE_TOP, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(s_boot_log, BOOT_LOG_PAD, LV_PART_MAIN);
-  lv_obj_set_style_pad_row(s_boot_log, 2, LV_PART_MAIN);
-  lv_obj_set_flex_flow(s_boot_log, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_scroll_dir(s_boot_log, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(s_boot_log, LV_SCROLLBAR_MODE_OFF);
-  s_boot_log_n = 0;
-
-  /* 立刻显示引导页（此时主页面已创建但未加载 ⇒ 不会被渲染） */
-  lv_screen_load(s_scr_boot);
-  s_boot_active = true;
-}
 
 /** 姿态仪主界面：状态栏 + ADI 表盘 + 角度行 + 环境三卡 + 陀螺行
     （必须在 lvgl_port_lock 内调用；引导期间只创建不加载）。 */
@@ -682,6 +635,56 @@ static void gui_create_main_ui(void) {
   gui_create_dial(root);
   gui_create_cards(root);
 }
+
+/** 【UI 重构】姿态仪全屏页（③）：**只有表盘，别无他物**。
+    ADI 表盘对象（s_dial_case）由 gui_attitude_place_dial() 在切页时**迁入/
+    迁出**本页，这里只搭一个空屏骨架，不复制任何对象、不新增缓冲。
+    表盘 228x228 在 240x320 屏上由 gui_attitude_place_dial() 放到 y=46
+    （上下各余 46px，视觉居中——见 ATTITUDE_DIAL_TOP 注释）。
+
+    保留的唯一例外是健康位短码（左上角，红色）：健康时是空串 ⇒ 零宽度、
+    不可见；只有故障时才由 gui_update_status() 写入短码"浮现"。这是用户明确
+    要求的"故障码故障时才浮现"。必须在 lvgl_port_lock 内调用。 */
+static void gui_create_attitude_ui(void) {
+  s_scr_attitude = lv_obj_create(NULL);
+  lv_obj_set_style_bg_color(s_scr_attitude, C_BG, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(s_scr_attitude, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_remove_flag(s_scr_attitude, LV_OBJ_FLAG_SCROLLABLE);
+
+  /* 【P1-4】健康位详码（左上角，红色，14 号）。
+     文本初值为空串 ⇒ 健康时零宽度、不可见（用户要求"故障时才浮现"）。
+     表盘放大到 228 后，其左上角圆角在 (6,46) 附近，短码放 y=8 仍在表盘之外，
+     不会压在表盘上；最长 "!BMP280"（7 字符）约 50px < 表盘左上留白，
+     与表盘圆角也不重叠。 */
+  s_lbl_health_big =
+      gui_add_label(s_scr_attitude, "", &lv_font_montserrat_14, C_ALERT);
+  lv_obj_align(s_lbl_health_big, LV_ALIGN_TOP_LEFT, 6, 8);
+
+  /* 【UI 重构 v2】IMU 采样率：从 ② 页状态栏迁到 ③ 页表盘正下方居中。
+     用户要求"把 IMU 采样率放到第三页"。表盘 228x228 @ y=46 ⇒ 底边 y=274；
+     14 号字高约 16px，放 y=288 时底边 304 < 320，且与表盘留 14px 间距。
+     这一页"只有表盘"的例外现在有三个：故障短码（左上）、采样率（下中）、
+     IMU 状态（右上，v2.1 新增）。
+     两者在健康/正常时也可见——采样率是**常显**信息，不是故障才浮现。
+     【v2.1】颜色 C_DIM → C_SENSOR_GREEN（用户要求"统一为亮绿色"）。 */
+  s_lbl_imu_rate = gui_add_label(s_scr_attitude, "IMU --Hz",
+                                 &lv_font_montserrat_14, C_SENSOR_GREEN);
+  lv_obj_align(s_lbl_imu_rate, LV_ALIGN_TOP_MID, 0, 288);
+
+  /* 【v2.1】③ 页右上角 IMU 状态文本（14 号 Montserrat）。
+     正常 = "IMU OK" + 亮绿；失败 = "IMU OFF" + 红。
+     初值取 "IMU OFF" + 红：上电瞬间传感器尚未就绪，显示"离线"比谎报"正常"
+     更保守（首帧 gui_update_status 会按真实 health 立即纠正）。
+     位置与左上角健康短码对称（TOP_RIGHT (-6, 8) vs TOP_LEFT (6, 8)）。
+     ⚠️ 与左上短码不冲突：短码最长 "!BMP280" 右端 ≈ x=56，
+        本标签左端 ≈ x=209（7 字符最宽情形）⇒ 中间留 150px。 */
+  s_lbl_imu_state = gui_add_label(s_scr_attitude, "IMU OFF",
+                                  &lv_font_montserrat_14, C_ALERT);
+  lv_obj_align(s_lbl_imu_state, LV_ALIGN_TOP_RIGHT, -6, 8);
+}
+
+/** @brief 把 ADI 表盘摆到当前页面该在的位置（含对象迁移）。 */
+static void gui_attitude_place_dial(void);
 
 esp_err_t gui_init(void) {
   if (lcd_get_panel() == NULL || lcd_get_io() == NULL) {
@@ -732,8 +735,9 @@ esp_err_t gui_init(void) {
   }
   /* 引导页先加载（主页面同时创建好但不显示）；
      main.c 的 APP_BOOT_SCREEN=0 回退路径会立刻调 gui_boot_finish() 切到主页面 */
-  gui_create_boot_ui();
+  gui_boot_ui_create();
   gui_create_main_ui();
+  gui_create_attitude_ui(); /* 【P0-2】③ 姿态仪全屏页：只建骨架，不加载 */
   lvgl_port_unlock();
 
   ESP_LOGI(TAG, "GUI ready: %dx%d, draw_buf=%d px x2, swap_xy=%d, mirror=(%d,%d)",
@@ -744,12 +748,47 @@ esp_err_t gui_init(void) {
 
 /* ── 数值格式化：用 libc snprintf + 定点整数，不依赖 %f（newlib-nano 下不可用） ── */
 
-/** 把 0.1 精度定点数格式化成 "+12.4" / "-3.2"（with_plus=false 时正数不带 +）。 */
-static void gui_fmt_tenths(char *buf, size_t len, int32_t v10, bool with_plus) {
+/** 【UI 重构 v2 / v1.7】② 页温湿度读数专用：0.1 精度定点 → 定宽文本（**饱和省小数**）。
+ *
+ *  （被它取代的旧版 gui_fmt_tenths() 已随本次改动删除：唯一调用方就是温湿度两处，
+ *    改成一个函数后没有其它消费者 —— 留着会触发 -Wunused-function。）
+ *
+ *  输出规则（按**字形宽度**而非数值大小决定是否省小数）：
+ *    · |v10| <  100   ⇒ "%d.%d"  如 285 → "28.5"   （3 字形 + 小数点）
+ *    · |v10| ≥ 1000   ⇒ "%d"     如 1000 → "100"   （原规则，湿度满量程）
+ *    · v10  ≤ −100    ⇒ "%d"     如 −117 → "-12"   （★ v1.7 新增）
+ *
+ *  【v1.7 为什么给负数单独加一档】
+ *  卡内可用宽 = 110 − 2×1(边框) = **108px**；读数起点 x=8、单位 26 号宽 26.00px
+ *  贴右内边距 6 ⇒ 读数可用 = 108 − (26.00 + 6 + 4) = 约 70px。
+ *  逐字形解析产物 adv_w 得到最坏串（小数点 adv = 143/16 = 8.94px）：
+ *    "28.5" / "80.0" / "-9.9"  宽 = 3×21.19 + 8.94 = **72.50px**
+ *    "-11.7"                   宽 = 3×21.19 + 8.94 = **93.69px** ❌
+ *  ⇒ "-11.x" 这一档加单位共 119.69px **物理上塞不进 108px**，怎么排都会撞。
+ *  而温度传感器量程 −40..80 ℃ 必然覆盖 −10.0 .. −40.0 这一整段，
+ *  所以 v1.6 的"只按 |值| ≥ 100 省小数"是不够的 —— 漏掉了负两位数。
+ *  修正后最坏串变成 "-12"（3 字形，63.56px），加单位 89.56px ✅ 有 18px 余量。
+ *  代价：−10.0 ℃ 以下读数精度由 0.1 降到 1（整数），与"满量程 100%"同等处理。
+ *
+ *  ⚠️ **v1.6 注释勘误**：小数点 adv_w 实测是 **143/16 = 8.9375px**，
+ *     v1.6 注释与预览脚本里写的 **5.19px 是错的**（那是 26 号七段小数点墨迹
+ *     宽度 box_w=5，被误当成 advance）。所有"最坏串宽度"结论都已按 8.94 重算：
+ *     v1.6 声称 "28.5℃ = 94.76px 在 108px 内 ✅" → 实为 **98.50px**，
+ *     虽然仍在卡内，但余量从 13.24px 缩到 9.50px。
+ *
+ *  ⚠️ **省小数用截断而非四舍五入**（v1.7 保持现状，未改）：
+ *     v10 = −9999 ⇒ 输出 "-999" 而非 "-1000"。传感器量程（−400..1000）取不到，
+ *     故对 ② 页无影响；若日后复用到别处需注意这一语义。 */
+static void gui_fmt_tenths_fit(char *buf, size_t len, int32_t v10) {
   const bool neg = v10 < 0;
   const int32_t a = neg ? -v10 : v10;
-  snprintf(buf, len, "%s%d.%d", neg ? "-" : (with_plus ? "+" : ""),
-           (int)(a / 10), (int)(a % 10));
+  /* 省小数判据：绝对值 ≥ 1000（满量程），**或**负两位数（|值| ≥ 10.0 ℃）。
+     两项都指向"会给显示宽度带来压力的档位"，与数值语义无关。 */
+  if (a >= 1000 || v10 <= -100) {
+    snprintf(buf, len, "%s%d", neg ? "-" : "", (int)(a / 10));
+  } else {
+    snprintf(buf, len, "%s%d.%d", neg ? "-" : "", (int)(a / 10), (int)(a % 10));
+  }
 }
 
 /** 角度规整到 [-180, 180)。 */
@@ -763,26 +802,8 @@ static float gui_wrap180(float deg) {
   return deg;
 }
 
-static float gui_clampf(float v, float lo, float hi) {
-  if (v < lo) {
-    return lo;
-  }
-  if (v > hi) {
-    return hi;
-  }
-  return v;
-}
-
-/** 倾角 -> 气泡颜色。 */
-static lv_color_t gui_tilt_color(float tilt_deg) {
-  if (tilt_deg < TILT_WARN_DEG) {
-    return C_OK;
-  }
-  if (tilt_deg < TILT_ALERT_DEG) {
-    return C_WARN;
-  }
-  return C_ALERT;
-}
+/* gui_clampf() → gui_draw.h 的 static inline（全工程单一实现）；
+   倾角-颜色映射函数 → gui_draw.c。两者随自绘引擎一并搬走（2026-09-24 P2-1）。 */
 
 void gui_update_attitude(const gui_attitude_t *attitude) {
   if (attitude == NULL || s_dial_case == NULL) {
@@ -791,27 +812,23 @@ void gui_update_attitude(const gui_attitude_t *attitude) {
 
   const float roll = gui_wrap180(attitude->roll_deg);
   const float pitch = gui_clampf(attitude->pitch_deg, -90.0f, 90.0f);
-  const float yaw = gui_wrap180(attitude->yaw_deg);
-
-  const int32_t roll10 = (int32_t)lroundf(roll * 10.0f);
-  const int32_t pitch10 = (int32_t)lroundf(pitch * 10.0f);
-  const int32_t yaw10 = (int32_t)lroundf(yaw * 10.0f);
 
   /* ADI 表盘：量化到 0.5°。角度只抖零点几度时没必要重画整个天地
-   * （整盘重绘 = 45 KB 刷屏，比几个标签贵得多） */
+   * （整盘重绘 = 220² × 2 ≈ 97 KB 刷屏，比标签贵得多）。 */
   const int32_t dial_roll20 = (int32_t)lroundf(roll * 2.0f);
   const int32_t dial_pitch20 = (int32_t)lroundf(pitch * 2.0f);
   const int32_t dial_valid = attitude->valid ? 1 : 0;
-  /* 引导页期间不重绘表盘：隐藏屏本来就不产生渲染，这里再省掉 150x150 的
+  /* 引导页期间不重绘表盘：隐藏屏本来就不产生渲染，这里再省掉 220x220 的
      软件光栅；切页时 gui_boot_finish() 清掉 dial 缓存 ⇒ 第一帧必然整盘重画。 */
   const bool dial_dirty =
-      !s_boot_active && ((dial_roll20 != s_cache_dial_roll20) ||
+      !gui_boot_active() && ((dial_roll20 != s_cache_dial_roll20) ||
                          (dial_pitch20 != s_cache_dial_pitch20) ||
                          (dial_valid != s_cache_dial_valid));
 
-  /* 整帧无变化则完全不触碰 LVGL（20Hz 数据里大量帧属于此列） */
-  if (!dial_dirty && roll10 == s_cache_roll10 && pitch10 == s_cache_pitch10 &&
-      yaw10 == s_cache_yaw10) {
+  /* 【UI 重构】③ 页只剩表盘：原来还有 R/P/Y 三行大字要刷（主界面角度行 +
+     ③ 页大字），现已全部移除 ⇒ 只有 dial_dirty 才需要碰 LVGL。
+     20Hz 数据里绝大多数帧的量化值不变，这里直接返回（省掉整盘软件光栅）。 */
+  if (!dial_dirty) {
     return;
   }
 
@@ -820,26 +837,9 @@ void gui_update_attitude(const gui_attitude_t *attitude) {
     return;
   }
 
-  char buf[16];
-  if (roll10 != s_cache_roll10) {
-    gui_fmt_tenths(buf, sizeof(buf), roll10, true);
-    lv_label_set_text_fmt(s_lbl_roll, "R %s", buf);
-    s_cache_roll10 = roll10;
-  }
-  if (pitch10 != s_cache_pitch10) {
-    gui_fmt_tenths(buf, sizeof(buf), pitch10, true);
-    lv_label_set_text_fmt(s_lbl_pitch, "P %s", buf);
-    s_cache_pitch10 = pitch10;
-  }
-  if (yaw10 != s_cache_yaw10) {
-    gui_fmt_tenths(buf, sizeof(buf), yaw10, true);
-    lv_label_set_text_fmt(s_lbl_yaw, "Y %s", buf);
-    s_cache_yaw10 = yaw10;
-  }
-
   /* 表盘：重绘天地 + 挪动俯仰梯数字，然后只报一个脏矩形 */
-  if (dial_dirty) {
-    if (s_dial_canvas != NULL && s_dial_buf != NULL) {
+  {
+    if (s_dial_canvas != NULL && gui_draw_ready()) {
       gui_adi_render(roll, pitch, attitude->valid);
       gui_dial_place_labels(roll, pitch);
       lv_obj_invalidate(s_dial_canvas);
@@ -852,45 +852,15 @@ void gui_update_attitude(const gui_attitude_t *attitude) {
   lvgl_port_unlock();
 }
 
+/** 【UI 重构】陀螺仪三轴读数行已从 ② 页移除（用户要求"不保留陀螺信息"）。
+ *
+ *  接口保留为**空实现**而不是删除，有两个理由：
+ *   ① main.c 20Hz 主循环里仍在调用它，删掉就要动主循环（超出本次 UI 范围）；
+ *   ② 去掉的只是"上屏"，三轴角速度仍在串口 1 Hz 日志里（main.c 的陀螺行），
+ *      数据链路完好 —— 这与"气压不上屏但仍在日志"是同一个处理方式。
+ *  空实现不持锁、不碰 LVGL，开销为一次函数调用 + 一次空指针判断（可忽略）。 */
 void gui_update_gyro(const gui_gyro_t *gyro) {
-  if (gyro == NULL || s_lbl_gyro == NULL) {
-    return;
-  }
-
-  const int32_t gx10 =
-      gyro->valid ? (int32_t)lroundf(gyro->gyro_x_dps * 10.0f) : INT32_MIN;
-  const int32_t gy10 =
-      gyro->valid ? (int32_t)lroundf(gyro->gyro_y_dps * 10.0f) : INT32_MIN;
-  const int32_t gz10 =
-      gyro->valid ? (int32_t)lroundf(gyro->gyro_z_dps * 10.0f) : INT32_MIN;
-
-  if (gx10 == s_cache_gx10 && gy10 == s_cache_gy10 && gz10 == s_cache_gz10) {
-    return;
-  }
-
-  if (!lvgl_port_lock(100)) {
-    ESP_LOGW(TAG, "LVGL 锁超时，丢弃本帧陀螺仪数据");
-    return;
-  }
-
-  char bx[12], by[12], bz[12], text[48];
-  if (gx10 == INT32_MIN) {
-    snprintf(bx, sizeof(bx), "--");
-    snprintf(by, sizeof(by), "--");
-    snprintf(bz, sizeof(bz), "--");
-  } else {
-    gui_fmt_tenths(bx, sizeof(bx), gx10, true);
-    gui_fmt_tenths(by, sizeof(by), gy10, true);
-    gui_fmt_tenths(bz, sizeof(bz), gz10, true);
-  }
-  snprintf(text, sizeof(text), "G X %s Y %s Z %s dps", bx, by, bz);
-
-  lv_label_set_text(s_lbl_gyro, text);
-  s_cache_gx10 = gx10;
-  s_cache_gy10 = gy10;
-  s_cache_gz10 = gz10;
-
-  lvgl_port_unlock();
+  (void)gyro; /* 数据仍由 main.c 采集并写串口，只是不再上屏 */
 }
 
 void gui_update_env(const gui_env_t *env) {
@@ -904,12 +874,8 @@ void gui_update_env(const gui_env_t *env) {
   const int32_t hum10 = env->temperature_valid
                             ? (int32_t)lroundf(env->humidity_pct * 10.0f)
                             : INT32_MIN;
-  const int32_t press10 = env->pressure_valid
-                              ? (int32_t)lroundf(env->pressure_kpa * 10.0f)
-                              : INT32_MIN;
 
-  if (temp10 == s_cache_temp10 && hum10 == s_cache_hum10 &&
-      press10 == s_cache_press10) {
+  if (temp10 == s_cache_temp10 && hum10 == s_cache_hum10) {
     return;
   }
 
@@ -919,39 +885,64 @@ void gui_update_env(const gui_env_t *env) {
   }
 
   char val[12];
-  char text[24];
+  /* 【UI 重构 v2/v1.6/v1.7】温度/湿度卡：读数（26 号七段）与单位（**26 号**思源黑体，
+     v1.6 由 18 号放大）**分两个 label** —— lv_label 只有对象级字体，行内只能
+     换色不能换字体。
+       · 读数只放数字/小数点/"-"（七段字符集全含）；未就绪统一 "--.-"。
+       · 单位 "℃" / "%" 由 gui_create_cards 建好即固定，这里**永不改写**。
+       · 数字用 gui_fmt_tenths_fit() 做饱和省小数：|值| ≥ 100.0 **或** 负两位数
+         （≤ −10.0 ℃，v1.7 新增档）时省小数位。
+     🔴 **宽度数据勘误**：v1.6 此处曾写 "\"28.5\"=63.56px"，是错的 ——
+        63.56px 是 **3 个数字无小数点** 的宽度（"100"/"-12"）；
+        含小数点的 4 字形串是 3×21.19 + 8.94 = **72.50px**。
+        另 v1.6 把小数点 adv 记成 5.19px（实为 8.94px）。
+     ⇒ 修正后的落位账（卡内可用 108px，读数起点 x=8，单位贴右内边距 6）：
+         "-12"  63.56 + 26.00 = 89.56px ✅ 余 18.44px
+         "100"  63.56 + 23.75 = 87.31px ✅ 余 20.69px
+         "28.5" 72.50 + 26.00 = 98.50px ✅ 余  9.50px（紧凑但不重叠）
+       见 main/gui.c 顶部 CLOCK_READ_X 注释里的水平落位推演。 */
   if (temp10 != s_cache_temp10) {
     if (temp10 == INT32_MIN) {
-      lv_label_set_text(s_lbl_temp, "--.-C");
+      lv_label_set_text(s_lbl_temp, "--.-");
     } else {
-      gui_fmt_tenths(val, sizeof(val), temp10, false);
-      snprintf(text, sizeof(text), "%sC", val);
-      lv_label_set_text(s_lbl_temp, text);
+      gui_fmt_tenths_fit(val, sizeof(val), temp10);
+      lv_label_set_text(s_lbl_temp, val);
     }
     s_cache_temp10 = temp10;
   }
   if (hum10 != s_cache_hum10) {
     if (hum10 == INT32_MIN) {
-      lv_label_set_text(s_lbl_hum, "--.-%");
+      lv_label_set_text(s_lbl_hum, "--.-");
     } else {
-      gui_fmt_tenths(val, sizeof(val), hum10, false);
-      snprintf(text, sizeof(text), "%s%%", val);
-      lv_label_set_text(s_lbl_hum, text);
+      gui_fmt_tenths_fit(val, sizeof(val), hum10);
+      lv_label_set_text(s_lbl_hum, val);
     }
     s_cache_hum10 = hum10;
   }
-  if (press10 != s_cache_press10) {
-    if (press10 == INT32_MIN) {
-      lv_label_set_text(s_lbl_press, "P ---.- kPa");
-    } else {
-      gui_fmt_tenths(val, sizeof(val), press10, false);
-      snprintf(text, sizeof(text), "P %s kPa", val);
-      lv_label_set_text(s_lbl_press, text);
-    }
-    s_cache_press10 = press10;
-  }
+  /* 气压（BMP280）按用户要求不再显示：② 页只保留时间 + 温湿度。
+     气压数据仍由 main.c 采集并写进串口 1 Hz 日志，只是不再上屏。 */
 
   lvgl_port_unlock();
+}
+
+/**
+ * 【P1-4】把健康位压成一个短标记，供姿态仪全屏页③左上角显示。
+ *
+ * 为什么只显示"优先级最高的一个"而不拼接全部故障：
+ *   ① 屏幕余量只有 ~87px（7 字符），拼三个故障名就撑破了；
+ *   ② 状态栏那个 "!" 已经承担了"有事发生"的提示职责，
+ *      这里只是给人一个"是哪个"的线索；
+ *   ③ **完整位图始终在串口 1 Hz 日志里**（main.c 的"传感器健康位"行），
+ *      需要精确定位时看日志，不需要在 240x320 上做取舍。
+ * 顺序 = 严重程度：IMU 停摆 > FIFO 溢出 > 器件缺失 > 环境量停滞。
+ */
+static const char *gui_health_token(uint8_t health) {
+  if ((health & GUI_HEALTH_IMU_DOWN) != 0u) return "!IMU";
+  if ((health & GUI_HEALTH_IMU_OVERRUN) != 0u) return "!OVF";
+  if ((health & GUI_HEALTH_BMP280_DOWN) != 0u) return "!BMP280";
+  if ((health & GUI_HEALTH_AHT20_DOWN) != 0u) return "!AHT20";
+  if ((health & GUI_HEALTH_ENV_STALL) != 0u) return "!ENV";
+  return "";
 }
 
 void gui_update_status(const gui_status_t *status) {
@@ -960,19 +951,38 @@ void gui_update_status(const gui_status_t *status) {
   }
 
   const int32_t rssi = status->wifi_connected ? status->rssi_dbm : INT32_MIN;
-  const int32_t rate = status->imu_rate_hz;
-  /* 节流键用“秒”而不是“分钟”：秒数本身要显示出来，
-     用分钟做键会让时间在整一分钟内卡住不动 */
-  const int32_t uptime_s = (int32_t)status->uptime_s;
-  /* 时间节流键 = hour*60+minute（-1 = 未同步）。时间只需按分钟刷新；
-     开机时长仍按秒进键，保证气压卡里的秒数每秒都动。 */
+  /* 状态栏右侧的节流键 = NTP 授时标志（0/1）。原先是 IMU 采样率，
+     采样率显示移到 ③ 页后，这里改判 time_valid。 */
+  const int32_t ntp_ok = status->time_valid ? 1 : 0;
+  /* 时间节流键 = hour*60+minute（-1 = 未同步）。
+     【冒号秒闪】还要叠加**秒**：s_cache_sec 与 hhmm 一起构成时间通道的节流键。
+     只按分钟节流的话，秒级变化到不了下面的绘制代码（初版就是这样漏掉秒闪的）。 */
   const int32_t hhmm = status->time_valid
                            ? ((int32_t)status->hour * 60 + status->minute)
                            : -1;
+  const int32_t sec = status->time_valid ? (int32_t)status->second : -1;
+  /* 日期节流键：把 年月日+星期 压成一个整数，任一变化都触发刷新。
+     未同步（time_valid=false 或 status->year==0）时为 -1。 */
+  const int32_t ymd =
+      (status->time_valid && status->year != 0u)
+          ? (int32_t)(((uint32_t)status->year * 10000u +
+                       (uint32_t)status->month * 100u + status->day) *
+                          10u +
+                      status->weekday)
+          : -1;
 
   if (rssi == s_cache_rssi && status->wifi_connected == s_cache_wifi &&
-      rate == s_cache_rate && uptime_s == s_cache_uptime_s &&
-      hhmm == s_cache_hhmm) {
+      ntp_ok == s_cache_rate && hhmm == s_cache_hhmm && ymd == s_cache_ymd &&
+      sec == s_cache_sec &&
+      (int32_t)status->imu_rate_hz == s_cache_imu_rate &&
+      /* 【v2.1】③ 页右下 IMU 状态键：必须并入外层早退判据。
+         ⚠️ IMU_DOWN 位单独变化时 sensor_health 也会变（子集关系），
+            所以理论上这一项被上面那项覆盖；但仍显式列出 —— 一旦将来
+            imu_state 改用别的判据（如只看 rate），漏掉这里就会变成
+            "字永远刷不出来"的隐蔽 bug（见 gui_invalidate_caches 的警告）。 */
+      (((status->sensor_health & GUI_HEALTH_IMU_DOWN) != 0u) ? 0 : 1) ==
+          s_cache_imu_state &&
+      (int32_t)status->sensor_health == s_cache_health) {
     return;
   }
 
@@ -995,26 +1005,177 @@ void gui_update_status(const gui_status_t *status) {
     s_cache_rssi = rssi;
     s_cache_wifi = status->wifi_connected;
   }
-  /* 右上角 = "IMU <实测采样率>Hz" + NTP 北京时间 HH:MM
-     （采样率部分保持原样，只把原来的开机时长换成阿里 NTP 时间；未同步显示 --:--） */
-  if (rate != s_cache_rate || hhmm != s_cache_hhmm) {
-    if (status->time_valid) {
-      snprintf(text, sizeof(text), "IMU %dHz %02u:%02u", status->imu_rate_hz,
-               (unsigned)status->hour, (unsigned)status->minute);
-    } else {
-      snprintf(text, sizeof(text), "IMU %dHz --:--", status->imu_rate_hz);
-    }
-    lv_label_set_text(s_lbl_clock, text);
-    s_cache_rate = rate;
-    s_cache_hhmm = hhmm;
+  /* ── 状态栏右侧：NTP 授时状态 ──
+   *
+   *  🔴 判据是 `status->time_valid`（**系统时间已被 NTP 授时**），
+   *     不是 `status->wifi_connected`。两者不等价：WiFi 关联成功 ≠ 时间已同步，
+   *     中间还隔着 DHCP / DNS / SNTP 请求往返，通常有 1~3 秒（DNS 慢时更久）。
+   *     用户语义是"NTP 有没有连上" ⇒ 对应"时间是否已同步" ⇒ 只有 time_valid 准确。
+   *
+   *  已授时："NTP OK"（亮绿 C_SENSOR_GREEN）—— 与七段时间大字、温湿度读数同一亮绿；
+   *  未授时："NTP WAIT"（红 C_ALERT）。
+   *  ⚠️ 节流键 s_cache_rate 的语义已从「IMU 采样率」变为「NTP 已授时标志」，
+   *     变量名保留是为了不动 gui_invalidate_caches 的清理列表（改名须同步三处，
+   *     收益为零）。判据用的 ntp_ok 在函数开头已算好，与提前返回处同源。 */
+  if (ntp_ok != s_cache_rate) {
+    lv_label_set_text(s_lbl_clock, status->time_valid ? "NTP OK" : "NTP WAIT");
+    lv_obj_set_style_text_color(s_lbl_clock,
+                                status->time_valid ? C_SENSOR_GREEN : C_ALERT,
+                                LV_PART_MAIN);
+    s_cache_rate = ntp_ok;
   }
-  /* 气压卡内右侧 = 开机时长 MM:SS（分钟不回绕，>99 分钟自然变 3 位数字） */
-  if (uptime_s != s_cache_uptime_s) {
-    snprintf(text, sizeof(text), "%02u:%02u",
-             (unsigned)(status->uptime_s / 60u),
-             (unsigned)(status->uptime_s % 60u));
-    lv_label_set_text(s_lbl_uptime, text);
-    s_cache_uptime_s = uptime_s;
+
+  /* ── ③ 页表盘下方：IMU 采样率 ──
+   *
+   *  用户要求"把 IMU 采样率放到第三页"⇒ 从 ② 页状态栏迁到这里。
+   *  ⚠️ 采样率只由**③ 页的标签**承载（② 页状态栏右侧已改为 NTP 状态），
+   *     但本函数对两页都会执行（gui_update_status 与当前显示页无关，所有页面
+   *     的对象都在同一 LVGL 活动树里），所以这里只判 s_lbl_imu_rate != NULL。
+   *  ⚠️ 节流键复用 s_cache_rate 是**不行的**（它现在是 NTP 标志）⇒ 单开
+   *     s_cache_imu_rate。数值由 main.c 的 imu_rate_hz 提供（20Hz 满速 / 退避时更低）。
+   *  ⚠️ 未就绪（rate<=0）显示 "IMU --Hz"。颜色**恒为亮绿**（v2.1 用户要求），
+   *     不再随就绪状态变灰 —— 未就绪时 "--Hz" 本身已表达"还没数"。
+   *     ⚠️ 因此本标签的节流只判**数值**变化，颜色不再参与判据。 */
+  const int32_t imu_rate = status->imu_rate_hz;
+  if (imu_rate != s_cache_imu_rate && s_lbl_imu_rate != NULL) {
+    if (imu_rate > 0) {
+      snprintf(text, sizeof(text), "IMU %dHz", (int)imu_rate);
+      lv_label_set_text(s_lbl_imu_rate, text);
+    } else {
+      lv_label_set_text(s_lbl_imu_rate, "IMU --Hz");
+    }
+    lv_obj_set_style_text_color(s_lbl_imu_rate, C_SENSOR_GREEN, LV_PART_MAIN);
+    s_cache_imu_rate = imu_rate;
+  }
+
+  /* ── ③ 页右上角：IMU 状态文本（v2.1 新增）──
+   *
+   *  判据 = `sensor_health & GUI_HEALTH_IMU_DOWN`（IMU 读取失败 / FIFO 停摆）。
+   *  ⚠️ OVERRUN 不算失败（瞬时可恢复事件，且已有左上角 "!OVF" 独立通道）。
+   *  颜色：正常 C_SENSOR_GREEN（亮绿），失败 C_ALERT（红）—— 与用户指定的
+   *  "IMU OK 亮绿 / IMU OFF 红"一致，也与 ② 页 NTP 状态同一套语义。
+   *  节流：单一整型键 s_cache_imu_state（-1 未刷新 / 0 OFF / 1 OK），
+   *        **文本与颜色同源同键** ⇒ 不会出现"字改了色没改"的中间态。 */
+  const int32_t imu_ok =
+      ((status->sensor_health & GUI_HEALTH_IMU_DOWN) == 0u) ? 1 : 0;
+  if (imu_ok != s_cache_imu_state && s_lbl_imu_state != NULL) {
+    lv_label_set_text(s_lbl_imu_state, imu_ok ? "IMU OK" : "IMU OFF");
+    lv_obj_set_style_text_color(s_lbl_imu_state,
+                                imu_ok ? C_SENSOR_GREEN : C_ALERT, LV_PART_MAIN);
+    s_cache_imu_state = imu_ok;
+  }
+
+  /* ── ② 页桌面时钟：中文日期行 + 七段 HH:MM 大字 ── */
+  if (ymd != s_cache_ymd && s_lbl_date != NULL) {
+    if (ymd == -1) {
+      lv_label_set_text(s_lbl_date, "----年--月--日 --");
+    } else {
+      /* 星期映射：tm_wday 0..6 = 日/一/二/三/四/五/六 */
+      static const char *const wd[7] = {"日", "一", "二", "三",
+                                        "四", "五", "六"};
+      const uint8_t w = (status->weekday <= 6u) ? status->weekday : 0u;
+      snprintf(text, sizeof(text), "%04u年-%02u月-%02u日 星期%s",
+               (unsigned)status->year, (unsigned)status->month,
+               (unsigned)status->day, wd[w]);
+      lv_label_set_text(s_lbl_date, text);
+      lv_obj_set_style_text_color(s_lbl_date, C_TEXT, LV_PART_MAIN);
+    }
+    s_cache_ymd = ymd;
+  }
+  /* ── ② 页桌面时钟：七段 HH:MM 大字（含冒号秒闪 + 墨迹居中修正） ──
+   *
+   *  🔴 冒号秒闪：**用空格替换冒号**（DSEG 字体内建的闪烁机制），
+   *     而不是给整串换颜色。理由见下方长注释 —— 这是"只有 ':' 闪"的唯一正确实现。
+   *
+   *  🔴 两条独立的变化通道，别混：
+   *    ① 文本通道（分钟变化 / 冒号相位翻转）⇒ 重设**文本**
+   *    ② 位置通道（文本变化后）            ⇒ 重算**墨迹平移**
+   *  合并成一条的话，每分钟才刷一次的节流会把秒级事件吃掉（初版 bug）。
+   *
+   *  ── 为什么是"空格替换冒号"而不是"换颜色" ──
+   *
+   *  v1.3 的实现是整串在亮绿/深绿之间切换（因为 LVGL 9.6 的 lv_label **没有
+   *  per-char 样式机制**，无法只给冒号染色）。用户看到的效果是**整个数字一起闪**，
+   *  这不符合"只有中间 ':' 每秒闪烁"的需求 ⇒ v1.4 改为正确的做法。
+   *
+   *  DSEG 字体作者把**冒号 U+003A 与空格 U+0020 设计成等宽**
+   *  （TTF 实测：两者 hmtx.advanceWidth 都是 200/1000 upm；
+   *    lv_font_conv 产物里两者 .adv_w 都是 **205**），
+   *  就是为了让使用者**在这两个字符之间切换来实现冒号闪烁** —— 这是字体内建的
+   *  官方用法（见 DSEG 项目文档"冒号闪烁效果"一节）。
+   *
+   *  好处（相对 v1.3 的整串换色）：
+   *    · **只有冒号区域变化**，数字完全不动、不变色 ⇒ 精确命中需求；
+   *    · 两者 advance 相等 ⇒ 整串**总宽零变化**、字符位置零位移 ⇒ 不会跳位；
+   *    · 不需要拆标签 / 不需要改动版面骨架 ⇒ 零布局风险；
+   *    · 文本只在秒边界重设一次（1 Hz），开销与 v1.3 同级。
+   *
+   *  ⚠️ 前提（改字体时必须守住）：**字库必须包含空格 U+0020**。
+   *     v1.3 及更早的 64 号字库只含 `0123456789:.-`（码点 45..58），
+   *     **不含空格** ⇒ 直接写空格会拿到字形 id 0（无位图 + adv_w=0），
+   *     那整串宽度会变、必然跳位。v1.4 已重新生成字库把空格纳入
+   *     （生成命令的 --symbols 里加了空格，见 tools/字体构造手册.md §8.1/§8.2）。
+   *     自检：grep 'range_start = 32' main/fonts/lv_font_dseg7_69.c 必须有命中。
+   */
+  if ((hhmm != s_cache_hhmm || status->second != s_cache_sec) &&
+      s_lbl_time_big != NULL) {
+    const bool hhmm_changed = (hhmm != s_cache_hhmm);
+
+    /* 冒号可见性：偶数秒显示 / 奇数秒隐藏（1 Hz，与钟表秒针同相）。
+       未授时时（time_valid=false）**始终显示** —— 闪一个不存在的秒会在视觉上
+       暗示"时间在走"，与 "--:--" 的语义冲突。 */
+    const bool colon_on = status->time_valid ? ((status->second & 1u) == 0u) : true;
+
+    char time_text[8];
+    if (hhmm_changed) {
+      if (status->time_valid) {
+        snprintf(time_text, sizeof(time_text), "%02u:%02u",
+                 (unsigned)status->hour, (unsigned)status->minute);
+      } else {
+        /* 未授时占位符：冒号位也按 colon_on 处理，保持与真实时间同一套字形规则 */
+        snprintf(time_text, sizeof(time_text), "--:--");
+      }
+    } else {
+      /* 只有秒在变：文本的"数字部分"没变，但冒号相位可能翻转。
+         重新取当前文本（含上一拍的冒号/空格状态）作为基底。 */
+      const char *cur = lv_label_get_text(s_lbl_time_big);
+      snprintf(time_text, sizeof(time_text), "%s", (cur != NULL) ? cur : "--:--");
+    }
+
+    /* 把冒号位替换成空格（隐藏）或还原成冒号（显示）。
+       下标 2 是 "HH:MM" 里冒号的固定位置；"--:--" 同样是下标 2。 */
+    if (time_text[2] == ':' || time_text[2] == ' ') {
+      time_text[2] = colon_on ? ':' : ' ';
+    }
+
+    lv_label_set_text(s_lbl_time_big, time_text);
+    /* 墨迹居中修正：首位是 '1' 时整串右偏 16.4px，按当前文本实时补平移。
+       必须用刚写入的 time_text（而非 status->hour 推断），
+       这样未同步的 "--:--" 也走同一条路径、不会算错。
+       ⚠️ 空格与冒号 adv_w 相同 ⇒ 冒号相位翻转**不会改变** offset，
+          但这里仍然每次都重算：代价可忽略，且避免"依赖等宽假设"的隐式耦合
+          （万一将来换字体，等宽假设不成立时这里仍是对的）。 */
+    clock_time_apply_ink_fix(s_lbl_time_big, time_text);
+
+    if (hhmm_changed) {
+      s_cache_hhmm = hhmm;
+    }
+    s_cache_sec = status->second;
+  }
+  /* 开机时长（原在气压卡内右侧）按用户要求不再显示：
+     气压卡整体已从 ② 页移除，时长信息仍在串口日志里。 */
+
+  /* 【P1-4】传感器健康位：只在**变化**时动标签（已在节流键里）。
+     健康（0）时两处都置空串 ⇒ 标签宽度 0 ⇒ 布局与接入前完全一致。
+     ③ 页的短码（"故障时才浮现"）也走这条路径：健康时是空串 ⇒ 不可见。 */
+  if ((int32_t)status->sensor_health != s_cache_health) {
+    if (s_lbl_health != NULL) {
+      lv_label_set_text(s_lbl_health, status->sensor_health ? "!" : "");
+    }
+    if (s_lbl_health_big != NULL) {
+      lv_label_set_text(s_lbl_health_big, gui_health_token(status->sensor_health));
+    }
+    s_cache_health = (int32_t)status->sensor_health;
   }
 
   lvgl_port_unlock();
@@ -1022,122 +1183,29 @@ void gui_update_status(const gui_status_t *status) {
 
 /* ══════════ 初始化引导页（进度上报 / 切页） ══════════ */
 
-/** 清空全部节流缓存：切页后第一帧按当前真实值整屏重画，避免残留引导页内容。 */
+/** 清空全部节流缓存：切页后第一帧按当前真实值整屏重画，避免残留引导页内容。
+    注意要与 gui_update_* 里用到的节流键**一一对应**：删了变量的键也必须删，
+    否则会出现"某个值永远刷不出来"（缓存初值恰好等于真实值）的隐蔽 bug。 */
 static void gui_invalidate_caches(void) {
-  s_cache_roll10 = INT32_MIN;
-  s_cache_pitch10 = INT32_MIN;
-  s_cache_yaw10 = INT32_MIN;
   s_cache_dial_roll20 = INT32_MIN;
   s_cache_dial_pitch20 = INT32_MIN;
   s_cache_dial_valid = -1;
   s_cache_rssi = INT32_MIN;
-  s_cache_uptime_s = -1;
   s_cache_temp10 = INT32_MIN;
   s_cache_hum10 = INT32_MIN;
-  s_cache_press10 = INT32_MIN;
-  s_cache_gx10 = INT32_MIN;
-  s_cache_gy10 = INT32_MIN;
-  s_cache_gz10 = INT32_MIN;
   s_cache_rate = -1;
+  s_cache_imu_rate = INT32_MIN; /* 【UI 重构 v2】③ 页采样率：切页回来必重刷一次 */
+  s_cache_imu_state = -1; /* 【v2.1】③ 页右上角 IMU 状态：同上，必须一起清 */
   s_cache_hhmm = -1;
+  s_cache_sec = -1; /* 【冒号秒闪】必须一起清：否则切页回来时冒号明暗可能停在旧相位 */
+  s_cache_ymd = -1;
+  s_cache_health = -1; /* 【P1-4】清掉健康位节流缓存，进主界面后必刷一次 */
 }
 
-void gui_boot_progress(uint8_t percent, const char *status) {
-  if (s_bar_boot == NULL || !s_boot_active) {
-    return; /* 引导页已结束（或未启用）：之后的上报直接丢弃 */
-  }
-  if (percent > 100u) {
-    percent = 100u;
-  }
-  const bool pct_changed = ((int32_t)percent != s_cache_boot_pct);
-  const bool msg_changed = (status != NULL) &&
-                           (strncmp(status, s_cache_boot_msg,
-                                    sizeof(s_cache_boot_msg)) != 0);
-  if (!pct_changed && !msg_changed) {
-    return; /* 值没变就不碰 LVGL（调用方可能每 100ms 上报同一进度） */
-  }
 
-  if (!lvgl_port_lock(100)) {
-    ESP_LOGW(TAG, "LVGL 锁超时，丢弃本次引导进度(%u%%)", (unsigned)percent);
-    return;
-  }
-  if (pct_changed) {
-    /* LV_ANIM_ON：指示器自己缓动到位，视觉上比直接跳值平滑 */
-    lv_bar_set_value(s_bar_boot, (int32_t)percent, LV_ANIM_ON);
-    char text[8];
-    snprintf(text, sizeof(text), "%u%%", (unsigned)percent);
-    lv_label_set_text(s_lbl_boot_pct, text);
-    s_cache_boot_pct = (int32_t)percent;
-  }
-  if (msg_changed) {
-    lv_label_set_text(s_lbl_boot_msg, status);
-    snprintf(s_cache_boot_msg, sizeof(s_cache_boot_msg), "%s", status);
-  }
-  lvgl_port_unlock();
-}
-
-void gui_boot_log(const char *text, bool ok) {
-  if (s_boot_log == NULL || !s_boot_active || text == NULL) {
-    return; /* 引导页未启用（或已切页）：之后的上报直接丢弃 */
-  }
-  /* 连续重复的同一行只保留一条：调用方可能反复上报同一状态 */
-  if (s_boot_log_n > 0u &&
-      strcmp(s_boot_log_text[s_boot_log_n - 1u], text) == 0) {
-    return;
-  }
-
-  /* ok=true：行尾追加绿色 ✅。用 LVGL 的 recolor 语法 `文本 #RRGGBB 彩色段#`
-     —— 这里的对勾走的是 LV_SYMBOL_OK(0xF00C)，字形由自带的 18 号中文字体
-     提供（tools/make_boot_font.py 生成时把 FontAwesome 的这一个码位合了进去），
-     所以整行只需要一个字体，视觉上和 ✅ emoji 一致。
-     ok=false：整行红色（C_ALERT），不加符号。 */
-  char line[BOOT_LOG_TEXT_MAX];
-  if (ok) {
-    snprintf(line, sizeof(line), "%s #" BOOT_LOG_OK_RGB " " LV_SYMBOL_OK "#",
-             text);
-  } else {
-    snprintf(line, sizeof(line), "%s", text);
-  }
-
-  if (!lvgl_port_lock(100)) {
-    ESP_LOGW(TAG, "LVGL 锁超时，丢弃本次引导日志: %s", text);
-    return;
-  }
-
-  /* 超出保留上限：删掉最老一行（标签 + 文本一起左移），内存不涨 */
-  if (s_boot_log_n >= (uint8_t)BOOT_LOG_MAX) {
-    lv_obj_delete(s_boot_log_lines[0]);
-    memmove(s_boot_log_lines, s_boot_log_lines + 1,
-            sizeof(s_boot_log_lines[0]) * (size_t)(BOOT_LOG_MAX - 1));
-    memmove(s_boot_log_text, s_boot_log_text + 1,
-            sizeof(s_boot_log_text[0]) * (size_t)(BOOT_LOG_MAX - 1));
-    s_boot_log_n--;
-  }
-
-  lv_obj_t *row = lv_label_create(s_boot_log);
-  lv_label_set_text(row, line);
-  /* 18 号中文字体 + 黑色（成功行）；失败行整行告警红 */
-  lv_obj_set_style_text_font(row, &lv_font_boot_cjk_18, LV_PART_MAIN);
-  lv_obj_set_style_text_color(row, ok ? C_LOG_TEXT : C_ALERT, LV_PART_MAIN);
-  lv_label_set_recolor(row, ok); /* 只有成功行需要给 ✅ 单独染色 */
-  /* 固定宽度 + DOTS：万一某行超宽也只截断自己，不会换行挤乱列表
-     （18 号字一行能放 ≈12 个全角字符，见 main.c 文案约定） */
-  lv_label_set_long_mode(row, LV_LABEL_LONG_MODE_DOTS);
-  lv_obj_set_width(row, BOOT_LOG_W - 2 * BOOT_LOG_PAD);
-  lv_obj_set_style_text_align(row, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
-
-  s_boot_log_lines[s_boot_log_n] = row;
-  snprintf(s_boot_log_text[s_boot_log_n], BOOT_LOG_TEXT_MAX, "%s", text);
-  s_boot_log_n++;
-
-  /* 先让 flex 算好新行坐标，再把它滚进视野 ⇒ 顶部旧行整体上移（终端式滚动） */
-  lv_obj_update_layout(s_boot_log);
-  lv_obj_scroll_to_view(row, LV_ANIM_ON);
-  lvgl_port_unlock();
-}
 
 void gui_boot_finish(void) {
-  if (s_scr_main == NULL || !s_boot_active) {
+  if (s_scr_main == NULL || !gui_boot_active()) {
     return; /* 幂等：非 GUI 主线（无主页面）或已切页 */
   }
   if (!lvgl_port_lock(1000)) {
@@ -1145,14 +1213,87 @@ void gui_boot_finish(void) {
     return;
   }
   gui_invalidate_caches();
+  /* 【P0-2】引导结束必然回到主界面：把页面状态与表盘归属一并复位，
+     避免"引导期间被切到 ③"这类异常状态残留。 */
+  s_page = GUI_PAGE_MAIN;
+  gui_attitude_place_dial();
   /* auto_del = false：s_scr_boot 留在内存（几 KB），避免引入延时删除的复杂度 */
   lv_screen_load_anim(s_scr_main, LV_SCREEN_LOAD_ANIM_FADE_IN, 250, 0, false);
   lv_obj_invalidate(s_scr_main); /* 主页面整屏重画一次，确保无残留 */
-  s_boot_active = false;
+  gui_boot_ui_set_active(false);
   ESP_LOGI(TAG, "引导页结束：已切入姿态仪主界面");
   lvgl_port_unlock();
 }
 
-bool gui_boot_active(void) {
-  return s_boot_active;
+
+/* ══════════════════════════════════════════════════════════════════════════
+   【P0-2】页面切换：② 主界面 ↔ ③ 姿态仪全屏页
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* 【UI 重构】③ 页只剩表盘：原来的 gui_attitude_big_refresh()（三行 R/P/Y 大
+   字刷新）随三行大字一起删除 —— 表盘刷新由 gui_update_attitude() 负责，切页
+   时表盘自带当前帧（画布内容不随页面切换丢失），无需额外补帧。 */
+
+static void gui_attitude_place_dial(void) {
+  if (s_dial_case == NULL) {
+    return;
+  }
+  if (s_page == GUI_PAGE_ATTITUDE) {
+    /* 【UI 重构】迁到 ③：表盘 228x228 铺满，上下各余 (320-228)/2 = 46px，
+       视觉居中。用 LV_ALIGN_TOP_MID + ATTITUDE_DIAL_TOP 而非 LV_ALIGN_CENTER：
+       与 ② 页同一套对齐基准，切页时表盘只发生平移，不会因对齐方式不同而抖动。 */
+    lv_obj_set_parent(s_dial_case, s_scr_attitude);
+    lv_obj_align(s_dial_case, LV_ALIGN_TOP_MID, 0, ATTITUDE_DIAL_TOP);
+    /* 解除 ② 页期间的隐藏（见下方 else 分支注释）：③ 页必须可见。 */
+    lv_obj_remove_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
+    /* ③ 页只有表盘一个可见子对象 ⇒ 提到最前，保证压在最底层（未来若给 ③ 页
+       加别的叠加元素，表盘仍在它们之下，符合"表盘是背景"的直觉）。 */
+    lv_obj_move_to_index(s_dial_case, 0);
+  } else {
+    /* 迁回 ②：② 页是桌面时钟，**表盘不属于这一页**。
+       🔴 关键：lv_obj_set_parent() 会把对象**追加为父对象的最后一个子对象**，
+       而 LVGL 按子对象索引从 0 起绘制（索引越大越靠上）。若只是迁回而不调整
+       顺序，表盘就会盖住整块时钟界面 —— 这正是"页③表盘盖住页②"的根因。
+       ② 页的表盘必须退到**最底层**（索引 0），且应位于状态栏之下；
+       但仅靠索引 0 仍会盖住同为兄弟的屏幕背景，所以这里进一步把它
+       **隐藏**：② 页完全不需要表盘参与渲染（省掉 220x220 画布的每帧合成）。
+       gui_create_dial() 创建时它是 root 的第一个子对象（索引 0）且默认可见，
+       当时 ② 页还没有时钟元素，所以旧版看不出问题；现在必须显式隐藏。 */
+    lv_obj_set_parent(s_dial_case, s_scr_main);
+    lv_obj_align(s_dial_case, LV_ALIGN_TOP_MID, 0, DIAL_TOP);
+    lv_obj_add_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
+  }
 }
+
+void gui_page_show(gui_page_t page) {
+  if (s_scr_main == NULL || s_scr_attitude == NULL) {
+    return; /* 非 GUI 主线（LCD 未起），无页面可切 */
+  }
+  if (gui_boot_active()) {
+    return; /* 引导页期间不允许切页：切走会把初始化进度藏起来 */
+  }
+  if (page == s_page) {
+    return; /* 幂等：重复请求同一页面不应触发整屏重画 */
+  }
+  if (!lvgl_port_lock(100)) {
+    ESP_LOGW(TAG, "LVGL 锁超时，切页未生效");
+    return;
+  }
+  s_page = page;
+  gui_attitude_place_dial();
+  lv_obj_t *const dst = (page == GUI_PAGE_ATTITUDE) ? s_scr_attitude : s_scr_main;
+  lv_screen_load(dst);
+  lv_obj_invalidate(dst); /* 整屏重画一次，避免迁移后残留 */
+  lvgl_port_unlock();
+
+  ESP_LOGI(TAG, "切页 → %s",
+           (page == GUI_PAGE_ATTITUDE) ? "姿态仪全屏页" : "主界面");
+}
+
+gui_page_t gui_page_toggle(void) {
+  gui_page_show((s_page == GUI_PAGE_ATTITUDE) ? GUI_PAGE_MAIN
+                                              : GUI_PAGE_ATTITUDE);
+  return s_page;
+}
+
+gui_page_t gui_page_get(void) { return s_page; }

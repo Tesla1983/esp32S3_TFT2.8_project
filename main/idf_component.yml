@@ -19,5 +19,13 @@ dependencies:
   espressif/led_strip: ^3.0.3
   espressif/esp_lcd_ili9341: ^2.1.0
   espressif/esp_lvgl_port: ^2.9.0
-  lvgl/lvgl: ^9.6.0
+  # 精确锁定到 Registry 上的修订构建号 9.6.0~1。
+  # 原来写 `^9.6.0` 会同时匹配 `9.6.0` 和 `9.6.0~1`（`~1` 是修订构建号），
+  # 组件管理器重新解析依赖时可能选中另一个，从而改写 dependencies.lock：
+  #   - lock 里的 component_hash 与 managed_components/lvgl__lvgl/.component_hash
+  #     不一致 ⇒ 下次构建判定"版本不对" ⇒ 删除重装 6563 个文件
+  #   - 该批量删除会撞上本机 safe-delete 保护（阈值 50），构建直接失败
+  # 已实际发生（2026-09-19）。收紧为精确版本可消除歧义，从源头杜绝该问题。
+  # 注意：磁盘上已安装的正是 9.6.0~1，故本改动与现状一致，不触发重装。
+  lvgl/lvgl: 9.6.0~1
   espressif/button: ^4.2.1
