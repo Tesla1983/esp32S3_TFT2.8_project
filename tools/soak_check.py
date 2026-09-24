@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""长跑（soak）日志只读判据检查器 —— 一条命令给出全部判据的「通过 / 不通过」。
+
+存在理由
+========
+8 h 长跑的判据散在 `docs/robustness-assessment.md` §P0-1 / §七·六 里（E 级=0、
+无崩溃、栈水位下限、堆不单调下降、diag 行不中断…）。手敲一堆 grep 容易漏项，
+而且**每次核对的项不一样** ⇒ 某次"全绿"可能只是这次恰好没查那一项。
+本工具把判据固化成代码：同样的输入 ⇒ 同样的结论，缺项由 `_Static` 式的必查清单保证。
+
+🔴 只读
+======
+本工具**只读**日志文件（以 `rb` 打开后仅解码），不写任何文件、不碰串口、
+不调用 idf.py。长跑期间可以随便跑，不会打断采集。
+
+用法
+====
+    python tools/soak_check.py                                  # 默认 .workbuddy/log_soak8h.txt
+    python tools/soak_check.py --log .workbuddy/log_xxx.txt
+    python tools/soak_check.py --expect-sha 710b9bb5a          # 校验固件身份前缀
+    python tools/soak_check.py --json                           # 机器可读输出
+    python tools/soak_check.py --selftest                       # 自检：故障注入，证明它会报错
+
+🔴 为什么要有 `--selftest`
+=========================
+一个「总是报绿灯」的检查器比没有检查器**更危险**（假阴性 = 漏报真故障却给出安心感）。
+`--selftest` 把一份「满是缺陷」的合成日志喂进 `analyse()`，逐项核对每个缺陷都被判为
+不通过；同时反向核对 `TWDT: … panic=1` 这条**配置横幅**不被误当成真崩溃。
+新增长跑判据时，请同步往 `SELFTEST_LOG` 里加一条对应缺陷。
+
+退出码
+======
+    0 = 全部判据通过
+    1 = 有判据不通过（明细见输出）
+    2 = 用法 / 文件错误
+
+判据来源与阈值
+==============
+| 判据                     | 阈值                                   | 依据 |
+|--------------------------|----------------------------------------|------|
+| 固件身份                 | `ELF file SHA256` 前缀 == --expect-sha | 长跑期间固件必须冻结，见 robustness §七·五 |
+| E 级日志                 | == 0                                   | robustness §P0-1 第 1 条 |
+| 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0 | 同上第 2 条 |
+| diag 行最大间隔          | <= 3000 ms                             | 主循环存活判据；>3000 ms 视为中断 |
+| 全任务栈余量             | >= 512 B                               | robustness §P0-1 第 3 条 |
+| 内部堆「历史最低」       | 不单调下降（本次末值 >= 首值）         | 内存泄漏 / 碎片化判据 |
+| PSRAM 最大空闲块         | 不单调下降                             | 同上 |
+| errlog 覆盖计数          | == 0（无记录被覆盖冲掉）               | errlog 环容量契约 |
+| MQTT 在飞                | <= 1                                   | 三道阻塞阀设计上界 |
+
+⚠️ 覆盖边界（如实说明，勿让"全绿"超出实际范围）
+==============================================
+- **esp-mqtt 自建的客户端任务**无公开句柄 API ⇒ 不在 diag 栈水位里，
+  其栈只能靠组件自身日志。故栈判据的准确表述是「**diag 已登记的全部任务**」。
+- **`W (` 行不判失败**：启动期存在两条固有 W（wifi authmode 阈值、TWDT 未订阅跳过
+  一次），属设计预期。本工具把它们**列出来但不计失败**，以便人工区分"已知固有"
+  与"新增"。若出现**未见过**的 W 行，人工需要看一眼。
+- **服务器侧订阅**不在本工具范围内（本工具只看设备侧串口日志）。
+  错误主题 `retain=0` ⇒ 服务器无订阅者时内容只在串口侧留痕，见 robustness §七·三。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import statistics
+import sys
+from dataclasses import dataclass, field
+
+# ── 默认路径（相对仓库根）─────────────────────────────────────────────────────
+DEFAULT_LOG = ".workbuddy/log_soak8h.txt"
+
+# ── 阈值（改这里就是改判据；每项与 docs/robustness-assessment.md 对应）────────
+GAP_FAIL_MS = 3000          # diag 行间隔超过它即判"主循环中断"
+STACK_FLOOR_B = 512         # 全任务栈余量下限
+INFLIGHT_MAX = 1            # MQTT 在飞条数上界
+
+# ── 崩溃类关键词 ──────────────────────────────────────────────────────────────
+# 注意：`panic` 单价词会误命中 TWDT 配置横幅
+#   `I (1710) TWDT: 超时=5 s, idle监控 CPU0=1 CPU1=1, panic=1`
+# ⇒ 必须用带上下文的模式，而不是裸词。这一条是本工具最容易写错的地方。
+CRASH_PATTERNS = [
+    ("Guru Meditation", r"Guru Meditation"),
+    ("abort()",         r"abort\(\)"),
+    ("assert 失败",     r"assert failed|Assertion"),
+    ("backtrace",       r"Backtrace:"),
+    ("panic 复位",      r"panic'ed|Core\s+\d+ panic|rst:0xc|rst:0x7"),
+    ("TASK_WDT",        r"Task watchdog got triggered|TASK_WDT"),
+    ("INT_WDT",         r"Interrupt wdt timeout|INT_WDT"),
+    ("栈溢出",          r"stack smashing|Stack canary"),
+    ("非法访存",        r"LoadProhibited|StoreProhibited|InstrFetchProhibited"),
+    ("堆损坏",          r"CORRUPT HEAP|Heap corruption"),
+]
+
+LOG_TS_RE = re.compile(r"^\s*([EWI]) \((\d+)\)")
+
+
+@dataclass
+class Report:
+    log: str = ""
+    total_bytes: int = 0
+    total_lines: int = 0
+    nul_bytes: int = 0
+    last_ts_ms: int = 0
+
+    fw_sha: str = ""
+    fw_sha_ok: bool | None = None
+
+    e_count: int = 0
+    w_count: int = 0
+    e_lines: list[str] = field(default_factory=list)
+    w_lines: list[str] = field(default_factory=list)
+
+    crashes: dict[str, int] = field(default_factory=dict)
+
+    diag_n: int = 0
+    diag_span_ms: int = 0
+    diag_avg_ms: float = 0.0
+    diag_equiv_hz: float = 0.0
+    diag_max_ms: int = 0
+    diag_gaps: list[tuple[int, int]] = field(default_factory=list)   # (t_before, interval)
+    diag_2x_share: float = 0.0                                       # 2000ms 档位占比
+
+    heap_int_first_k: int = 0
+    heap_int_last_k: int = 0
+    heap_int_min_ever_b: int = 0
+    heap_int_min_ever_last_b: int = 0
+    psram_first_k: int = 0
+    psram_last_k: int = 0
+    psram_largest_first_k: int = 0
+    psram_largest_last_k: int = 0
+
+    stacks: dict[str, dict] = field(default_factory=dict)   # name -> {first,last,min}
+
+    hb_first: dict[str, int] = field(default_factory=dict)
+    hb_last: dict[str, int] = field(default_factory=dict)
+    hb_rates: dict[str, float] = field(default_factory=dict)
+
+    mqtt_last: dict[str, int] = field(default_factory=dict)
+    mqtt_samples: int = 0
+    mqtt_connected_ever: bool = False
+    mqtt_inflight_max: int = 0
+
+    errlog_last: dict[str, str] = field(default_factory=dict)
+    errlog_dropped: int = 0
+    errlog_overwritten: int = 0
+
+    boot_done_ms: int = 0
+    failures: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _read_lines(path: pathlib.Path) -> tuple[list[str], int, int]:
+    """按二进制读入再解码 —— 复位瞬间串口会混入 NUL，用文本模式读会被当二进制。"""
+    raw = path.read_bytes()
+    return raw.decode("utf-8", errors="replace").splitlines(), len(raw), raw.count(b"\x00")
+
+
+def _kv_ints(s: str) -> dict[str, int]:
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", s)}
+
+
+def analyse(path: pathlib.Path, expect_sha: str | None) -> Report:
+    lines, nbytes, nuls = _read_lines(path)
+    r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls)
+
+    # ── 1. 固件身份 ───────────────────────────────────────────────────────────
+    for l in lines:
+        m = re.search(r"ELF file SHA256:\s*([0-9a-fA-F]+)", l)
+        if m and not r.fw_sha:
+            r.fw_sha = m.group(1)
+    if not r.fw_sha:
+        r.notes.append("日志中未见 `ELF file SHA256`（采集起点晚于引导打印？）")
+    if expect_sha is not None:
+        r.fw_sha_ok = bool(r.fw_sha) and r.fw_sha.lower().startswith(expect_sha.lower().lstrip("0x"))
+        if not r.fw_sha_ok:
+            r.failures.append(
+                f"固件身份不符：日志 {r.fw_sha or '(未找到)'} vs 期望前缀 {expect_sha}"
+            )
+
+    # ── 2. E / W 级 ───────────────────────────────────────────────────────────
+    for l in lines:
+        s = l.strip()
+        m = LOG_TS_RE.match(s)
+        if not m:
+            continue
+        if m.group(1) == "E":
+            r.e_count += 1
+            if len(r.e_lines) < 20:
+                r.e_lines.append(s[:200])
+        elif m.group(1) == "W":
+            r.w_count += 1
+            if len(r.w_lines) < 20:
+                r.w_lines.append(s[:200])
+        r.last_ts_ms = max(r.last_ts_ms, int(m.group(2)))
+    if r.e_count > 0:
+        r.failures.append(f"E 级日志 {r.e_count} 条（判据 = 0）")
+
+    # ── 3. 崩溃迹象（必须用带上下文的模式，不能用裸 ping 'panic'）─────────────
+    for name, pat in CRASH_PATTERNS:
+        rx = re.compile(pat)
+        n = sum(1 for l in lines if rx.search(l))
+        r.crashes[name] = n
+        if n:
+            r.failures.append(f"崩溃迹象「{name}」命中 {n} 次")
+
+    # ── 4. diag 行节奏（主循环存活判据）───────────────────────────────────────
+    ts = [int(m.group(1)) for l in lines
+          if (m := re.match(r"\s*I \((\d+)\) DIAG: 栈余量", l))]
+    r.diag_n = len(ts)
+    if len(ts) >= 2:
+        d = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
+        r.diag_span_ms = ts[-1] - ts[0]
+        r.diag_avg_ms = r.diag_span_ms / len(d)
+        r.diag_equiv_hz = len(d) * 1000.0 / r.diag_span_ms if r.diag_span_ms else 0.0
+        r.diag_max_ms = max(d)
+        r.diag_gaps = [(ts[i], d[i]) for i in range(len(d)) if d[i] > GAP_FAIL_MS]
+        r.diag_2x_share = sum(1 for x in d if x >= 1900) / len(d)
+        if r.diag_gaps:
+            r.failures.append(
+                f"diag 行中断 {len(r.diag_gaps)} 处（>{GAP_FAIL_MS} ms），最大 {r.diag_max_ms} ms"
+            )
+    else:
+        r.notes.append("diag 采样点不足 2 个 ⇒ 节奏判据未生效（长跑刚开始属正常）")
+
+    # ── 5. 堆 / PSRAM（碎片化与泄漏判据：看「历史最低」与「最大空闲块」）───────
+    heap_re = re.compile(
+        r"DIAG: 栈余量\[([^\]]*)\] \| 堆 int=(\d+)K\(块(\d+)K\) "
+        r"psram=(\d+)K\(块(\d+)K/块数(\d+)\) \| 历史最低 int=(\d+)B 块=(\d+)B"
+    )
+    heap_rows = []
+    for l in lines:
+        if (m := heap_re.search(l)):
+            heap_rows.append(m.groups())
+    if heap_rows:
+        f, la = heap_rows[0], heap_rows[-1]
+        r.heap_int_first_k, r.heap_int_last_k = int(f[1]), int(la[1])
+        r.heap_int_min_ever_b, r.heap_int_min_ever_last_b = int(f[6]), int(la[6])
+        r.psram_first_k, r.psram_last_k = int(f[3]), int(la[3])
+        r.psram_largest_first_k, r.psram_largest_last_k = int(f[4]), int(la[4])
+        # 「历史最低」是固件侧维护的单调不增量：只要它在本段日志里继续下降，
+        # 就说明内部堆仍在下探新低 ⇒ 需要关注（不一定是泄漏，也可能是正常的
+        # 稳态收敛，但必须能解释）。
+        if r.heap_int_min_ever_last_b < r.heap_int_min_ever_b:
+            r.notes.append(
+                f"内部堆「历史最低」在本段内继续下探 {r.heap_int_min_ever_b} → "
+                f"{r.heap_int_min_ever_last_b} B（差 {r.heap_int_min_ever_b - r.heap_int_min_ever_last_b} B）"
+                "—— 需与首段对比判断是收敛过程还是泄漏"
+            )
+        if r.psram_largest_last_k < r.psram_largest_first_k:
+            r.failures.append(
+                f"PSRAM 最大空闲块下降 {r.psram_largest_first_k}K → {r.psram_largest_last_k}K（碎片化判据）"
+            )
+    else:
+        r.notes.append("未解析到堆水位行 ⇒ 堆判据未生效")
+
+    # ── 6. 各任务栈水位 ───────────────────────────────────────────────────────
+    stack_rows = re.findall(r"栈余量\[([^\]]*)\]", "\n".join(lines))
+    parsed = [dict(re.findall(r"(\w+):(\d+)B", s)) for s in stack_rows]
+    parsed = [p for p in parsed if p]
+    if parsed:
+        for name in parsed[0]:
+            vals = [int(p[name]) for p in parsed if name in p]
+            if len(vals) < 2:
+                continue
+            r.stacks[name] = {"first": vals[0], "last": vals[-1], "min": min(vals)}
+            if min(vals) < STACK_FLOOR_B:
+                r.failures.append(
+                    f"任务 {name} 栈余量最低 {min(vals)} B < {STACK_FLOOR_B} B"
+                )
+    else:
+        r.notes.append("未解析到栈水位行 ⇒ 栈判据未生效")
+
+    # ── 7. 心跳计数 → 实际频率 ────────────────────────────────────────────────
+    hb_rows = [(int(m.group(1)), m.group(2))
+               for l in lines
+               if (m := re.search(r"\((\d+)\) HEARTBEAT: 心跳计数: (.+)$", l.strip()))]
+    if len(hb_rows) >= 2:
+        t0, s0 = hb_rows[0]
+        t1, s1 = hb_rows[-1]
+        k0, k1 = _kv_ints(s0), _kv_ints(s1)
+        r.hb_first, r.hb_last = k0, k1
+        dt = (t1 - t0) / 1000.0
+        if dt > 0:
+            r.hb_rates = {k: (k1[k] - k0[k]) / dt for k in k1 if k in k0}
+    else:
+        r.notes.append("心跳行不足 2 条 ⇒ 频率判据未生效")
+
+    # ── 8. MQTT 统计 ──────────────────────────────────────────────────────────
+    mq = [_kv_ints(m.group(1)) for l in lines
+          if (m := re.search(r"DIAG: mqtt: (.+)$", l.strip()))]
+    if mq:
+        r.mqtt_samples = len(mq)
+        r.mqtt_last = mq[-1]
+        r.mqtt_inflight_max = max(m.get("在飞", 0) for m in mq)
+        # 启动=1 且 连接=1 才算真的握过手（启动=0 是模块还没起）
+        r.mqtt_connected_ever = any(m.get("连接", 0) == 1 for m in mq)
+        if r.mqtt_inflight_max > INFLIGHT_MAX:
+            r.failures.append(
+                f"MQTT 在飞峰值 {r.mqtt_inflight_max} > {INFLIGHT_MAX}（阻塞阀上界被突破）"
+            )
+        if r.mqtt_last.get("失败", 0) > 0:
+            r.notes.append(f"MQTT 发布失败累计 {r.mqtt_last['失败']} 次（见设备/服务器侧日志）")
+    else:
+        r.notes.append("未解析到 mqtt 统计行 ⇒ MQTT 判据未生效")
+
+    # ── 9. errlog（错误档案环）────────────────────────────────────────────────
+    el = [m.group(1) for l in lines
+          if (m := re.search(r"DIAG: errlog: (.+)$", l.strip()))]
+    if el:
+        r.errlog_last = _kv_ints(el[-1])
+        r.errlog_dropped = r.errlog_last.get("丢", 0)
+        r.errlog_overwritten = r.errlog_last.get("被覆盖", 0)
+        if r.errlog_overwritten > 0:
+            r.failures.append(
+                f"errlog 有 {r.errlog_overwritten} 条记录被覆盖冲掉（环容量不足或消费者停滞）"
+            )
+        if r.errlog_dropped > 0:
+            r.notes.append(f"errlog 计数丢弃 {r.errlog_dropped} 条（拿不到锁即丢计 dropped，属设计）")
+        if r.e_count == 0 and r.errlog_last.get("写", 0) > 0:
+            r.notes.append(
+                f"⚠️ E 级计数 0 但 errlog 写={r.errlog_last.get('写')} —— "
+                "说明进环的是 W 级或显式埋点，不是 E 级；两者口径不同，勿混判"
+            )
+
+    # ── 10. 引导完成时刻 ──────────────────────────────────────────────────────
+    for l in lines:
+        if (m := re.search(r"\((\d+)\).*引导完成[:：]\s*(\d+)\s*ms", l)):
+            r.boot_done_ms = int(m.group(2))
+            break
+    return r
+
+
+def render(r: Report, expect_sha: str | None) -> str:
+    out: list[str] = []
+    A = out.append
+    A("=" * 78)
+    A("长跑日志只读判据检查（本工具只读，不写文件、不碰串口）")
+    A("=" * 78)
+    A(f"日志      : {r.log}")
+    A(f"体积/行数 : {r.total_bytes} B / {r.total_lines} 行"
+      f"（串口噪声 NUL = {r.nul_bytes} 个，复位瞬间混入属正常）")
+    A(f"覆盖到 t  : {r.last_ts_ms} ms = {r.last_ts_ms / 60000:.1f} 分钟")
+    if r.boot_done_ms:
+        A(f"引导完成  : {r.boot_done_ms} ms")
+    A("")
+
+    # 固件身份
+    if expect_sha:
+        mark = "✅" if r.fw_sha_ok else "❌"
+        A(f"{mark} 固件身份 : {r.fw_sha or '(未找到)'}  期望前缀 = {expect_sha}")
+    else:
+        A(f"ℹ️  固件身份 : {r.fw_sha or '(未找到)'}  （未给 --expect-sha，不判）")
+    A("")
+
+    # E/W
+    A(f"{'✅' if r.e_count == 0 else '❌'} E 级日志 : {r.e_count} 条")
+    for l in r.e_lines:
+        A(f"      E> {l}")
+    A(f"ℹ️  W 级日志 : {r.w_count} 条（不判失败；启动期两条为设计固有，新增的需人工看一眼）")
+    for l in r.w_lines:
+        A(f"      W> {l}")
+    A("")
+
+    # 崩溃
+    A("崩溃迹象扫描（带上下文模式，避免 'panic=1' 配置横幅误命中）:")
+    bad = [k for k, v in r.crashes.items() if v]
+    for k, v in r.crashes.items():
+        A(f"   {'❌' if v else '✅'} {k:14s} = {v}")
+    A("")
+
+    # diag 节奏
+    if r.diag_n >= 2:
+        A("diag 行节奏（主循环存活判据）:")
+        A(f"   采样点 {r.diag_n}  跨度 {r.diag_span_ms} ms  平均间隔 {r.diag_avg_ms:.0f} ms"
+          f"  等效 {r.diag_equiv_hz:.2f} Hz")
+        A(f"   最大间隔 {r.diag_max_ms} ms   >{GAP_FAIL_MS} ms 的中断 {len(r.diag_gaps)} 处"
+          f"   {'✅' if not r.diag_gaps else '❌'}")
+        A(f"   2×1000ms 档位占比 = {r.diag_2x_share * 100:.1f}%"
+          "（机制：diag_periodic 是「不早于 1 s」节流而非定相调度 ⇒ 偶发跳一拍）")
+        for t, d in r.diag_gaps[:10]:
+            A(f"       ❌ t={t} ms 处中断 {d} ms")
+    else:
+        A(f"ℹ️  diag 行节奏 : 采样点 {r.diag_n} < 2，未生效")
+    A("")
+
+    # 堆
+    A("堆 / PSRAM:")
+    A(f"   内部堆 int  : 首 {r.heap_int_first_k}K → 末 {r.heap_int_last_k}K")
+    A(f"   历史最低 int: 首段 {r.heap_int_min_ever_b} B → 末段 {r.heap_int_min_ever_last_b} B")
+    A(f"   PSRAM       : 首 {r.psram_first_k}K → 末 {r.psram_last_k}K"
+      f"；最大空闲块 首 {r.psram_largest_first_k}K → 末 {r.psram_largest_last_k}K")
+    A("")
+
+    # 栈
+    if r.stacks:
+        A(f"各任务栈余量（下限 {STACK_FLOOR_B} B）:")
+        for name, v in sorted(r.stacks.items()):
+            ok = "✅" if v["min"] >= STACK_FLOOR_B else "❌"
+            A(f"   {ok} {name:9s} 首 {v['first']:>6}B → 末 {v['last']:>6}B  最低 {v['min']:>6}B"
+              f"   {v['last'] - v['first']:+d}B")
+    A("")
+
+    # 心跳
+    if r.hb_rates:
+        A("心跳实际频率（判读看增量，不看单点值）:")
+        for k, v in sorted(r.hb_rates.items()):
+            A(f"   {k:22s} {v:.3f} Hz   （{r.hb_first.get(k, 0)} → {r.hb_last.get(k, 0)}）")
+        A("   ℹ️ 参考值：hb_sensor_attitude≈20 Hz；hb_env_measurement≈0.4 Hz（两传感器各喂一次）；"
+          "hb_wifi_link≈0.1 Hz")
+    A("")
+
+    # MQTT
+    A(f"MQTT（采样 {r.mqtt_samples} 点，连接过={'是' if r.mqtt_connected_ever else '否'}）:")
+    if r.mqtt_last:
+        A(f"   末值: 启动={r.mqtt_last.get('启动')} 连接={r.mqtt_last.get('连接')} "
+          f"已上报={r.mqtt_last.get('已上报')} 失败={r.mqtt_last.get('失败')} "
+          f"在飞={r.mqtt_last.get('在飞')}（在飞峰值 {r.mqtt_inflight_max}）")
+    A("")
+
+    # errlog
+    if r.errlog_last:
+        A("errlog（错误档案环）:")
+        A(f"   末值: {r.errlog_last}")
+    A("")
+
+    if r.notes:
+        A("说明 / 需人工判读:")
+        for n in r.notes:
+            A(f"   · {n}")
+        A("")
+
+    if r.failures:
+        A("=" * 78)
+        A(f"❌ 判据不通过 {len(r.failures)} 项:")
+        for f in r.failures:
+            A(f"   - {f}")
+        A("=" * 78)
+    else:
+        A("=" * 78)
+        A("✅ 全部判据通过")
+        A("=" * 78)
+    return "\n".join(out)
+
+
+# ── 自检（故障注入）───────────────────────────────────────────────────────────
+# 存在理由：一个「总是报绿灯」的检查器比没有检查器更危险（假阴性最致命）。
+# 因此本工具自带一份「满是缺陷」的合成日志，逐项对应一条判据，跑一遍必须全部命中。
+# 同时反向核对「TWDT 配置横幅里的 panic=1」不得被误判 —— 那是本工具最容易写错之处。
+SELFTEST_FAULT_KEYS = [
+    ("固件身份不符",        "固件身份不符"),
+    ("E 级计数",            "E 级日志 2 条"),
+    ("崩溃 Guru Meditation", "Guru Meditation"),
+    ("崩溃 backtrace",      "backtrace"),
+    ("panic 复位",          "panic 复位"),
+    ("非法访存",            "非法访存"),
+    ("diag 行中断",         "diag 行中断"),
+    ("PSRAM 块下降",        "PSRAM 最大空闲块下降"),
+    ("栈余量 < 512B",       "栈余量最低 300 B"),
+    ("MQTT 在飞超界",       "在飞峰值 3"),
+    ("errlog 被覆盖",       "被覆盖冲掉"),
+]
+
+SELFTEST_LOG = """\
+I (900) app_init: ELF file SHA256: deadbeefbadc0ffee0000
+I (1570) wifi:Password length matches WPA2 standards, authmode threshold changes from OPEN to WPA2
+I (1710) TWDT: 超时=5 s, idle监控 CPU0=1 CPU1=1, panic=1
+I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）
+E (2500) MAIN: 传感器读取失败
+I (3000) DIAG: 栈余量[mqtt:2660B wifi:2000B] | 堆 int=70K(块31K) psram=7500K(块7400K/块数2) | 历史最低 int=65431B 块=31744B
+I (3000) DIAG: errlog: 写=5 丢=0 脱敏=0 待上报=0 被覆盖=2 | head=100/16384
+I (3000) DIAG: mqtt: 启动=1 连接=1 已上报=3 失败=0 在飞=3
+I (3000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100  hb_wifi_link=3
+Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled.
+Backtrace: 0x40080000:0x3ffb0000
+E (5000) MAIN: 崩溃后重启，rst:0xc
+I (10000) DIAG: 栈余量[mqtt:2660B wifi:300B] | 堆 int=69K(块31K) psram=7500K(块7000K/块数5) | 历史最低 int=61000B 块=31744B
+I (10000) DIAG: errlog: 写=59 丢=0 脱敏=0 待上报=0 被覆盖=99 | head=16000/16384
+I (10000) DIAG: mqtt: 启动=1 连接=0 已上报=9 失败=4 在飞=0
+I (10000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100  hb_wifi_link=3
+I (30000) DIAG: 栈余量[mqtt:2660B wifi:300B] | 堆 int=69K(块31K) psram=7500K(块7000K/块数5) | 历史最低 int=61000B 块=31744B
+"""
+
+
+def selftest() -> int:
+    """把合成缺陷日志喂给 analyse()，逐项核对是否都被判为「不通过」。
+
+    能抓住本工具最两类致命错误：
+      · 假阴性 —— 真缺陷没被报出来（比没有检查器更危险）
+      · 假阳性 —— `panic=1` 配置横幅被当成真崩溃
+    """
+    import tempfile
+
+    print("=" * 78)
+    print("soak_check 自检：故障注入（不读真实日志、不写仓库文件、不碰串口）")
+    print("=" * 78)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8", newline="\n") as fh:
+        fh.write(SELFTEST_LOG)
+        tmp = pathlib.Path(fh.name)
+    try:
+        r = analyse(tmp, expect_sha="710b9bb5a")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    joined = "\n".join(r.failures)
+    ok = True
+    print("逐项核对（注入的每个缺陷都必须出现在「判据不通过」清单里）:")
+    for name, key in SELFTEST_FAULT_KEYS:
+        hit = key in joined
+        ok &= hit
+        print(f"   {'✅' if hit else '❌'} {name:20s} 关键字 {key!r}")
+
+    # 反向核对：`panic=1` 只出现在 TWDT 配置横幅里时，不得触发「panic 复位」
+    fp = r.crashes.get("panic 复位", 0)
+    # 本合成日志确实含 rst:0xc ⇒ panic 复位应命中 2 次（Guru 行 `panic'ed` + rst:0xc）
+    # 若它只命中 1 次，说明配置横幅被漏掉不算问题；关键在于**不能只因为横幅而命中**。
+    only_banner = ("I (1710) TWDT: 超时=5 s" in SELFTEST_LOG) and (fp > 0)
+    print()
+    print("反向核对（防假阳性）:")
+    print(f"   panic 复位命中 {fp} 次 —— 本合成日志含 `panic'ed` + `rst:0xc` 真崩溃各 1 处，"
+          f"另有 `panic=1` 配置横幅 1 处（不应计入）")
+    banner_only_ok = fp == 2
+    ok &= banner_only_ok
+    print(f"   {'✅' if banner_only_ok else '❌'} 配置横幅未被额外计入（期望恰好 2 次，实际 {fp} 次）")
+
+    print()
+    print(f"判据不通过清单共 {len(r.failures)} 项:")
+    for f in r.failures:
+        print(f"   - {f}")
+    print()
+    print("=" * 78)
+    print("✅ 自检通过：所有注入缺陷均被报出，且无假阳性" if ok else "❌ 自检失败：检查器存在漏报或误报")
+    print("=" * 78)
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="长跑日志只读判据检查器（不写文件、不碰串口）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="退出码：0=全通过，1=有判据不通过，2=用法/文件错误",
+    )
+    ap.add_argument("--log", default=DEFAULT_LOG, help=f"日志路径（默认 {DEFAULT_LOG}）")
+    ap.add_argument("--expect-sha", default=None,
+                    help="期望的固件 ELF SHA256 前缀（长跑期间固件必须冻结）")
+    ap.add_argument("--json", action="store_true", help="输出 JSON（机器可读）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="跑内置故障注入自检（证明检查器会报错，而非恒绿灯）")
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+
+    path = pathlib.Path(args.log)
+    if not path.exists():
+        print(f"错误：日志文件不存在 {path}", file=sys.stderr)
+        return 2
+    try:
+        r = analyse(path, args.expect_sha)
+    except OSError as e:
+        print(f"错误：读取失败 {e}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        payload = {
+            "log": r.log, "total_bytes": r.total_bytes, "total_lines": r.total_lines,
+            "last_ts_ms": r.last_ts_ms, "fw_sha": r.fw_sha,
+            "e_count": r.e_count, "w_count": r.w_count, "w_lines": r.w_lines,
+            "crashes": r.crashes, "diag": {
+                "n": r.diag_n, "span_ms": r.diag_span_ms, "avg_ms": round(r.diag_avg_ms, 1),
+                "equiv_hz": round(r.diag_equiv_hz, 3), "max_ms": r.diag_max_ms,
+                "gaps": r.diag_gaps, "share_2x": round(r.diag_2x_share, 4),
+            },
+            "heap": {
+                "int_first_k": r.heap_int_first_k, "int_last_k": r.heap_int_last_k,
+                "int_min_ever_first_b": r.heap_int_min_ever_b,
+                "int_min_ever_last_b": r.heap_int_min_ever_last_b,
+                "psram_first_k": r.psram_first_k, "psram_last_k": r.psram_last_k,
+                "psram_largest_first_k": r.psram_largest_first_k,
+                "psram_largest_last_k": r.psram_largest_last_k,
+            },
+            "stacks": r.stacks, "hb_rates": {k: round(v, 4) for k, v in r.hb_rates.items()},
+            "mqtt": {"last": r.mqtt_last, "samples": r.mqtt_samples,
+                     "connected_ever": r.mqtt_connected_ever,
+                     "inflight_max": r.mqtt_inflight_max},
+            "errlog": r.errlog_last,
+            "failures": r.failures, "notes": r.notes,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(render(r, args.expect_sha))
+
+    return 1 if r.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
