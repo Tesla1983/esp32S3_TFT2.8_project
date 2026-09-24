@@ -2040,11 +2040,11 @@ void app_main(void) {
 #if APP_BOOT_SCREEN && APP_RUN_IMU_GUI
   /* 【锚点 A4】引导页看门狗（app_main 兼任，不新增任务）──
      两个耗时环节已在各自任务里并行推进（IMU 初始化+0.6s 校准 ∥ WiFi 连接+NTP
-     授时）， 这里只做三件事： 1) 动画下限 floor：每 100ms 抬
-     3%，让进度条始终匀速前进 （否则 IMU 端 0.7s 就报满
-     50%，会看到进度条瞬间跳一半）； 2) 完成判定：两半边都到 100% 且已显示 ≥
-     APP_BOOT_MIN_MS； 3) 兜底：超过 APP_BOOT_MAX_MS
-     直接进主界面（此时没授到时时间显示 --:--）。 */
+     授时）， 这里只做三件事： 1) 时间下限 floor：每 100ms 抬 3%，让进度条
+     始终匀速前进（否则 IMU 端 0.7s 就报满 50%，会看到进度条瞬间跳一半），
+     下限经 boot_flow_tick() 与各环节上报值取 max 后**统一推送**； 2) 完成判定：
+     两半边都到 100% 且已显示 ≥ APP_BOOT_MIN_MS； 3) 兜底：超过
+     APP_BOOT_MAX_MS 直接进主界面（此时没授到时时间显示 --:--）。 */
   const TickType_t boot_start_tick = xTaskGetTickCount();
   int32_t floor_pct = 0;
   bool boot_ready = false;
@@ -2052,7 +2052,6 @@ void app_main(void) {
     const uint32_t boot_ms =
         (uint32_t)((xTaskGetTickCount() - boot_start_tick) *
                    portTICK_PERIOD_MS);
-    const uint32_t overall = boot_flow_overall_pct();
 
     if (boot_flow_part_done(BOOT_PART_IMU) &&
         boot_flow_part_done(BOOT_PART_WIFI) && boot_ms >= APP_BOOT_MIN_MS) {
@@ -2070,9 +2069,12 @@ void app_main(void) {
     if (floor_pct < 97) {
       floor_pct += 3; /* 每 100ms +3% ⇒ 约 3.2s 从 0 走到 97% */
     }
-    const int32_t shown =
-        ((int32_t)overall > floor_pct) ? (int32_t)overall : floor_pct;
-    gui_boot_progress((uint8_t)(shown > 97 ? 97 : shown), NULL);
+    /* 进度推送**只经 boot_flow_tick()**（内部 = max(真实总进度, 本下限)，上限 97）。
+       🔴 这里不要再自己算 max、更不要直接调 gui_boot_progress()：修前就是这么
+       写的，于是本循环与外部异步到达的 boot_flow_report() 成了**两个值源**，
+       交替写入同一个进度条 ⇒ 用户看到"进度条来回跳动"（实测诊断日志抓到
+       `92% → 100% → 97% → 100%`）。 */
+    boot_flow_tick((uint8_t)floor_pct);
     /* 【阶段 0 观测】引导阶段就开始采样：此时三大任务都在初始化（栈使用最
        深），是最有价值的高水位时刻。diag_periodic 内部有 1s 节流，
        放在 100ms 循环里不会重复打印。 */

@@ -55,10 +55,28 @@ typedef enum {
  * @param pct  该环节的完成度（>100 会被钳到 100）
  * @param msg  阶段文案（NULL = 只推进度不改文案），全 ASCII、<= 20 字符
  *
+ * 与 boot_flow_tick() 共用同一个出口 ⇒ 推给引导页的值恒等于
+ * max(总进度, 时间下限)（上限 97）。见 boot_flow_tick() 的说明。
+ *
  * 注意：GUI 侧自带节流与 LVGL 锁，重复上报同一百分比不产生 LVGL 调用，
  *       所以可以放心地高频上报（例如每 100ms 一次）。
  */
 void boot_flow_report(boot_part_t part, uint8_t pct, const char *msg);
+
+/**
+ * @brief 引导看门狗每次循环调用：推进「时间下限」并按统一口径推送进度
+ * @param floor_pct 时间下限（调用方按每 100ms +3% 递增；>100 无意义）
+ *
+ * 🔴 2026-09-24 新增，用于修「初始页进度条来回跳动」：
+ *   修前有两个进程各推同一个进度条 —— boot_flow_report() 推「真实总进度」，
+ *   main.c 的引导看门狗循环推「带时间下限的进度」。两者值域不同（后者最多
+ *   领先 30%+），交替写入 ⇒ 条被反复推高又拉回（实测 `92% → 100% → 97% → 100%`）。
+ *   ⇒ 现在**只有本函数与 boot_flow_report() 会推**，且都经过内部同一个
+ *   boot_push_progress()（= max(总进度, 时间下限)，上限 97）⇒ 只有一个值源。
+ *
+ * msg 不受影响（本函数只推进度，阶段文案仍由 boot_flow_report 负责）。
+ */
+void boot_flow_tick(uint8_t floor_pct);
 
 /**
  * @brief 上报一行初始化结论：**同时**打串口日志 + 引导页中文日志行
@@ -82,7 +100,10 @@ void boot_flow_log_psram(size_t total_bytes, size_t free_bytes);
     用途：给 WS2812 结果灯判断"初始化整体是否成功"。 */
 uint32_t boot_flow_fail_count(void);
 
-/** 总进度（两环节平均值，0..100）。引导页看门狗循环用。 */
+/** 只读查询：当前总进度（两环节平均值，0..100）。
+    ⚠️ 进度条推送**不经过**本函数 —— 推送统一走 boot_flow_tick() /
+    boot_flow_report() 内部的 boot_push_progress()（那里还要与时间下限取 max
+    并钳上限）。本接口是留给"只读观察进度"（诊断日志 / 将来扩展）用的。 */
 uint32_t boot_flow_overall_pct(void);
 
 /** 某环节是否已上报到 100%。引导页看门狗循环用。 */

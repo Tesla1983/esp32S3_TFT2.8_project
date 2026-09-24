@@ -121,6 +121,11 @@ void gui_update_status(const gui_status_t *status);
  * @param percent 0..100（>100 按 100 处理）
  * @param status  阶段文案（NULL = 只推进度不改文案），中文、建议 ≤ 10 个全角字符
  *                （18 号中文居中显示；字数再长会贴到屏幕两侧）
+ *
+ * 🔴 契约：进度条**单调不减** —— 比当前显示值更小的 percent 只更新阶段文案，
+ *    不会让进度回退（进度条语义上永不后退）。因此多任务各自上报是安全的，
+ *    但**调用方仍应统一值口径**（见 boot_flow.c 的 boot_push_progress()：
+ *    多值源交替写入虽然不再倒退，却会让条走走停停）。
  */
 void gui_boot_progress(uint8_t percent, const char *status);
 

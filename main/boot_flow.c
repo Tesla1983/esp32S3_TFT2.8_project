@@ -81,6 +81,14 @@ static const char *TAG = "BOOT";
 #if APP_BOOT_SCREEN
 static uint8_t s_boot_pct[BOOT_PART_NUM]; /* 各半边的 0..100 */
 static bool s_boot_done[BOOT_PART_NUM];
+/* 进度条的时间下限：引导看门狗每 100ms 抬 3%，使"某环节迟迟不回报"时进度条
+   也保持匀速前进（否则 IMU 端 0.7s 就报满 50%，条会瞬间跳一半）。
+   **只增不减** —— 回填更小的值会被忽略（见 boot_flow_tick）。 */
+static uint8_t s_boot_floor_pct;
+
+/* 未完成时刻的进度上限：条走满 100% 等于宣告"完成"，而此刻引导还没结束
+   （还要等 APP_BOOT_MIN_MS、或另一个环节），故留 3% 尾巴，由 main.c 收尾补满。 */
+#define BOOT_PCT_CEIL 97u
 #endif
 
 /** 总进度 = 两半边的平均值（任意半边没上报过就是 0）。 */
@@ -95,6 +103,29 @@ static uint32_t __attribute__((unused)) boot_overall_pct(void) {
 }
 
 uint32_t boot_flow_overall_pct(void) { return boot_overall_pct(); }
+
+#if APP_BOOT_SCREEN
+/** 把当前应显示的进度推给引导页 —— **本模块唯一的进度出口**。
+    值 = max(真实总进度, 时间下限)，再钳到 BOOT_PCT_CEIL。
+
+    🔴 为什么必须收敛成唯一出口（2026-09-24 修「进度条来回跳动」）：
+      修前有**两个值源**各推各的 —— 本模块的 boot_flow_report() 推
+      「真实总进度」，main.c 的引导看门狗循环推「带时间下限的进度」。
+      两者值域不同（后者最多领先 30%+），交替写入同一个 lv_bar ⇒ 条被反复
+      推高又拉回。实测诊断日志抓到 `92% → 100% → 97% → 100%`（看门狗把
+      已经到顶的 100 按 97 又推了一次）。
+      ⇒ 现在 report 与 tick 都走这里，值口径完全一致。 */
+static void boot_push_progress(const char *msg) {
+  uint32_t shown = boot_overall_pct();
+  if (shown < (uint32_t)s_boot_floor_pct) {
+    shown = (uint32_t)s_boot_floor_pct;
+  }
+  if (shown > BOOT_PCT_CEIL) {
+    shown = BOOT_PCT_CEIL;
+  }
+  gui_boot_progress((uint8_t)shown, msg);
+}
+#endif
 
 bool boot_flow_part_done(boot_part_t part) {
   if (part >= BOOT_PART_NUM) {
@@ -128,7 +159,20 @@ void boot_flow_report(boot_part_t part, uint8_t pct, const char *msg) {
   }
   s_boot_pct[part] = pct;
   s_boot_done[part] = (pct >= 100u);
-  gui_boot_progress((uint8_t)boot_overall_pct(), msg);
+  boot_push_progress(msg);
+}
+
+void boot_flow_tick(uint8_t floor_pct) {
+#if APP_BOOT_SCREEN
+  /* 时间下限只增不减：即便调用方算错、把更小的值递进来，也不会让进度回退
+     （进度条的"单调不减"在此与 gui_boot_progress() 的守卫双重保证）。 */
+  if (floor_pct > s_boot_floor_pct) {
+    s_boot_floor_pct = floor_pct;
+  }
+  boot_push_progress(NULL); /* NULL = 只推进度，不动阶段文案 */
+#else
+  (void)floor_pct;
+#endif
 }
 #else
 /* 关掉引导页时上报变空操作：调用点保持不动，方便来回切开关 */

@@ -9,7 +9,7 @@
  *   · 版面常量 BOOT_*（→ gui_boot_ui.h）
  *   · 状态：s_scr_boot / s_bar_boot / s_lbl_boot_pct / s_lbl_boot_msg /
  *           s_boot_log / s_boot_log_lines[] / s_boot_log_text[][] / s_boot_log_n /
- *           s_boot_active / s_cache_boot_pct / s_cache_boot_msg
+ *           s_boot_active / s_cache_boot_msg / s_shown_pct（原 s_cache_boot_pct）
  *   · 函数：gui_create_boot_ui / gui_boot_progress / gui_boot_log / gui_boot_active
  *   · 新增（非搬移）：gui_boot_ui_set_active() —— 因为 s_boot_active 现在住在本
  *     文件，而"引导结束"的收尾逻辑在 gui.c 的 gui_boot_finish()。 */
@@ -32,6 +32,20 @@ LV_FONT_DECLARE(lv_font_boot_cjk_18);
 
 static const char *TAG = "GUI";
 
+/* ── 引导进度诊断开关（默认 0 = 不编译进固件）─────────────────────────────
+   1 = 每次进度值**真正写进 lv_bar**时打一行串口（沿用 TAG "GUI"）：
+         【诊断-进度】<旧值>% -> <新值>% src=<阶段文案 | tick>
+
+   为什么需要这个开关：进度条是**纯视觉**输出，没有别的观测手段 ——
+   哪个值、什么顺序写进去，只能靠它看见。
+   2026-09-24 用户目视报"初始页进度条来回跳动"，正是靠这一行抓到
+   `92% → 100% → 97% → 100%`，才把根因从"LVGL 动画"纠正到"两个值源 +
+   收尾钳位"。⇒ 今后凡动进度相关逻辑（本文件 / boot_flow.c 的
+   boot_push_progress / main.c 的引导看门狗），打开它跑一次、
+   检查序列**单调不减**即可闭环。
+   与 APP_PANIC_DRILL / APP_TWDT_STARVE_DRILL / APP_LCD_FAIL_DRILL 同一风格。 */
+#define APP_BOOT_PROGRESS_TRACE 0 /* 交付值：0。本次修复已按上面的判据验完 */
+
 static lv_obj_t *s_scr_boot;
 
 static lv_obj_t *s_bar_boot;     /* 圆角进度条（lv_bar） */
@@ -44,8 +58,12 @@ static uint8_t s_boot_log_n;     /* 当前日志行数 0..BOOT_LOG_MAX */
 static bool s_boot_active;       /* true = 正在显示引导页 */
 
 
-static int32_t s_cache_boot_pct = -1; /* 引导页进度：百分比 */
-static char s_cache_boot_msg[24];     /* 引导页进度：阶段文案 */
+/* 进度条「已显示过的最大值」—— 单调不减的唯一真值（-1 = 尚未显示过）。
+   🔴 为什么单独存一份而不是去读 lv_bar 的当前值：见 gui_boot_progress() 里
+   的单调守卫说明（进度条语义上永不后退）。
+   ⚠️ 本变量只在 lvgl_port_lock 内读写（跨任务共享：wifi_task 与 app_main 都会上报）。 */
+static int32_t s_shown_pct = -1;
+static char s_cache_boot_msg[24]; /* 引导页阶段文案（去重用；同样只在锁内读写） */
 
 /** 置引导页活动位（本文件之外唯一的写点：gui.c 的 gui_boot_finish）。 */
 void gui_boot_ui_set_active(bool active) { s_boot_active = active; }
@@ -68,7 +86,9 @@ void gui_boot_ui_create(void) {
                                      &lv_font_montserrat_14, C_DIM);
   lv_obj_align(subtitle, LV_ALIGN_TOP_MID, 0, BOOT_TITLE_Y + BOOT_SUB_DY);
 
-  /* 圆角胶囊进度条：track = C_PANEL + 1px 边框，indicator = C_ACCENT，
+  /* 圆角胶囊进度条：track = C_PANEL + 1px 边框，indicator = C_SENSOR_GREEN
+     （#00FF00 亮绿 —— 与 ② 页的时间/温湿度读数同色，全工程"亮绿 = 进行中
+     /数值"的视觉语言统一；2026-09-24 用户要求填充色统一为亮绿色），
      主/指示器都用 LV_RADIUS_CIRCLE（高 14 ⇒ 半径 7，两端半圆）。 */
   s_bar_boot = lv_bar_create(s_scr_boot);
   lv_obj_remove_style_all(s_bar_boot);
@@ -81,7 +101,7 @@ void gui_boot_ui_create(void) {
   lv_obj_set_style_border_width(s_bar_boot, 1, LV_PART_MAIN);
   lv_obj_set_style_border_color(s_bar_boot, C_LINE, LV_PART_MAIN);
   lv_obj_set_style_radius(s_bar_boot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_bg_color(s_bar_boot, C_ACCENT, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(s_bar_boot, C_SENSOR_GREEN, LV_PART_INDICATOR);
   lv_obj_set_style_bg_opa(s_bar_boot, LV_OPA_COVER, LV_PART_INDICATOR);
   lv_obj_set_style_radius(s_bar_boot, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
   lv_obj_remove_flag(s_bar_boot, LV_OBJ_FLAG_SCROLLABLE);
@@ -125,25 +145,57 @@ void gui_boot_progress(uint8_t percent, const char *status) {
   if (percent > 100u) {
     percent = 100u;
   }
-  const bool pct_changed = ((int32_t)percent != s_cache_boot_pct);
-  const bool msg_changed = (status != NULL) &&
-                           (strncmp(status, s_cache_boot_msg,
-                                    sizeof(s_cache_boot_msg)) != 0);
-  if (!pct_changed && !msg_changed) {
-    return; /* 值没变就不碰 LVGL（调用方可能每 100ms 上报同一进度） */
-  }
 
+  /* 🔴 锁外**不做任何**共享状态判定 —— 判据全部搬进锁内。
+     起因（2026-09-24 修「进度条来回跳动」时实测到）：本函数被两个任务调用
+     （wifi_task 经 boot_flow_report、app_main 的引导看门狗），而节流缓存
+     s_shown_pct / s_cache_boot_msg 原先在锁外读、锁内写 ⇒ 数据竞争。
+     实测诊断日志里出现过 `69% -> 69%` 这种"旧值 == 新值却判定为已变化"的
+     撕裂读数（另一个任务在这两步之间把缓存改掉了）。 */
   if (!lvgl_port_lock(100)) {
     ESP_LOGW(TAG, "LVGL 锁超时，丢弃本次引导进度(%u%%)", (unsigned)percent);
     return;
   }
+
+  /* ── 单调守卫：进度条只前进，永不后退 ────────────────────────────────
+     本条是"进度条来回跳动"的**兜底防线**（调用方已在 boot_flow 侧统一了口径，
+     见 boot_flow.c 的 boot_push_progress()，这里是 UI 契约的最后一道）。
+     为什么必须有：进度有多个来源，任何一次比当前值更小的上报（看门狗的时间
+     下限回填、某环节重报小值、收尾钳位…）都会让条往回缩。实测到的典型是
+     引导收尾时的 `100% → 97%`（看门狗把值硬钳到 97 再推一次）。
+     ⇒ 低值只允许更新**阶段文案**，不许动进度值。 */
+  const int32_t shown =
+      ((int32_t)percent > s_shown_pct) ? (int32_t)percent : s_shown_pct;
+  const bool pct_changed = (shown != s_shown_pct);
+  const bool msg_changed = (status != NULL) &&
+                           (strncmp(status, s_cache_boot_msg,
+                                    sizeof(s_cache_boot_msg)) != 0);
+  if (!pct_changed && !msg_changed) {
+    lvgl_port_unlock();
+    return; /* 值没变就不碰 LVGL（调用方可能每 100ms 上报同一进度） */
+  }
+
   if (pct_changed) {
-    /* LV_ANIM_ON：指示器自己缓动到位，视觉上比直接跳值平滑 */
-    lv_bar_set_value(s_bar_boot, (int32_t)percent, LV_ANIM_ON);
+#if APP_BOOT_PROGRESS_TRACE
+    /* 旧值在锁内读 ⇒ 不会出现"跨任务撕裂"读数（修前 s_shown_pct 在锁外读，
+       诊断日志里出现过 `69% -> 69%` 这种"旧值==新值却判定为已变化"的行）。 */
+    ESP_LOGW(TAG, "【诊断-进度】%d%% -> %d%% src=%s", (int)s_shown_pct,
+             (int)shown, status ? status : "tick");
+#endif
+    /* 🔴 必须 LV_ANIM_OFF —— 这是"来回跳动"的第二个成因，源码级证据：
+       `lv_bar.c` 的 lv_bar_set_value_with_anim() 在"动画未完成时再次设值"
+       走的是 `anim_start = anim_end`（以上一次的**目标值**为起点），
+       而默认主题给 bar 的动画时长是 200ms（lv_theme_default.c:393），
+       远大于我们的 100ms 上报间隔 ⇒ 动画永远在半途被重置，绘制位置被
+       反复"拽回"上一次的目标值 ⇒ 每拍可见一跳。
+       关掉缓动不会让进度显得生硬：值的平滑性本来就由调用方按时间推进
+       （引导看门狗每 100ms 精确 +3%），再叠一层缓动只会引入滞后与抖动。
+       附带好处：进度条与百分比数字**严格同值**。 */
+    s_shown_pct = shown;
+    lv_bar_set_value(s_bar_boot, shown, LV_ANIM_OFF);
     char text[8];
-    snprintf(text, sizeof(text), "%u%%", (unsigned)percent);
+    snprintf(text, sizeof(text), "%d%%", (int)shown);
     lv_label_set_text(s_lbl_boot_pct, text);
-    s_cache_boot_pct = (int32_t)percent;
   }
   if (msg_changed) {
     lv_label_set_text(s_lbl_boot_msg, status);
