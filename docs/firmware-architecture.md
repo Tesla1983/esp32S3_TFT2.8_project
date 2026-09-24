@@ -1931,7 +1931,7 @@ I (1842) DIAG: errlog: 写=1 丢=0 脱敏=0 待上报=1 被覆盖=0 | head=95/16
 | broker 地址 | `203.195.211.64` | Lighthouse `describe_instances`（`lhins-h438e5tx`，ap-guangzhou，Debian 11，2C2G，RUNNING） |
 | 端口 | `1883` | `ss -tlnp` 实测 `0.0.0.0:1883`（mosquitto 2.0.11，pid 14407） |
 | 用户名 | `esp32S3` | `cut -d: -f1 /etc/mosquitto/passwd` |
-| 密码 | `<REDACTED-OLD-MQTT-PW>` | `/root/.bash_history` 第 80 行（09-22 配置时留下的 `mosquitto_passwd -c` 命令） |
+| 密码 | `main/mqtt_secret.h`（不入库，模板 mqtt_secret.h.example）| `/root/.bash_history` 第 80 行（09-22 配置时留下的 `mosquitto_passwd -c` 命令） |
 | TLS | **未启用** | 三方交叉：8883 无监听 + `certs/`&`ca_certificates/` 只有 README + conf.d 里零 TLS 指令 |
 
 **认证验证（三条独立证据链，不靠单点）**

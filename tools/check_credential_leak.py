@@ -34,6 +34,20 @@
     python tools/check_credential_leak.py --secrets-file main/password.h
     python tools/check_credential_leak.py --min-len 6      # 忽略短串（默认 4）
 
+两个来源，职责不同
+--------------------------------------------------------------------
+* `--secrets-file`（默认 `main/password.h`）：**取文件里全部字符串字面量**。
+  适合"整文件都是凭据"的头文件。
+* `--extra-secrets`（默认 `main/mqtt_secret.h`）：**只取名字像凭据的宏**
+  （PASSWORD / SECRET / TOKEN…）。适合"凭据与非密混装"的头文件 ——
+  那里的 broker URI / 用户名 / 主题前缀若也当凭据扫，会在 docs 与采集
+  日志里大面积命中，把真信号淹掉。
+
+🔴 **2026-09-24 的教训（本选项就是为它而加）**：上一批把 broker 明文密码
+当作"取证证据"写进了 `docs/firmware-architecture.md` 的表格，而当时的
+默认来源只有 `password.h` ⇒ 本脚本照样报"✅ 零命中"。
+**工具绿灯 ≠ 没有泄漏：新增一类凭据，必须同时把它加进扫描来源。**
+
 退出码：0 = 零命中；1 = 有命中（需处置）；2 = 环境 / 用法错误。
 """
 from __future__ import annotations
@@ -48,6 +62,11 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SECRETS = "main/password.h"
+# 混装型凭据文件（凭据 + 非密的 URI/用户名/主题）默认走"按宏名筛"这条路
+DEFAULT_EXTRA = "main/mqtt_secret.h"
+# 宏名里出现这些词就当凭据。宁可多扫（假阳性可人工排除），不可漏扫（假绿灯查不出来）
+SECRET_NAME = re.compile(r"(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|CREDENTIAL|PSK|PASSPHRASE)",
+                         re.I)
 
 # 扫描工作区时跳过的目录 / 后缀（只跳过"纯构建产物 + git 内部"）
 # 🔴 `.workbuddy/` 刻意**不跳过**：那里存放几十份串口采集日志，而固件启动横幅
@@ -75,6 +94,26 @@ def extract_secrets(path: Path, min_len: int) -> list[bytes]:
     out = []
     for m in re.findall(r'"([^"\n]*)"', text):
         b = m.encode("utf-8")
+        if len(b) >= min_len:
+            out.append(b)
+    return out
+
+
+def extract_secret_macros(path: Path, min_len: int) -> list[bytes]:
+    """只取「名字像凭据」的宏的字符串值。用于 `mqtt_secret.h` 这类**混装**文件。
+
+    为什么不沿用 `extract_secrets()` 的"全部字面量"：那个文件里还有
+    broker URI / 用户名 / 主题前缀，它们本来就该出现在文档与采集日志里
+    ⇒ 扫出来全是噪音，闸门会被迫常年红着，最后被人忽略。
+    """
+    if not path.exists():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    out = []
+    for name, val in re.findall(r'#define\s+(\w+)\s+"([^"\n]*)"', text):
+        if not SECRET_NAME.search(name):
+            continue
+        b = val.encode("utf-8")
         if len(b) >= min_len:
             out.append(b)
     return out
@@ -150,20 +189,35 @@ def scan_git_objects(secrets: list[bytes]) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--secrets-file", default=DEFAULT_SECRETS,
-                    help=f"凭据来源（默认 {DEFAULT_SECRETS}）")
+                    help=f"凭据来源：取其**全部**字符串字面量（默认 {DEFAULT_SECRETS}）")
+    ap.add_argument("--extra-secrets", default=DEFAULT_EXTRA,
+                    help=f"混装型凭据来源：只取名字像凭据的宏（默认 {DEFAULT_EXTRA}；"
+                         f"传空串可关闭）")
     ap.add_argument("--min-len", type=int, default=4, help="忽略短于该长度的串（默认 4）")
     ap.add_argument("--worktree", action="store_true", help="只扫工作区")
     ap.add_argument("--git-objects", action="store_true", help="只扫 git 对象库")
     args = ap.parse_args()
 
     both = not (args.worktree or args.git_objects)
-    secrets = extract_secrets(ROOT / args.secrets_file, args.min_len)
+
+    secrets_all = extract_secrets(ROOT / args.secrets_file, args.min_len)
+    extra_files = [s.strip() for s in args.extra_secrets.split(",") if s.strip()]
+    secrets_mix: list[bytes] = []
+    used_mix: list[str] = []
+    for name in extra_files:
+        got = extract_secret_macros(ROOT / name, args.min_len)
+        if got:
+            secrets_mix += got
+            used_mix.append(name)
+    # 去重（同一密码写在两个文件里时不该报两遍）
+    secrets = list(dict.fromkeys(secrets_all + secrets_mix))
 
     print("=" * 74)
     print("凭据泄漏自查（本脚本不输出任何凭据内容）")
     print("=" * 74)
-    print(f"凭据来源 : {args.secrets_file}")
-    print(f"待查条目 : {len(secrets)} 条，长度 {[len(s) for s in secrets]}")
+    print(f"全字面量来源 : {args.secrets_file}")
+    print(f"按名筛选来源 : {', '.join(used_mix) if used_mix else '（无 / 文件不存在）'}")
+    print(f"待查条目     : {len(secrets)} 条，长度 {[len(s) for s in secrets]}")
 
     bad: list[str] = []
 

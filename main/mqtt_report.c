@@ -24,6 +24,7 @@
 #include "esp_timer.h"
 #include "mqtt_client.h"
 
+#include "diag.h"
 #include "errlog.h"
 #include "mqtt_secret.h"
 #include "wifi.h"
@@ -86,6 +87,10 @@ static const char *const TAG = "MQTT";
    ══════════════════════════════════════════════════════════════════════════ */
 
 static esp_mqtt_client_handle_t s_client = NULL;
+
+/** 上报任务的句柄。唯一用途：登记到 diag 的栈水位监控（见
+ *  `mqtt_report_init()` 里 `diag_task_register()` 处的说明）。 */
+static TaskHandle_t s_task = NULL;
 
 static volatile bool s_inited = false;
 static volatile bool s_started = false;   /* client 已 start（= 已等到 WiFi） */
@@ -365,7 +370,7 @@ esp_err_t mqtt_report_init(void) {
 
   const BaseType_t task_ok = xTaskCreatePinnedToCore(
       mqtt_report_task, "mqtt_report", MQTT_REPORT_TASK_STACK, NULL,
-      MQTT_REPORT_TASK_PRIO, NULL, MQTT_REPORT_TASK_CORE);
+      MQTT_REPORT_TASK_PRIO, &s_task, MQTT_REPORT_TASK_CORE);
   if (task_ok != pdPASS) {
     /* 栈不足 ⇒ xTaskCreate 返回失败。项目里同类失败曾因返回值被丢弃而
        "任务没起来只能靠翻日志发现"，这里必须显式报出来。 */
@@ -375,6 +380,19 @@ esp_err_t mqtt_report_init(void) {
                (unsigned)MQTT_REPORT_TASK_STACK);
     return ESP_FAIL;
   }
+
+  /* 把上报任务登记进 diag 的栈水位监控。
+     为什么要登记：长跑判据之一是"栈水位全任务 > 512 B"，而本任务是本批
+     新增、栈余量**从未实测**的一个（MQTT_REPORT_TASK_STACK=4096，publish
+     链路里有组件内部的 snprintf/memcpy）。不登记则那条判据覆盖不到它 ——
+     8 h 跑完仍然不知道这个栈够不够，长跑的诊断价值就缺一块。
+     槽位充足：DIAG_MAX_TASKS=8，此前登记 4 个（wifi/sensor/usb/app_main）。
+
+     🔴 覆盖边界（如实说明，不要让"全任务"这个说法超出它的实际范围）：
+     esp-mqtt 自己创建的那个客户端任务（栈 6144，见上面 cfg 里
+     `.task.priority` 附近）**没有公开的句柄 API** ⇒ 登记不了。
+     它的栈水位只能靠组件自身日志，不在 diag 覆盖范围内。 */
+  diag_task_register(s_task, "mqtt");
 
   s_inited = true;
   ESP_LOGI(TAG, "MQTT 上报模块就绪（等 WiFi 连上后自动启动）");
