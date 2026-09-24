@@ -15,6 +15,20 @@
 
 # Log files
 *.log
+# 🔴 2026-09-24 补：只挡 `*.log` 挡不住串口采集产物 —— 历史上它们被存成 .txt
+#    （out_boot.txt / out_boot_off.txt / out_stage1.txt / benchmark_log.txt），
+#    于是被提交进 git 历史。而 **ESP-IDF 的 `wifi` 组件在 STA 连接成功时自己会打印**
+#        I (1657) wifi:connected with <SSID>, aid = 1, channel 6, ...
+#    ⇒ **私人 WiFi 名称随日志进入仓库历史**（`git log -p` 可取回，删文件无效，
+#    已用 filter-branch 重写历史清除；详见 tools/check_credential_leak.py）。
+#    经验：凭据泄漏面不是"忘记忽略 password.h"，而是**日志把凭据带出来**。
+#    以下模式扫描常见采集命名；.workbuddy/ 整目录已另有规则。
+out_*.txt
+out_boot*.txt
+out_stage1.txt
+benchmark_log.txt
+log_*.txt
+*_log.txt
 
 # Build artifacts and directories
 **/build/
@@ -76,7 +90,12 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
-wifi.h
+# 🔴 2026-09-24 修复：这里原先是**裸的 `wifi.h`**，而唯一存在的 `main/wifi.h`
+#    是纯接口头（wifi_init / wifi_is_connected / 重连状态机 API，177 行，零凭据）。
+#    真实凭据在 `main/password.h`（下面有它自己的精确规则）。
+#    裸 `wifi.h` 的后果：main.c 与 wifi.c 都 `#include "wifi.h"`，而该头文件
+#    **从未入库** ⇒ HEAD 处的树根本编不出来（与 `*docs` / `make_boot_font.py` 同类）。
+#    这里改回**不忽略**（需要忽略的是 password.h，不是 wifi.h）。
 .devcontainer/Dockerfile
 *.vscode/
 *.devcontainer/

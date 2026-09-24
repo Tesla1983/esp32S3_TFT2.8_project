@@ -47,6 +47,13 @@ sys.stdout.reconfigure(encoding="utf-8")
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIRS = ("main", "components")
 
+# 本机私有、**刻意不入库**的文件：它们不在 HEAD 是设计意图，不是缺陷。
+# 每项都必须有对应的 `.example` 模板入库，并在 README 写明准备步骤 ——
+# 这样"clone 出来编不动"就变成"照着文档做一步即可"，而不是缺文件。
+LOCAL_ONLY = {
+    "main/password.h": "凭据（模板：main/password.h.example）",
+}
+
 
 def git(*args: str) -> str:
     # 🔴 `core.quotepath=false` 必须加：否则非 ASCII 路径会被 git 输出成
@@ -142,6 +149,7 @@ def main() -> int:
     for p in sorted(present):
         by_name.setdefault(Path(p).name, []).append(p)
     checked = missing = 0
+    expected: list[str] = []
     for p in sorted(present):
         fp = ROOT / p
         try:
@@ -159,13 +167,20 @@ def main() -> int:
             checked += 1
             if not any(c in head for c in cands):
                 missing += 1
-                why = ignored(cands[0])
-                problems.append(f"{p} include 的 {target} 不在 HEAD（本工程文件：{cands[0]}）"
+                local = cands[0]
+                if local in LOCAL_ONLY:             # 设计上不入库（有 .example 模板）
+                    expected.append(f"{local}   ← {LOCAL_ONLY[local]}")
+                    continue
+                why = ignored(local)
+                problems.append(f"{p} include 的 {target} 不在 HEAD（本工程文件：{local}）"
                                 + (f"（被忽略：{why}）" if why else ""))
-    print(f"    核对了 {checked} 处本工程 include，缺失 {missing} 处")
+    print(f"    核对了 {checked} 处本工程 include，不在 HEAD 的 {missing} 处"
+          f"（其中 {len(expected)} 处属设计意图）")
     for pr in problems:
         if "include" in pr:
             print(f"    !! {pr}")
+    for e in expected:
+        print(f"    预期（需人工准备）: {e}")
 
     # ── C. PRIV_REQUIRES 点名的组件目录 ─────────────────────────────────────
     reqs = cmake_priv_requires()
@@ -213,6 +228,11 @@ def main() -> int:
         print("=" * 78)
         return 1
     print("结论：✅ HEAD 完整 —— SRCS / 组件 / 本工程头文件引用全部闭合")
+    if expected:
+        print("\n首次构建前需准备（本机私有文件，设计上不入库）：")
+        for e in expected:
+            print(f"  · {e}")
+        print("  步骤：cp main/password.h.example main/password.h  然后填入凭据")
     print("=" * 78)
     if args.list:
         print("\nHEAD 内全部文件：")
