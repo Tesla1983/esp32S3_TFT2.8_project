@@ -19,7 +19,7 @@
 >
 > | 文件 | 行数 | 职责 |
 > |---|---|---|
-> | `main.c` | 2095 | 业务编排（`app_main` / `sensor_display_task` 401 行 / `wifi_task` / `usb_serial_jtag_task`） |
+> | `main.c` | 2106 | 业务编排（`app_main` / `sensor_display_task` 401 行 / `wifi_task` / `usb_serial_jtag_task`） |
 > | `gui.c` | 1299 | 三层页面对象编排 + ② 页时钟与状态栏刷新 + 页面切换 |
 > | `gui_draw.c` / `.h` | 384 / 128 | ③ 页 ADI **自绘引擎**（只画像素、不建对象）；`DIAL_*` 几何常量与 `TILT_*` 的**唯一定义处** |
 > | `gui_boot_ui.c` / `.h` | 217 / 60 | **引导页**（自持 11 个状态对象 + `BOOT_*` 版面常量；对外 5 个接口） |
