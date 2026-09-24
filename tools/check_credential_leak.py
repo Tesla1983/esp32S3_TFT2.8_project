@@ -48,7 +48,13 @@
 默认来源只有 `password.h` ⇒ 本脚本照样报"✅ 零命中"。
 **工具绿灯 ≠ 没有泄漏：新增一类凭据，必须同时把它加进扫描来源。**
 
-退出码：0 = 零命中；1 = 有命中（需处置）；2 = 环境 / 用法错误。
+退出码：0 = 无风险命中（未被忽略的来源 + git 对象库都干净）；1 = 有风险命中（需处置）；
+        2 = 环境 / 用法错误。
+
+⚠️ **2026-09-24 判据收窄（治"总是报红"）**：工作区命中按「是否被 .gitignore 覆盖」
+分成三类 —— 凭据文件自身 / 已被忽略的本机产物 / **未被忽略**，**只有第三类**与
+git 对象命中才计入退出码。三类**全部照打**：放宽的是退出码，不是可见性
+（实测本机有 100+ 份采集日志含 SSID，旧判据下闸门常年红着 ⇒ 真命中会被淹掉）。
 """
 from __future__ import annotations
 
@@ -119,8 +125,50 @@ def extract_secret_macros(path: Path, min_len: int) -> list[bytes]:
     return out
 
 
-def scan_worktree(secrets: list[bytes]) -> list[str]:
-    hits = []
+def git_ignored(paths: list[str]) -> dict[str, str]:
+    """批量判定哪些路径**未被跟踪且被 .gitignore 覆盖**；返回 {路径: 规则来源}。
+
+    为什么需要这一步：本机有 100+ 份串口采集产物（`.workbuddy/*`、根目录 `*.log`），
+    而固件启动横幅会打印 SSID ⇒ 它们**必然命中**。若把这些与"有入库风险的真命中"
+    混为一谈，闸门就常年红着 —— 最后被人整体忽略，真命中时反而看不见。
+    **总是报红的检查器与总是报绿的一样有害。**
+
+    语义刻意取「未跟踪 && 被忽略」（**不加** `--no-index`）：已被跟踪的文件即使
+    匹配忽略规则也**不会**出现在结果里 —— 它确实会被提交，理应留在 risky 组。
+    `-v` 保留规则来源，用于审查"裸规则吞真源码"（本工程已见三例）。
+
+    🔴 **必须用 bytes 喂 stdin，不能靠 `text=True`** —— 本机实测的静默失效：
+    `text=True` 在 Windows 上把写入的 `\\n` 转成 `\\r\\n`，git 收到的路径**带 `\\r`**，
+    于是被当作"含特殊字符"加引号返回（`".workbuddy/x.txt\\r"`）⇒ 解析出的 key 与
+    传入路径**永不相等** ⇒ 分类**一路走错分支却毫无报错**（实测 103 处全被误判成
+    "未忽略"，闸门从"总是红"变成"红错地方"，比原来的问题更隐蔽）。
+    """
+    if not paths:
+        return {}
+    r = subprocess.run(("git", "-c", "core.quotepath=false", "check-ignore",
+                        "-v", "--stdin"),
+                       cwd=ROOT, input=("\n".join(paths) + "\n").encode("utf-8"),
+                       capture_output=True)
+    out = {}
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        if "\t" not in line:
+            continue
+        src, rel = line.split("\t", 1)
+        out[rel.strip().rstrip("\r").strip('"')] = src.strip()
+    return out
+
+
+def scan_worktree(secrets: list[bytes], expected: set[str]):
+    """扫工作区，把命中**按"会不会被提交 / 外发"分成三类**：
+
+      · expected —— 凭据文件自身（`password.h` / `mqtt_secret.h`），设计上就住在本机
+      · ignored  —— 被 .gitignore 覆盖的本机产物：不会入库，但**别外发**
+      · risky    —— 未被忽略 ⇒ 有真正的入库风险，**只有这一类影响退出码**
+
+    ⚠️ 分类不是"降级"：三类都会打印出来。放宽的只是退出码 —— 被忽略≠永远安全
+    （删掉忽略规则再 `git add` 就会入库），所以 `ignored` 组照样列规则来源供审查。
+    """
+    raw: list[tuple[str, int, int]] = []
     n = 0
     for p in sorted(ROOT.rglob("*")):
         if not p.is_file():
@@ -137,11 +185,20 @@ def scan_worktree(secrets: list[bytes]) -> list[str]:
                 # 反查行号（二进制安全）
                 idx = data.find(s)
                 line = data.count(b"\n", 0, idx) + 1
-                rel = p.relative_to(ROOT).as_posix()
-                hits.append(f"{rel}:{line}  [{len(s)} 字节的凭据]")
+                raw.append((p.relative_to(ROOT).as_posix(), line, len(s)))
                 break
+    ignored_map = git_ignored([r for r, _, _ in raw])
+    exp, ign, risky = [], [], []
+    for rel, line, slen in raw:
+        item = f"{rel}:{line}  [{slen} 字节的凭据]"
+        if rel in expected:
+            exp.append(item)
+        elif rel in ignored_map:
+            ign.append(f"{item}   ← 被 `{ignored_map[rel]}` 忽略（本机产物，不入库）")
+        else:
+            risky.append(item)
     print(f"    工作区扫描 {n} 个文件")
-    return hits
+    return exp, ign, risky
 
 
 def iter_all_objects():
@@ -186,6 +243,66 @@ def scan_git_objects(secrets: list[bytes]) -> list[str]:
     return out
 
 
+def selftest() -> int:
+    """故障注入自检：证明「真有命中时它真的会红」，而不是恒绿灯。
+
+    为什么必须有：**总是报绿的检查器比没有检查器更危险**（假阴性 = 漏报真泄漏却
+    给出安心感）。本工程同类工具 `tools/soak_check.py` 已内置 `--selftest`，此处对齐。
+
+    做法：把一个**含凭据的临时文件**写进**未被忽略**的位置（`tools/`），跑一次
+    "只扫工作区"，断言它出现在 risky 组里；再删除，断言不再出现。
+
+    🔴 **注入值必须取自工具自己的提取结果**，不能手写、也不能按长度猜 ——
+       实测踩过：按"最长字面量"猜的值根本不是待查条目（`password.h` 里还有注释中的
+       字符串），自检因此**假通过**。"用判据真正会查的东西做对照"是这里的硬要求。
+
+    ⚠️ 会短暂在 `tools/` 下创建一个含凭据的文件；用 try/finally 保证删除。
+    """
+    secrets = list(dict.fromkeys(
+        extract_secrets(ROOT / DEFAULT_SECRETS, 4)
+        + extract_secret_macros(ROOT / DEFAULT_EXTRA, 4)))
+    expected = {DEFAULT_SECRETS, DEFAULT_EXTRA}
+
+    # 🔴 探测路径必须先**自证未被忽略**，否则自检会失效 —— 实测踩过：最初用
+    #    `tools/__leak_probe__.tmp`，而 `.gitignore:14` 正好有 `*.tmp` ⇒ 它落进
+    #    "已忽略"组，自检报 ❌ 却把原因指向别处（注入后 risky 仍为 0）。
+    #    **自检工具本身也要防"用了不该用的东西"**，故这里逐个候选验证。
+    probe_rel = None
+    for name in ("tools/__leak_probe__.txt", "tools/__leak_probe__",
+                 "tools/leak_probe_selftest"):
+        if name not in git_ignored([name]):
+            probe_rel = name
+            break
+    if probe_rel is None:
+        print("❌ 找不到未被 .gitignore 忽略的探测路径 ⇒ 自检无效（无法证明它会红）")
+        return 1
+    probe = ROOT / probe_rel
+
+    print("=" * 74)
+    print("自检：注入一个「未被忽略」的含凭据文件，核对工具会报错（防恒绿灯）")
+    print("=" * 74)
+    ok = True
+    try:
+        print(f"  探测路径：{probe_rel}（已确认未被 .gitignore 忽略）")
+        probe.write_bytes(b"selftest-probe: " + secrets[0] + b"\n")
+        exp, ign, risky = scan_worktree(secrets, expected)
+        hit = [x for x in risky if "leak_probe" in x]
+        print(f"  注入后：设计预期 {len(exp)} / 已忽略 {len(ign)} / 未忽略 {len(risky)}")
+        print(f"  {'✅' if hit else '❌'} 探测文件落入「未忽略」组"
+              f"（exit code 因此会是 1）")
+        ok &= bool(hit)
+    finally:
+        probe.unlink(missing_ok=True)
+    exp, ign, risky = scan_worktree(secrets, expected)
+    leftover = [x for x in exp + ign + risky if "leak_probe" in x]
+    print(f"  {'✅' if not leftover else '❌'} 清理后探测文件不再出现在任何分组里")
+    print(f"  {'✅' if not risky else '❌'} 当前未忽略命中数 = {len(risky)}（应为 0）")
+    ok &= not leftover and not risky
+    print(f"\n自检结论：{'✅ 通过 —— 有真命中时会红，且无残留' if ok else '❌ 未通过'}")
+    print("=" * 74)
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--secrets-file", default=DEFAULT_SECRETS,
@@ -196,7 +313,12 @@ def main() -> int:
     ap.add_argument("--min-len", type=int, default=4, help="忽略短于该长度的串（默认 4）")
     ap.add_argument("--worktree", action="store_true", help="只扫工作区")
     ap.add_argument("--git-objects", action="store_true", help="只扫 git 对象库")
+    ap.add_argument("--selftest", action="store_true",
+                    help="故障注入自检：验证「有真命中时会红」且探测文件无残留")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     both = not (args.worktree or args.git_objects)
 
@@ -211,6 +333,10 @@ def main() -> int:
             used_mix.append(name)
     # 去重（同一密码写在两个文件里时不该报两遍）
     secrets = list(dict.fromkeys(secrets_all + secrets_mix))
+    # 凭据文件自身出现在"工作区命中"里属设计预期（它们被 .gitignore 精确忽略，
+    # 且必须留在本机才能构建）⇒ 单列一类，不参与"风险"判断
+    expected = {args.secrets_file.replace("\\", "/")}
+    expected |= {n.replace("\\", "/") for n in extra_files}
 
     print("=" * 74)
     print("凭据泄漏自查（本脚本不输出任何凭据内容）")
@@ -220,14 +346,25 @@ def main() -> int:
     print(f"待查条目     : {len(secrets)} 条，长度 {[len(s) for s in secrets]}")
 
     bad: list[str] = []
+    n_ignored = 0
 
     if both or args.worktree:
         print("\n[1] 工作区（含被 .gitignore 忽略的文件）")
-        h = scan_worktree(secrets)
-        print("    命中：" + ("（零命中）" if not h else ""))
-        for x in h:
-            print(f"      · {x}")
-        bad += h
+        exp, ign, risky = scan_worktree(secrets, expected)
+        n_ignored = len(ign)
+        print(f"    · 设计预期（凭据文件自身）：{len(exp)} 处")
+        for x in exp:
+            print(f"        {x}")
+        print(f"    · 已被 .gitignore 忽略（本机产物，不入库）：{len(ign)} 处 ⚠️ 请勿外发")
+        for x in ign[:6]:
+            print(f"        {x}")
+        if len(ign) > 6:
+            print(f"        …另有 {len(ign) - 6} 处同类，已省略"
+                  f"（全部被忽略 ⇒ 不影响入库判据）")
+        print(f"    · 🔴 未被忽略且命中（= 有入库 / 外发风险）：{len(risky)} 处")
+        for x in risky:
+            print(f"        {x}")
+        bad += risky
 
     if both or args.git_objects:
         print("\n[2] git 对象库（--batch-all-objects：可达 + 不可达全覆盖）")
@@ -247,10 +384,13 @@ def main() -> int:
         print()
     if bad:
         print(f"结论：❌ {len(bad)} 处命中 —— 需要处置")
-        print("  提示：工作区命中 ⇒ 别提交、别外发；git 对象命中 ⇒ 需重写历史")
+        print("  提示：未被忽略的工作区命中 ⇒ 别提交、别外发；git 对象命中 ⇒ 需重写历史")
         print("=" * 74)
         return 1
-    print("结论：✅ 零命中")
+    print("结论：✅ 零风险命中（未被忽略的来源 + git 对象库都干净）")
+    if n_ignored:
+        print(f"  ⚠️ 另有 {n_ignored} 处命中落在 .gitignore 覆盖范围内（本机采集产物）"
+              f"⇒ 不影响入库判据，但**不要外发这些文件**")
     print("=" * 74)
     return 0
 

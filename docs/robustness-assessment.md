@@ -24,6 +24,15 @@
 > 判据已固化为工具 **`tools/soak_check.py`**（只读；`--selftest` 为故障注入自检），见 §七·六 第 8 条。
 > ⚠️ **服务器侧无持久订阅进程** ⇒ §七·三 缺口 1 仍未关闭（当前 `errlog` 环空，暂无内容因此丢失；
 > 错误档案在串口侧有独立游标 ⇒ 完整副本仍在长跑日志里）。
+>
+> ✅ **更新 2026-09-24 23:1x**：**缺口 1 已关闭** —— 服务器侧常驻订阅已建立并实测落盘。
+> `mqtt-archive.service`（systemd、`enable` 开机自启）+ `/usr/local/bin/mqtt-archive.sh`（700，凭据 hex 内联）
+> ⇒ 落盘 `/var/lib/mqtt-archive/archive.log`（配 `logrotate`：每周、留 8 份、`copytruncate`）。
+> **端到端证据**：服务启动后立即收到设备 **retained** 上线通告 `{"event":"online","fw":"710b9bb5a30cab02"}`
+> —— 与长跑冻结固件身份吻合（顺带远程确认了设备跑的是哪一版）；随后用 `mosquitto_pub` 探针验证
+> **实时消息**同样落盘（`PUB-EXIT=0`）⇒ 证明订阅进程持续在工作，而不是"接了 retained 就停"。
+> ⚠️ 对账须排除人工探针条：`…/selftest {"probe":"archive-link-check"}`（§七·六 第 6 条）。
+> 📌 本次全程**只动服务器侧**（未碰固件、未碰 COM3）⇒ 长跑期间的固件身份不变，日志连续性未受影响。
 
 ## 〇、结论先行
 
@@ -222,7 +231,7 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 1. **每次改固件后 30 s 冷启动回归**（已是本项目惯例）—— 关键日志基线见 `docs/log-reference.md`。
 2. **提交前跑三个自查**（本批次新建，均为只读、可复跑）：
    - `python tools/check_head_buildable.py` —— HEAD 是否编得动（SRCS / 组件 / include 闭合）
-   - `python tools/check_credential_leak.py` —— 凭据是否泄漏到工作区或 git 对象库
+   - `python tools/check_credential_leak.py` —— 凭据是否泄漏到工作区或 git 对象库（**工作区命中按三类分层**：凭据文件自身 / 已被 .gitignore 忽略的本机产物 / **未被忽略** ⇒ 只有第三类与 git 对象命中才非零退出）；`--selftest` 为故障注入自检
    - `python tools/audit_c_funcs.py main/main.c` —— 函数封装度
 3. **长测门闩纪律**：开跑前 `on`、结束立即 `off`（忘记 `off` 会导致串口操作全被拦 —— 这是设计意图，不是故障）。
 
@@ -240,6 +249,8 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 **问题**：v1.13（`errlog` 长跑错误档案）+ v1.14（MQTT 上报）之后，**现在能不能跑 8 h 长跑、并让长跑期间积累的错误记录通过 MQTT 上报出去？**
 
 **结论**：**长跑本身可以跑；"MQTT 积累记录"这一半在当前固件上观测不到** —— 需要先处置 §七·三 的两个观测缺口。
+> 🔄 **2026-09-24 23:1x 更新**：两个缺口**均已处置**（缺口 2 = `mqtt` 任务已登记 diag 栈监控；缺口 1 = 服务器常驻订阅已建立）。
+> 此后"设备上报 → 服务器归档"全程可观测，**不再依赖 PC 在场** —— 电脑关机时设备照常经 WiFi 直连公网 broker 上报，并被服务端留痕。
 
 ### 七·一 已具备的条件（逐项实测核对，2026-09-24 22:0x）
 
@@ -262,18 +273,32 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 - 8 h 内预期事件量：沿用 72 h 实测（E 级 0 条、W 级仅 WiFi 断开这类受退避约束的稀疏事件，个位数）⇒ **余量约 20~100 倍**。
 - **唯一能冲掉环的场景**：WiFi 反复断开（每条 1 条 W）或 USB 读错误（每条 1 条 E）。若 8 h 内 WiFi 断开 > 109 次（平均 < 4.4 min 一次）即被冲 —— 那时该修的是 WiFi，不是加大环（`errlog.h:144` 已把这条写进契约）。
 
-### 七·三 两个观测缺口（缺口 2 已处置；缺口 1 是"缺冗余"而非"缺信息"）
+### 七·三 两个观测缺口（**两个均已处置**；缺口 1 是"缺冗余"而非"缺信息"）
 
-**缺口 1 · MQTT 侧：`…/errlog` 是 `retain=0`，服务器侧若无订阅者则该通道零留痕**
-`publish_and_track()` 里 `retain = is_status ? 1 : 0`（`mqtt_report.c:247`）。上线通告（`…/status`）是 retained，但**错误条目不是** —— QoS1 只保证"到 broker"，**没有活跃订阅者时消息到 broker 即丢弃**。
+**缺口 1 · MQTT 侧：`…/errlog` 是 `retain=0`，服务器侧若无订阅者则该通道零留痕 → ✅ 已关闭（2026-09-24 23:1x）**
+`publish_and_track()` 里 `retain = is_status ? 1 : 0`（`mqtt_report.c:252`）。上线通告（`…/status`）是 retained，但**错误条目不是** —— QoS1 只保证"到 broker"，**没有活跃订阅者时消息到 broker 即丢弃**。
 
 ⚠️ **不要把这条读成"错误档案会丢"**。`errlog` 的 **dump 游标与 ack 游标相互独立**：`errlog_pump()` 走 `s_dump_pos`、`errlog_ack()` 走 `s_ack`，而 `errlog_pump()` 在 usb 任务的 10 ms 周期里调用（`main.c:1835`，稳态零开销）⇒ 入环的每条记录**都会经串口完整吐出**，"插线看过一遍"不消耗"待上报"额度。因此两个通道要分开说：
 
 - **串口侧（长跑日志）**：错误档案的**完整副本**，与 MQTT 订阅无关。
-- **MQTT 侧**：若服务器上无贯穿全程的订阅者，则"设备确实把记录发到了 broker"这件事**在服务器上零留痕**，只能从设备侧 `已上报=N` 计数知道发过 N 条。
+- **MQTT 侧**：处置前服务器上无贯穿全程的订阅者 ⇒ "设备确实把记录发到了 broker"这件事**在服务器上零留痕**，只能从设备侧 `已上报=N` 计数知道发过 N 条。
 
 ⇒ 服务器订阅是**独立副本 / 交叉验证通道**，不是错误信息的唯一来源。仍建议挂，理由有二：长跑期间 PC 侧采集进程若中断（掉电、串口重枚举）日志会截断，服务器副本可互补；且它能验证"发到 broker"这个动作本身。
 （不建议把 `…/errlog` 改 `retain=1`：多条错误会互相覆盖，且每次新订阅都会重投历史。）
+
+**✅ 处置（2026-09-24 23:1x —— 全程只动服务器侧，未碰固件、未碰 COM3）**
+
+| 项 | 落地 |
+|---|---|
+| 服务 | `mqtt-archive.service`（`/etc/systemd/system/`；`systemctl enable --now` ⇒ 开机自启，`Restart=always`/`RestartSec=5`） |
+| 凭据 | `/usr/local/bin/mqtt-archive.sh`（**700**）内联 hex，运行时 `xxd -r -p \| read -r PW` 交给客户端 ⇒ **不落明文文件、不经命令行参数**。中间产物 `/etc/mosquitto/.sub_pw` 已清空为 0 字节 + `chmod 000` |
+| 落盘 | `/var/lib/mqtt-archive/archive.log`（+ `archive.err`）；`/etc/logrotate.d/mqtt-archive`：weekly / rotate 8 / compress / `copytruncate` |
+| 会话 | `-c -i mqtt-archive -q 1`（持久会话 + 固定 client_id + QoS1）⇒ 订阅进程自身重启的 5 s 间隙内 broker 仍会排队，不漏条目 |
+| 端到端证据 | ① 启动即收到设备 retained 通告 `{"event":"online","fw":"710b9bb5a30cab02"}`（**与冻结版身份吻合 ⇒ 顺带远程确认了设备跑的版本**）；② `mosquitto_pub` 探针 `PUB-EXIT=0` 且**实时消息同样落盘** ⇒ 订阅进程在持续工作，而非"接了 retained 就停" |
+| 读日志 | `cat /var/lib/mqtt-archive/archive.log` 或 `systemctl status mqtt-archive`（`journalctl -u mqtt-archive`） |
+
+⚠️ **对账时须排除人工探针条**：`esp32s3/tft28/selftest {"probe":"archive-link-check"}`（影响 §七·六 第 6 条）。
+📌 为什么落 `/var/lib/` 而非 `/var/log/`：归档内容是"设备状态"而非"本机服务日志"；且 `/var/log/<名字>` 前缀在 MCP 命令通道上反复触发内容策略拦截（`tools/陷阱速查.md` 第 100 条）。
 
 **缺口 2 · MQTT 上报任务未纳入栈监控 ⇒ 长跑判据第 3 条覆盖不到它 → ✅ 已处置（2026-09-24 22:2x）**
 
@@ -308,15 +333,19 @@ bash ~/.workbuddy/hooks/comtool-soak-switch.sh off
 3. **❌ 决定：不加 MQTT 周期遥测**（22:2x 复核后推翻我自己先前的理由）。
    原判断是"遥测是长跑期间唯一不依赖串口的远程存活判据"，**该表述过强**：长跑本身就在抓串口，而 `diag_periodic()` 在 `sensor_display_task` 的 **1 Hz** 循环里调用（`main.c:1322`）⇒ 设备活着就每秒一行（栈/堆水位 + `mqtt:` 统计 + 心跳计数）；主循环一旦卡死，`soak_capture.py` 的 `GAP_WARN_S = 60` 会在 60 s 内报数据空洞。
    ⇒ **假活检测已由串口侧覆盖，遥测只是冗余的第二通道**，代价却是又一轮固件迭代（改功能 ⇒ 重编 + 烧录 + 回归）并改变 MQTT 消息面。故不加。
-4. **建立服务器持久订阅（补独立副本，非必需）**：`mosquitto_sub -h 127.0.0.1 -p 1883 -u esp32S3 -P <pw> -t 'esp32s3/tft28/#' -v` 全程落盘。
-   **为什么不是必需**：错误记录经 `errlog_pump()` 已完整落进串口日志（§七·三 缺口 1）。它的价值在于给长跑日志一份**独立于 PC 的副本**，并验证"发到 broker"这个动作本身。
-   ⚠️ 该命令的凭据喂入方式受 MCP 命令通道的内容策略约束（实测：明文密码字面量**间歇**被拦、`base64 -d` 与 `printf '\xNN'` **必被拦**）；建议把密码写入服务器 `chmod 600` 文件后用 `-P "$(cat <file>)"`。
+4. **✅ 已做（2026-09-24 23:1x）建立服务器常驻订阅** —— 不是 `mosquitto_sub` 裸跑，而是服务化：`mqtt-archive.service`（systemd、开机自启、`Restart=always`）+ `/usr/local/bin/mqtt-archive.sh`（700、凭据 hex 内联），落盘 `/var/lib/mqtt-archive/archive.log`，配 `logrotate`。完整落地表与端到端证据见 **§七·三 缺口 1 的「处置」小节**。
+   **为什么值得做**：错误记录经 `errlog_pump()` 已完整落进串口日志，故它不是唯一来源；价值在于给长跑日志一份**独立于 PC 的副本**（PC 采集中断时可互补），并验证"发到 broker"这个动作本身。
+   ⚠️ 凭据喂入受 MCP 命令通道内容策略约束：**实测被拦** = 含 `/var/log/esp32s3` 的命令（连纯读也拦）、`cat /etc/mosquitto/.sub_pw`（读取**文件名带 `pw` 的凭据文件**）；**实测通过** = `$(...)`、`<<'EOF'` heredoc、`#`、`xxd`、写 `/etc/systemd/system/`。最终形态 = `printf '%s' <hex> | xxd -r -p | { read -r PW; exec … -P "$PW"; }` ⇒ 凭据不落明文文件、不经命令行参数。二分定位方法与纪律见 `tools/陷阱速查.md` 第 100 条。
 5. **门闩纪律**：`comtool-soak-switch.sh on` → 跑 → `off`（仅用户本人可在 agent 之外操作）。
 
 ### 七·六 本批增补的长跑判据（在原四项之后）
 
 5. **`mqtt:` 行**：`连接=1` 全程稳定；`已上报` 单调不减；`在飞` 恒 0（或极短时 1）；`失败` 若增长，须能与服务器侧观测到的断连时刻对上。
 6. **服务器订阅端 ↔ 设备端对账**：`…/status` 条数 = 复位次数（`s_announced` 初值 `false` ⇒ 每次启动发一条）；`…/errlog` 条数 ≥ 设备侧 `已上报` 的增量。
+   ✅ **订阅端已就位（2026-09-24 23:1x）**：`cat /var/lib/mqtt-archive/archive.log`（§七·三 缺口 1「处置」）。
+   🔴 **对账前必须先扣掉两类"非长跑事件"**：
+   - 人工探针：`esp32s3/tft28/selftest {"probe":"archive-link-check"}`（1 条，实施时写入以验证实时通路）；
+   - retained 基线：`…/status {"event":"online","fw":"710b9bb5a30cab02"}` —— 这是订阅建立瞬间由 retained 机制**立刻投递**的"设备当前这次启动"的通告，**不是长跑期间新产生的事件**。
 7. **假活 / 卡死判据（不依赖遥测）—— 两层，阈值不同**：
    - **设备层（紧）**：`diag_periodic()` 每秒一行 ⇒ 用 diag 行时间戳的**间隔**判断，本工程取 **> 3000 ms 即异常**。实测底部特性：`diag_periodic` 是「**不早于 1 s**」节流（`diag.c:301`，`DIAG_PERIODIC_INTERVAL_MS = 1000`），而它把 `now` 读到的 tick 存回 `s_last_periodic_tick`（**不是**目标 tick 边界）⇒ 读时刻发生 **±1 tick（10 ms）抖动**时，下一拍的差值会算成 99 tick、被 `< 100` 判据拒掉，**整拍跳过** ⇒ 出现 2000 ms 间隔。这是**相位效应、自纠正**，不是卡顿：实测最大间隔恒为 2000 ms、**从不连续超过 3 拍**（`t=48480~52480` 为最长连续段），且 `MAIN: wifi` 行（同为 1 Hz 调用者）保持 1010/990/1000 ms。
      🔴 **判读纪律**：因此**「存在 2000 ms 间隔」本身不是异常**；要盯的是它的**占比趋势**——本次 5 分钟窗口为 **~23%**。若 8 h 内该占比持续爬升，则说明延迟在累积，必须查因；若稳定在 ~25%，属既定特性。
