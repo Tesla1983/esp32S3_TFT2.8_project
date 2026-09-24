@@ -22,6 +22,12 @@ static char s_ip_string[16];
 
 static bool s_connected = false;
 
+/* 成功拿到 IP 的次数（单调递增，成功与否都不清零）。
+   外部用它做**边沿检测**："数值变了 ⇒ 刚重新连上" —— 用于 WiFi 恢复后立刻
+   补一次 NTP 校时（见 main.c 稳态循环）。不用 wifi_is_connected() 的布尔值，
+   是因为布尔无法区分"一直连着"与"断了又连上"。 */
+static volatile uint32_t s_connect_gen = 0;
+
 static esp_event_handler_instance_t wifi_instance;
 static esp_event_handler_instance_t ip_instance;
 
@@ -125,6 +131,8 @@ const char *wifi_state_name(wifi_state_t state) {
 }
 
 uint32_t wifi_get_retry_count(void) { return s_retry_total; }
+
+uint32_t wifi_get_connect_generation(void) { return s_connect_gen; }
 
 uint32_t wifi_get_fail_streak(void) { return s_fail_streak; }
 
@@ -255,6 +263,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     s_retry_total = 0;
     s_deadline_us = 0;
     wifi_set_state(WIFI_STATE_CONNECTED);
+    s_connect_gen++; /* 连接代次 +1：外部据此判断"刚重新连上" */
 
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
   }
@@ -266,8 +275,17 @@ esp_err_t wifi_init(const char *ssid, const char *password,
 
   if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
       ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    ESP_ERROR_CHECK(nvs_flash_erase());
-    ESP_ERROR_CHECK(nvs_flash_init());
+    /* 🔴 此处**刻意不调 nvs_flash_erase()**。
+       nvs_flash_erase() 是**分区级**擦除，会连同本工程 NVS 里 `gyrocal`
+       命名空间（components/gyro_tempcal 的陀螺温漂标定模型）一起抹掉 ——
+       那份模型是现场实测攒出来的，代码里没有备份、擦掉无法恢复。
+       代价不对称：WiFi 凭据来自编译期常量（main/password.h），**不依赖 NVS**
+       ⇒ "不擦"的代价只是本次开机 NVS 不可用（gyro_tempcal 已有 nvs_open
+       失败容错，会退化成"无历史模型"继续跑）；而"擦"的代价是几千次上电
+       才攒出来的一份标定。触发条件（无空闲页 / 版本不匹配）罕见，后果不等价。 */
+    ESP_LOGE(TAG, "NVS 初始化失败(%s)：本工程不擦 NVS 分区（会丢 gyrocal 标定），"
+                  "本次运行 NVS 不可用",
+             esp_err_to_name(ret));
   }
 
   s_wifi_event_group = xEventGroupCreate();

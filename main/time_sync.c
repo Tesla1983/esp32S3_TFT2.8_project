@@ -25,11 +25,17 @@ static const char *TAG = "TIME";
 
 static bool s_started;
 static bool s_synced;
+/* 本次启动内是否收到过 SNTP 响应。与 s_synced 的区别见 time_sync.h：
+   s_synced 会被"时间已可用"的路径置真（复位后 RTC 保留值即可满足），
+   而本变量**只**由 SNTP 回调置真 ⇒ 是"本次真的联网取过时"的唯一判据。
+   由 lwIP 线程写、由 wifi_task 读 ⇒ volatile；单字节写在目标平台是原子的。 */
+static volatile bool s_net_synced;
 
 /** SNTP 同步通知回调（首次同步 + 每 CONFIG_LWIP_SNTP_UPDATE_DELAY 的自动重同步都会触发）
     注意：回调在 lwIP 线程上下文运行，只做标记 + 一条日志，不要阻塞。 */
 static void time_sync_notify_cb(struct timeval *tv) {
   s_synced = true;
+  s_net_synced = true; /* 「本次启动真的联网取过时」的唯一置位点 */
   if (tv == NULL) {
     ESP_LOGI(TAG, "时间同步成功（北京时间已生效）");
     return;
@@ -101,6 +107,69 @@ esp_err_t time_sync_wait(uint32_t timeout_ms) {
 
 bool time_sync_valid(void) {
   return s_synced || (time(NULL) >= TIME_SYNC_MIN_VALID_EPOCH);
+}
+
+bool time_sync_synced_this_boot(void) { return s_net_synced; }
+
+esp_err_t time_sync_wait_net_sync(uint32_t timeout_ms, uint32_t slice_ms,
+                                  void (*feed_cb)(void)) {
+  if (s_net_synced) {
+    return ESP_OK; /* 本次已经与网络校过时 */
+  }
+  if (!s_started) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (timeout_ms > TIME_SYNC_WAIT_MAX_MS) {
+    timeout_ms = TIME_SYNC_WAIT_MAX_MS;
+  }
+  if (slice_ms == 0u) {
+    slice_ms = 500u;
+  }
+
+  /* 与 time_sync_wait_feeding() 结构相同，只有判据不同：
+     这里等的是 s_net_synced（SNTP 回调置位），而不是 time_sync_valid()
+     （复位后因 RTC 保留而恒真 ⇒ 会立刻返回，等不到网络）。 */
+  uint32_t waited = 0;
+  while (waited < timeout_ms) {
+    if (feed_cb != NULL) {
+      feed_cb(); /* 先喂再等：保证进入本函数到第一次喂狗之间无额外延迟 */
+    }
+    const uint32_t step = (timeout_ms - waited < slice_ms)
+                              ? (timeout_ms - waited)
+                              : slice_ms;
+    vTaskDelay(pdMS_TO_TICKS(step));
+    waited += step;
+
+    if (s_net_synced) {
+      return ESP_OK;
+    }
+  }
+  return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t time_sync_restart(void) {
+  if (!s_started) {
+    return time_sync_start(); /* 还没启动过 ⇒ 走正常启动路径 */
+  }
+
+  /* 1) 复位「本次已网络校时」标记。
+        WiFi 重连后 IP / DNS / 链路都可能变了，上次校时的结论不再代表当前
+        链路；开机补授时路径上该标记本来就是 false，复位无副作用。
+        **只动这一个标记**：s_synced 与系统时间都不碰 ⇒ time_sync_valid()
+        不受影响，屏上时间照常走，不会闪回 --:--。 */
+  s_net_synced = false;
+
+  /* 2) 官方 restart 语义：esp_netif_sntp_start() = sntp_stop() + sntp_init()，
+        lwIP 的 sntp_init() 会立即发出第一个请求（本工程已关 SNTP_STARTUP_DELAY）。
+        否则要等 lwIP 成功后的下一次周期轮询 = CONFIG_LWIP_SNTP_UPDATE_DELAY
+        （本工程 3600000 ms = 1 小时）。 */
+  const esp_err_t ret = esp_netif_sntp_start();
+  if (ret != ESP_OK) {
+    ESP_LOGW(TAG, "重新发起 NTP 校时失败: %s", esp_err_to_name(ret));
+    return ret;
+  }
+  ESP_LOGI(TAG, "已重新发起一次 NTP 校时");
+  return ESP_OK;
 }
 
 /* ── 分片等待（供已订阅 TWDT 的任务使用）──

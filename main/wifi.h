@@ -142,6 +142,22 @@ const char *wifi_state_name(wifi_state_t state);
 uint32_t wifi_get_retry_count(void);
 
 /**
+ * @brief 成功拿到 IP 的**代次**（单调递增，永不清零）
+ *
+ * 用途：给外部做"刚重新连上"的**边沿检测** —— 数值发生变化即代表本次
+ * 拿到了一份新的 IP。`wifi_is_connected()` 的布尔值做不到这件事：它无法
+ * 区分"一直连着"与"断过一次又连上"。
+ *
+ * 本工程用它触发"WiFi 恢复后立即补一次 NTP 校时"（见 main.c 稳态循环）：
+ * 断线超过 1 小时再重连时，lwIP 的下一次周期轮询还要等
+ * CONFIG_LWIP_SNTP_UPDATE_DELAY（默认 1 小时）才来，而重连本身意味着
+ * IP / DNS / 链路都可能变了，值得马上重新校一次。
+ *
+ * 读到的是**无锁快照**（32 位对齐写的原子性足够，语义上允许读到上一拍的值）。
+ */
+uint32_t wifi_get_connect_generation(void);
+
+/**
  * @brief 当前连续失败次数（驱动指数退避；成功一次即归零）
  */
 uint32_t wifi_get_fail_streak(void);

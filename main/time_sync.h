@@ -45,16 +45,106 @@ esp_err_t time_sync_wait(uint32_t timeout_ms);
  * 本函数改为轮询 time_sync_valid()，每片只等 slice_ms（建议 ≤ 500ms，
  * 相对 5s 超时留 ≥10 倍余量），片间喂狗。
  *
+ * 🔴 判据是 time_sync_valid()（= "时间**能不能拿来显示**"），不是"本次是否
+ *    真的联网取过时"。因为 RTC 计时器跨**复位**保留（见 time_sync_valid 的
+ *    说明），复位后本函数常常在 10ms 内就返回 —— 这是**刻意的**：启动不该
+ *    为了等 NTP 而拖慢。需要"确实等到一次网络校时"的调用方请用
+ *    time_sync_wait_net_sync()。
+ *
  * @param timeout_ms 总超时（封顶 TIME_SYNC_WAIT_MAX_MS）
  * @param slice_ms   单片等待时长；≤0 时按 500ms 处理
  * @param feed_cb    每片调用一次的喂狗回调（可为 NULL，表示不喂）
- * @return ESP_OK 已同步；ESP_TIMEOUT 超时；ESP_ERR_INVALID_STATE 尚未 start
+ * @return ESP_OK 时间可用；ESP_TIMEOUT 超时；ESP_ERR_INVALID_STATE 尚未 start
  */
 esp_err_t time_sync_wait_feeding(uint32_t timeout_ms, uint32_t slice_ms,
                                  void (*feed_cb)(void));
 
-/** @return true = 系统时间已是真实时间（可放心显示；false 时显示 --:--） */
+/**
+ * @return true = 系统时间已是真实时间（可放心显示；false 时显示 --:--）
+ *
+ * ⚠️ 语义边界（本项目踩过）：本函数回答的是"**时间能不能拿来显示**"，而
+ *    **不是**"本次启动是否与网络校过时"。RTC 计时器跨芯片复位保留
+ *    （官方 System Time 文档：RTC timer "can also persist time keeping
+ *    across any resets, with the exception of power-on resets"），且本工程
+ *    CONFIG_ESP_TIME_FUNCS_USE_RTC_TIMER=y ⇒ 时间基准写在 RTC_STORE 寄存器
+ *    ⇒ 复位后 time() 直接是上次的墙上时间 ⇒ 本函数**恒为真**。
+ *
+ *    凡需要"本次真的联网取过时"的判据（引导结论行、HB_WIFI_LINK 心跳关口），
+ *    必须用 time_sync_synced_this_boot()，否则会得到假绿灯。
+ */
 bool time_sync_valid(void);
+
+/**
+ * @brief 本次启动是否**真的**与网络校过时（收到过 SNTP 响应）
+ *
+ * 与 time_sync_valid() 的分工（🔴 两者不可互相替代）：
+ *   · time_sync_valid()            —— "时间能不能显示"（含 RTC 跨复位保留值）
+ *   · time_sync_synced_this_boot() —— "本次启动是否真的联网取过时"
+ *
+ * 为什么必须分开：复位后 time_sync_valid() 恒为真。若拿它当"已网络校时"用，
+ * 会在 NTP **实际不可达**时打出"同步完成"的假绿灯，并让 L3 心跳关口
+ * （HB_WIFI_LINK）彻底失去意义 —— 那就是本项目最警惕的"假活"：屏上时间在
+ * 慢慢漂（RTC 时钟源是内部 RC 振荡器，官方明确说会随温度漂移），而看门狗
+ * 认为一切正常。
+ *
+ * WiFi 重连（重新拿到 IP）后本标记会被 time_sync_restart() 复位：IP / DNS /
+ * 链路都可能变了，上一次校时的结论不再能代表当前链路。调用点只有一处
+ * （`main.c` 稳态循环里的"连接代次"边沿检测），见 time_sync_restart() 的说明。
+ */
+bool time_sync_synced_this_boot(void);
+
+/**
+ * @brief 等"本次启动已与网络校时"完成（分片等待 + 片间喂狗）
+ *
+ * 与 time_sync_wait_feeding() 的区别只有一处，但很关键：后者只要"时间可用"
+ * 就立刻返回（复位后 10ms 即返回，**不等网络**）；本函数必须真的等到
+ * SNTP 响应（time_sync_synced_this_boot() 变真），等到超时为止。
+ *
+ * 适用场景：确实想要一次网络同步的路径 —— 引导期冷启动取时、开机补授时、
+ * WiFi 重连后重新校时。**不要**用在需要快速启动的地方。
+ *
+ * @param timeout_ms 总超时（封顶 TIME_SYNC_WAIT_MAX_MS）
+ * @param slice_ms   单片等待时长；0 时按 500ms 处理
+ * @param feed_cb    每片调用一次的喂狗回调（可为 NULL）
+ * @return ESP_OK 本次已与网络校时；ESP_ERR_TIMEOUT 超时（时间仍可用，只是
+ *         来自 RTC 保留值或尚未取到）；ESP_ERR_INVALID_STATE 尚未 start
+ */
+esp_err_t time_sync_wait_net_sync(uint32_t timeout_ms, uint32_t slice_ms,
+                                  void (*feed_cb)(void));
+
+/**
+ * @brief 重新发起一次 NTP 校时：复位"本次已校时"标记 + 立即重发一次请求
+ *
+ * 做两件事：
+ *   1) 复位"本次已网络校时"标记（**只动这个标记**，不动 s_synced/系统时间
+ *      ⇒ time_sync_valid() 不受影响，屏上时间照常显示，不会闪回 --:--）；
+ *   2) 按**官方 restart 语义**立即重发请求：esp_netif_sntp_start()，其头文件
+ *      写明 "Start SNTP service ... or restart it if already started"，内部
+ *      是 sntp_stop() + sntp_init()，而 lwIP 的 sntp_init() 会立刻发出第一个
+ *      请求（本工程已关 SNTP_STARTUP_DELAY，无随机等待）。
+ *
+ * 为什么必须用本函数而不是再调一次 time_sync_start()：后者是**幂等**的
+ * （`if (s_started) return ESP_OK;`），第二次调用什么也不做。
+ *
+ * 唯一调用场景：**WiFi 断线重连拿到新 IP 之后** —— IP / DNS / 链路都可能变了；
+ * 而且 lwIP 在**成功**收到响应后，下一次轮询要等 CONFIG_LWIP_SNTP_UPDATE_DELAY
+ * （本工程 3600000 ms，即 1 小时）⇒ 断线超过 1 小时再重连，时间最长要 1 小时
+ * 才被校正。
+ *
+ * 🔴 **不要**用它做周期性重试。实测教训（本工程踩过）：lwIP 自己的重试节奏是
+ *    SNTP_RETRY_TIMEOUT = 15s 一次（见 `sntp.c`），而本函数内部的 sntp_stop()
+ *    会 `sys_untimeout(sntp_request)` —— 把 lwIP 已排好的重试**取消并重新计时**。
+ *    曾在"开机补授时"里每 10s 调一次本函数，等于把 lwIP 的 15s 等待反复清零，
+ *    实测成功时刻从 20.9s 被推到 30.9s（迟 10s）。周期重试请用
+ *    time_sync_wait_net_sync()（只等，不干扰 lwIP）。
+ *
+ * 注意：esp_netif_sntp_start() 内部走 esp_netif_tcpip_exec()（同步等 tcpip
+ * 线程执行完），耗时微秒级，可在已订阅 TWDT 的任务里调用。
+ *
+ * @return ESP_OK 已发起；其他 = 底层失败码（调用方按"本次没补成"处理即可，
+ *         不影响时间显示）
+ */
+esp_err_t time_sync_restart(void);
 
 /**
  * @brief 只应用时区（CST-8），不启动 SNTP；建议在 app_main 最前面调用

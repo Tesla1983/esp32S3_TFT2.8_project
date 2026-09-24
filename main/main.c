@@ -689,14 +689,24 @@ static void wifi_task(void *pvParameters) {
         time_sync_wait_feeding(5000, 500, wifi_twdt_feed_cb) != ESP_OK) {
       boot_flow_report(BOOT_PART_WIFI, 100, "时间同步失败");
       boot_flow_log_line("NTP时间同步失败！", false);
-    } else {
+    } else if (time_sync_synced_this_boot()) {
+      /* 本次**真的**与网络校过时（SNTP 回调已到）⇒ 才敢写"同步完成"。 */
       boot_flow_report(BOOT_PART_WIFI, 100, "时间同步完成");
       boot_flow_log_line("NTP时间同步完成！", true);
       /* 【阶段 2b】L3 心跳：无线链路关口（引导阶段）。
-         条件是"WiFi 已连上 + SNTP 已授时"**两件事都成立**。
-         只连上不算健康 —— 本产品右上角要显示北京时间，授时失败时
-         显示的都是 --:--，对用户来说这条链路就是废的。 */
+         条件是"WiFi 已连上 + 本次已成功授时"**两件事都成立**。
+         只连上不算健康 —— 本产品右上角要显示北京时间。 */
       heartbeat_feed(HB_WIFI_LINK);
+    } else {
+      /* 时间可用、但**不是本次取的**：来自 RTC 跨复位保留值
+         （time_sync_wait_feeding 因此会在 10ms 内就返回，见 time_sync.h）。
+         🔴 这里绝不能写"NTP时间同步完成"，更不能喂 HB_WIFI_LINK ——
+            那正是本项目最警惕的"假活"：NTP 实际不可达时，屏上显示的是 RTC
+            用内部 RC 振荡器推算的、已在漂移的时间，而心跳说一切正常。
+         结论行如实写"沿用上次校准值"；心跳交给稳态循环，等 SNTP 真的回来
+         （实测通常 1s 内）再喂。 */
+      boot_flow_report(BOOT_PART_WIFI, 100, "时间已就绪");
+      boot_flow_log_line("时间沿用上次校准值", true);
     }
   } else {
     printf("WiFi连接失败（超时），程序继续运行\n");
@@ -715,6 +725,9 @@ static void wifi_task(void *pvParameters) {
         （补授时的触发条件仍是"累计 10s 到点"且最多 12 次）。 */
   uint32_t resync_try = 0;
   uint32_t idle_slices = 0; /* 累计的 500ms 片数，满 20 片 = 10s */
+  /* 上次见到的 WiFi 连接代次。进入稳态时先取一次当前值：引导期已经校过时，
+     首次连接不该再触发一次"重连补校时"（那会白跑一个 NTP 往返）。 */
+  uint32_t last_conn_gen = wifi_get_connect_generation();
   while (1) {
     twdt_feed("wifi");
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -736,39 +749,76 @@ static void wifi_task(void *pvParameters) {
        目标完全够用，且不引入任何新任务/定时器。 */
     wifi_reconnect_tick();
 
+    /* 【本批新增】WiFi 重连（重新拿到 IP）后立即补一次 NTP 校时。
+       边沿判据用"连接代次"而不是 wifi_is_connected() 的布尔值：布尔区分不了
+       "一直连着"与"断过一次又连上"。
+       为什么必须主动补：lwIP 在**成功**收到响应后，下一次轮询要等
+       CONFIG_LWIP_SNTP_UPDATE_DELAY（本工程 3600000 ms = 1 小时）
+       ⇒ 断线超过 1 小时再重连时，时间最长要 1 小时才被校正；而重连本身
+       意味着 IP / DNS / 链路都可能变了。time_sync_restart() 会复位"本次已
+       校时"标记并用官方 restart 语义立刻重发请求（见 time_sync.h）。
+       等待上限 3s：实测一次局域网到公网 NTP 往返约 1.1s，够用；NTP 不可达时
+       也不会长时间拖住本任务（片间喂狗，TWDT 无风险）。 */
+    const uint32_t conn_gen = wifi_get_connect_generation();
+    if (conn_gen != last_conn_gen) {
+      last_conn_gen = conn_gen;
+      if (time_sync_restart() == ESP_OK) {
+        (void)time_sync_wait_net_sync(3000, 500, wifi_twdt_feed_cb);
+      }
+    }
+
     if (++idle_slices < 20u) {
       continue;
     }
     idle_slices = 0; /* 每满 10s 检查一次，与改动前的节奏一致 */
 
     /* 【阶段 2b】L3 心跳：无线链路关口（稳态）。
-       语义 = "WiFi 已连接 且 时间已授时"，两条都必须成立。
+       语义 = "WiFi 已连接 且 **本次已成功授时**"，两条都必须成立。
 
        为什么必须两条都成立才喂：
          这正是本项目最典型的"假活"——WiFi 掉线后 wifi.c 的事件处理器
          会自动重连，任务在转、在喂狗（阶段 2a 无告警），但 SNTP 再也
-         没成功过 ⇒ 屏幕右上角永远 --:--。用户看到的是"坏了"，看门狗
-         看到的是"一切正常"。只有把业务判据绑进来才抓得住。
+         没成功过。冷启动时表现为屏幕右上角永远 --:--；**复位后更隐蔽**：
+         系统时间被 RTC 计时器保留，界面显示着一个正在漂移的时间，看起来
+         一切正常。只有把业务判据绑进来才抓得住。
+
+       🔴 判据必须是 time_sync_synced_this_boot()（本次真的联网取过时），
+          **不能**用 time_sync_valid()：后者含 RTC 跨复位保留值，复位后
+          恒为真 ⇒ 心跳等于没判。修前正是如此，实测证据：
+            (6541) HEARTBEAT hb_wifi_link 0 → 1   ← 被喂
+            (7671) TIME: 时间同步成功               ← 真正联网校时在此刻才发生
+          即心跳比真实校时早了 1130 ms。
 
        超时 120s 的用意：给足未配网/路由器慢/断线后重连的容忍度；
-       但"连续 2 分钟既连不上又授不了时"就必须报。 */
-    if (wifi_is_connected() && time_sync_valid()) {
+       但"连续 2 分钟既连不上又校不了时"就必须报。 */
+    if (wifi_is_connected() && time_sync_synced_this_boot()) {
       heartbeat_feed(HB_WIFI_LINK);
     }
 
-    if (!time_sync_valid() && wifi_is_connected() && resync_try < 12u) {
+    /* 补授时：本次启动还没成功校过时（含"时间沿用 RTC 保留值、而 NTP 实际
+       不可达"这一修前永不触发的情形）⇒ 每 10s 等一段，最多 12 次（2 分钟）。
+       🔴 这里**只等，不重启 SNTP**。实测依据：lwIP 自己的重试节奏是
+          SNTP_RETRY_TIMEOUT = 15s 一次，而 esp_netif_sntp_start() 内部的
+          sntp_stop() 会 sys_untimeout(sntp_request)，把已排好的重试**取消
+          并重新计时** —— 实测每 10s 重启一次，等于把 lwIP 的 15s 等待反复
+          清零，成功时刻从 20.9s 被推到了 30.9s（迟 10s）。
+          需要"重启 SNTP"的场景只有一个：WiFi 重连导致链路变了（见上面稳态
+          循环开头的连接代次边沿检测）—— 那里 IP 可能已变，重启才有意义。 */
+    if (!time_sync_synced_this_boot() && wifi_is_connected() &&
+        resync_try < 12u) {
       resync_try++;
       ESP_LOGI(TAG, "补一次 NTP 授时（第 %u/12 次）", (unsigned)resync_try);
-      if (time_sync_start() == ESP_OK) {
-        /* 【阶段 2】同样用分片版：500ms 一片、片间喂狗，避免 5s 静默 */
-        const esp_err_t sync_ret =
-            time_sync_wait_feeding(5000, 500, wifi_twdt_feed_cb);
-        /* 【阶段 2b】补授时成功同样要喂心跳：否则开机时授时失败、
-         * 后续补授时成功的情况下，心跳要等到下一个 10s 片才恢复，
-         * 白白多等一拍（超时预算足够，但没必要）。 */
-        if (sync_ret == ESP_OK && wifi_is_connected()) {
-          heartbeat_feed(HB_WIFI_LINK);
-        }
+      /* 分片等待（500ms 一片、片间喂狗），等的是**真的网络校时** ——
+         不能用 time_sync_wait_feeding()：它只要"时间可用"就返回，
+         复位后 10ms 即返回，根本等不到网络。
+         若 SNTP 从未启动成功（s_started 假），本调用立即返回
+         ESP_ERR_INVALID_STATE，不会白等。 */
+      const esp_err_t sync_ret =
+          time_sync_wait_net_sync(5000, 500, wifi_twdt_feed_cb);
+      /* 【阶段 2b】补授时成功立刻喂心跳：否则要等下一个 10s 片才恢复，
+         白白多等一拍（超时预算足够，但没必要）。 */
+      if (sync_ret == ESP_OK && wifi_is_connected()) {
+        heartbeat_feed(HB_WIFI_LINK);
       }
     }
   }
