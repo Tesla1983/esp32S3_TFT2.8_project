@@ -22,6 +22,24 @@
     python tools/soak_check.py --json                           # 机器可读输出
     python tools/soak_check.py --selftest                       # 自检：故障注入，证明它会报错
 
+    # 注入短测（批量「积累 → 上报 → 排空」，方案见 docs/errlog-burst-drill.md）
+    python tools/soak_check.py --log .workbuddy/log_drill.txt \
+        --exclude-mark DRILL --expect-overwritten --expect-drain
+
+🔴 两个场景的判据**故意不同**（同一个阈值在两处含义相反）
+=========================================================
+  · **长跑**：`errlog 被覆盖 == 0` 是**失败**判据 —— 正常运行时环不该满。
+  · **注入短测**：`被覆盖 > 0` 正是**要看到的现象**（批量注入把环灌满，
+    `errlog_ack()`「只前进」撞上被覆盖游标、`el_clamp_cursor()` 记账，
+    这些分支只在环满时才被激活）。故必须显式加 `--expect-overwritten`
+    把该判据降级为说明，否则工具会对一次**成功**的压力测试报 ❌ —
+    那会训练出"忽略红字"的习惯，比不检查更糟。
+
+`--exclude-mark DRILL` 把注入行从 E/W 计数与崩溃扫描里剔除（注入正文刻意
+带该标记），并**单独统计注入行数**用于对账（应 ≈ DRILL_TICKS × DRILL_PER_TICK）。
+`--expect-drain` 要求 `errlog 待上报` 的**末值为 0** —— 这才是"排空"的判据：
+注入停止后，上报方（1 条/拍）必须把环里剩下的全部走完，留下 `待上报=0`。
+
 🔴 为什么要有 `--selftest`
 =========================
 一个「总是报绿灯」的检查器比没有检查器**更危险**（假阴性 = 漏报真故障却给出安心感）。
@@ -46,8 +64,9 @@
 | 全任务栈余量             | >= 512 B                               | robustness §P0-1 第 3 条 |
 | 内部堆「历史最低」       | 不单调下降（本次末值 >= 首值）         | 内存泄漏 / 碎片化判据 |
 | PSRAM 最大空闲块         | 不单调下降                             | 同上 |
-| errlog 覆盖计数          | == 0（无记录被覆盖冲掉）               | errlog 环容量契约 |
+| errlog 覆盖计数          | == 0（无记录被覆盖冲掉）；注入短测下加 `--expect-overwritten` 反转 | errlog 环容量契约 |
 | MQTT 在飞                | <= 1                                   | 三道阻塞阀设计上界 |
+| errlog 排空（仅注入短测）| `待上报` 末值 == 0（需 `--expect-drain`）| 「积累 → 上报 → 排空」闭环 |
 
 ⚠️ 覆盖边界（如实说明，勿让"全绿"超出实际范围）
 ==============================================
@@ -96,6 +115,17 @@ CRASH_PATTERNS = [
 ]
 
 LOG_TS_RE = re.compile(r"^\s*([EWI]) \((\d+)\)")
+LOG_TAG_RE = re.compile(r"^\s*[EWI] \(\d+\)\s*([^:]*?)\s*:")
+
+# ── 上游网络组件 TAG ──────────────────────────────────────────────────────────
+# 🔴 为什么必须与"项目自身 TAG"分开判：这些组件的 E 级来自**公网链路瞬态**
+#    （实测：`E (2490000) mqtt_client: No PING_RESP, disconnected`，keepalive
+#    60 s 内没收到 PINGRESP，7.6 s 后自动重连成功），不是固件缺陷。
+#    用「E 级 == 0」一刀切 ⇒ 8 小时公网长跑**必然**误报 ⇒ 训练出"忽略红字"。
+#    改为分层：自身 TAG 的 E 仍要求 == 0；网络组件的 E 允许出现，但**必须有
+#    恢复证据**（见到重连成功）—— 判据没有放松，只是换成了"链路自愈"这件事。
+NETWORK_TAGS = {"mqtt_client", "wifi", "esp_netif", "esp-tls",
+                "esp_http_client", "lwip", "sntp", "esp_sntp"}
 
 
 @dataclass
@@ -113,6 +143,12 @@ class Report:
     w_count: int = 0
     e_lines: list[str] = field(default_factory=list)
     w_lines: list[str] = field(default_factory=list)
+    e_by_tag: dict[str, int] = field(default_factory=dict)
+    e_own: int = 0                    # 项目自身 TAG 的 E 级条数（**这才是失败判据**）
+    e_own_lines: list[str] = field(default_factory=list)
+    e_network: list[str] = field(default_factory=list)   # 上游网络组件的 E 级
+    mqtt_connects: int = 0            # `已连上 broker` 次数（含首次）
+    mqtt_disconnects: int = 0
 
     crashes: dict[str, int] = field(default_factory=dict)
 
@@ -147,6 +183,12 @@ class Report:
     errlog_last: dict[str, str] = field(default_factory=dict)
     errlog_dropped: int = 0
     errlog_overwritten: int = 0
+    errlog_written_max: int = 0          # 「写」累计值的峰值（注入场景应 ≈ 注入条数）
+    errlog_pending_first: int | None = None
+    errlog_pending_max: int = 0          # 「待上报」峰值（注入停止后应回落到 0 = 排空）
+    errlog_dump_rows: int = 0            # 串口回吐的 `=== [errlog] ` 行数
+    errlog_drill_rows: int = 0           # 其中含 --exclude-mark 标记的（= 注入行条数）
+    excluded_lines: int = 0              # 因 --exclude-mark 被剔除的行数
 
     boot_done_ms: int = 0
     failures: list[str] = field(default_factory=list)
@@ -163,9 +205,26 @@ def _kv_ints(s: str) -> dict[str, int]:
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", s)}
 
 
-def analyse(path: pathlib.Path, expect_sha: str | None) -> Report:
+def analyse(path: pathlib.Path, expect_sha: str | None,
+            exclude_marks: list[str] | None = None,
+            expect_overwritten: bool = False,
+            expect_drain: bool = False) -> Report:
     lines, nbytes, nuls = _read_lines(path)
     r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls)
+
+    # ── 0. 标记过滤（注入短测用；统计必须在过滤前做）──────────────────────────
+    # 注入行**刻意**带 `DRILL` 标记，`--exclude-mark` 把它们从 E/W 计数与崩溃
+    # 扫描里剔除 —— 否则「注入 1500 条 E 级」会把"真实 E 级"淹掉，而后者才是
+    # 这两条判据真正要盯的东西。注入行数另行统计（见 errlog 段）用于对账。
+    marks = [m for m in (exclude_marks or []) if m]
+    r.errlog_dump_rows = sum(1 for l in lines if "=== [errlog] " in l)
+    if marks:
+        r.errlog_drill_rows = sum(
+            1 for l in lines
+            if "=== [errlog] " in l and any(mk in l for mk in marks))
+        kept = [l for l in lines if not any(mk in l for mk in marks)]
+        r.excluded_lines = len(lines) - len(kept)
+        lines = kept
 
     # ── 1. 固件身份 ───────────────────────────────────────────────────────────
     for l in lines:
@@ -181,23 +240,49 @@ def analyse(path: pathlib.Path, expect_sha: str | None) -> Report:
                 f"固件身份不符：日志 {r.fw_sha or '(未找到)'} vs 期望前缀 {expect_sha}"
             )
 
-    # ── 2. E / W 级 ───────────────────────────────────────────────────────────
+    # ── 2. E / W 级（E 按 TAG 分层：项目自身 vs 上游网络组件）──────────────────
+    r.mqtt_connects = sum(1 for l in lines if "MQTT: 已连上 broker" in l)
+    r.mqtt_disconnects = sum(1 for l in lines if "MQTT: 与 broker 断开" in l)
     for l in lines:
         s = l.strip()
         m = LOG_TS_RE.match(s)
         if not m:
             continue
-        if m.group(1) == "E":
+        lvl = m.group(1)
+        if lvl in ("E", "W"):
+            tm = LOG_TAG_RE.match(s)
+            tag = tm.group(1) if tm else "?"
+        if lvl == "E":
             r.e_count += 1
+            r.e_by_tag[tag] = r.e_by_tag.get(tag, 0) + 1
+            if tag in NETWORK_TAGS:
+                r.e_network.append(s[:200])
+            else:
+                r.e_own += 1
+                if len(r.e_own_lines) < 20:
+                    r.e_own_lines.append(s[:200])
             if len(r.e_lines) < 20:
                 r.e_lines.append(s[:200])
-        elif m.group(1) == "W":
+        elif lvl == "W":
             r.w_count += 1
             if len(r.w_lines) < 20:
                 r.w_lines.append(s[:200])
         r.last_ts_ms = max(r.last_ts_ms, int(m.group(2)))
-    if r.e_count > 0:
-        r.failures.append(f"E 级日志 {r.e_count} 条（判据 = 0）")
+
+    if r.e_own > 0:
+        r.failures.append(f"项目自身 TAG 的 E 级日志 {r.e_own} 条（判据 = 0）")
+    if r.e_network:
+        tags = "、".join(sorted({(LOG_TAG_RE.match(x) or [None, "?"])[1]  # type: ignore[index]
+                                 for x in r.e_network}))
+        if r.mqtt_connects >= 2:
+            r.notes.append(
+                f"ℹ️ 上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}）—— 属公网链路"
+                f"瞬态，非固件缺陷；已见 `已连上 broker` {r.mqtt_connects} 次"
+                f"（含首次）⇒ **自愈路径被真实触发并成功**，不算失败")
+        else:
+            r.failures.append(
+                f"上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），但**未见任何"
+                f"重连成功**（`已连上 broker` 仅 {r.mqtt_connects} 次）⇒ 链路未恢复")
 
     # ── 3. 崩溃迹象（必须用带上下文的模式，不能用裸 ping 'panic'）─────────────
     for name, pat in CRASH_PATTERNS:
@@ -314,10 +399,20 @@ def analyse(path: pathlib.Path, expect_sha: str | None) -> Report:
         r.errlog_last = _kv_ints(el[-1])
         r.errlog_dropped = r.errlog_last.get("丢", 0)
         r.errlog_overwritten = r.errlog_last.get("被覆盖", 0)
+        r.errlog_written_max = max(_kv_ints(s).get("写", 0) for s in el)
+        pend = [_kv_ints(s).get("待上报", 0) for s in el]
+        r.errlog_pending_first, r.errlog_pending_max = pend[0], max(pend)
+
         if r.errlog_overwritten > 0:
-            r.failures.append(
-                f"errlog 有 {r.errlog_overwritten} 条记录被覆盖冲掉（环容量不足或消费者停滞）"
-            )
+            msg = (f"errlog 有 {r.errlog_overwritten} 条记录被覆盖冲掉"
+                   f"（环容量不足或消费者停滞）")
+            if expect_overwritten:
+                r.notes.append(
+                    f"ℹ️ {msg} —— **注入短测场景**：这正是要看到的现象（批量注入把环"
+                    "灌满，才激活 errlog_ack 的「只前进」撞被覆盖游标、"
+                    "el_clamp_cursor 记账这些分支）；本次不作为失败判据")
+            else:
+                r.failures.append(msg)
         if r.errlog_dropped > 0:
             r.notes.append(f"errlog 计数丢弃 {r.errlog_dropped} 条（拿不到锁即丢计 dropped，属设计）")
         if r.e_count == 0 and r.errlog_last.get("写", 0) > 0:
@@ -325,6 +420,27 @@ def analyse(path: pathlib.Path, expect_sha: str | None) -> Report:
                 f"⚠️ E 级计数 0 但 errlog 写={r.errlog_last.get('写')} —— "
                 "说明进环的是 W 级或显式埋点，不是 E 级；两者口径不同，勿混判"
             )
+        if r.e_count > 0 and r.errlog_last.get("写", 0) == 0:
+            r.notes.append(
+                f"🔴 串口侧有 {r.e_count} 条 E 级，但 errlog 环 `写=0` —— 说明这些 E 来自"
+                "**未埋点的第三方组件**（环只收显式 errlog_add 的调用点，见 errlog.h 顶部"
+                "「为什么不用 esp_log_set_vprintf() 钩子」）。⇒ **「环里没有错误」不等于"
+                "「没有错误」**，串口与环是两个口径，必须分开读")
+
+        # 排空判据：**只在注入短测里要求**。长跑里环本来就是空的（待上报恒 0），
+        # 那条判据是恒真、零信息量的，加上去只会让报告变长。
+        if expect_drain:
+            if r.errlog_last.get("待上报", 0) > 0:
+                r.failures.append(
+                    f"errlog 未排空：末值「待上报」= {r.errlog_last.get('待上报')}"
+                    f"（峰值 {r.errlog_pending_max}）—— 注入停止后上报方（1 条/拍）"
+                    "应把环走空；停在非零说明上报侧停滞或被覆盖记账吞掉了"
+                )
+            else:
+                r.notes.append(
+                    f"✅ 已排空：待上报 峰 {r.errlog_pending_max} → 末 0；"
+                    f"「写」峰值 {r.errlog_written_max}，串口回吐 {r.errlog_dump_rows} 条"
+                    f"（其中注入 {r.errlog_drill_rows} 条）")
 
     # ── 10. 引导完成时刻 ──────────────────────────────────────────────────────
     for l in lines:
@@ -343,6 +459,9 @@ def render(r: Report, expect_sha: str | None) -> str:
     A(f"日志      : {r.log}")
     A(f"体积/行数 : {r.total_bytes} B / {r.total_lines} 行"
       f"（串口噪声 NUL = {r.nul_bytes} 个，复位瞬间混入属正常）")
+    if r.excluded_lines:
+        A(f"标记过滤  : 剔除 {r.excluded_lines} 行（--exclude-mark；"
+          f"不参与 E/W 与崩溃判据；其中 errlog 回吐注入 {r.errlog_drill_rows} 条）")
     A(f"覆盖到 t  : {r.last_ts_ms} ms = {r.last_ts_ms / 60000:.1f} 分钟")
     if r.boot_done_ms:
         A(f"引导完成  : {r.boot_done_ms} ms")
@@ -356,10 +475,17 @@ def render(r: Report, expect_sha: str | None) -> str:
         A(f"ℹ️  固件身份 : {r.fw_sha or '(未找到)'}  （未给 --expect-sha，不判）")
     A("")
 
-    # E/W
-    A(f"{'✅' if r.e_count == 0 else '❌'} E 级日志 : {r.e_count} 条")
-    for l in r.e_lines:
-        A(f"      E> {l}")
+    # E/W（分层显示）
+    A(f"{'✅' if r.e_own == 0 else '❌'} E 级日志 : 共 {r.e_count} 条"
+      f"（项目自身 {r.e_own} / 上游网络组件 {len(r.e_network)}）")
+    for l in r.e_own_lines:
+        A(f"      E(自身)> {l}")
+    for l in r.e_network:
+        A(f"      E(链路)> {l}")
+    if r.e_network:
+        A(f"      ↳ 判据：链路 E 允许出现，但**必须有恢复证据**。"
+          f"`已连上 broker` {r.mqtt_connects} 次（含首次）/ 断连 {r.mqtt_disconnects} 次"
+          f" ⇒ {'自愈已证实' if r.mqtt_connects >= 2 else '❌ 未见重连'}")
     A(f"ℹ️  W 级日志 : {r.w_count} 条（不判失败；启动期两条为设计固有，新增的需人工看一眼）")
     for l in r.w_lines:
         A(f"      W> {l}")
@@ -425,6 +551,12 @@ def render(r: Report, expect_sha: str | None) -> str:
     if r.errlog_last:
         A("errlog（错误档案环）:")
         A(f"   末值: {r.errlog_last}")
+        if r.errlog_written_max or r.errlog_dump_rows:
+            A(f"   「写」峰值 {r.errlog_written_max}；串口回吐 {r.errlog_dump_rows} 条"
+              f"（含注入 {r.errlog_drill_rows} 条）")
+        if r.errlog_pending_first is not None:
+            A(f"   「待上报」首 {r.errlog_pending_first} → 峰 {r.errlog_pending_max}"
+              f" → 末 {r.errlog_last.get('待上报', '?')}")
     A("")
 
     if r.notes:
@@ -462,6 +594,7 @@ SELFTEST_FAULT_KEYS = [
     ("栈余量 < 512B",       "栈余量最低 300 B"),
     ("MQTT 在飞超界",       "在飞峰值 3"),
     ("errlog 被覆盖",       "被覆盖冲掉"),
+    ("网络 E 无恢复",       "未见任何重连成功"),
 ]
 
 SELFTEST_LOG = """\
@@ -470,6 +603,7 @@ I (1570) wifi:Password length matches WPA2 standards, authmode threshold changes
 I (1710) TWDT: 超时=5 s, idle监控 CPU0=1 CPU1=1, panic=1
 I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）
 E (2500) MAIN: 传感器读取失败
+E (2600) mqtt_client: No PING_RESP, disconnected
 I (3000) DIAG: 栈余量[mqtt:2660B wifi:2000B] | 堆 int=70K(块31K) psram=7500K(块7400K/块数2) | 历史最低 int=65431B 块=31744B
 I (3000) DIAG: errlog: 写=5 丢=0 脱敏=0 待上报=0 被覆盖=2 | head=100/16384
 I (3000) DIAG: mqtt: 启动=1 连接=1 已上报=3 失败=0 在飞=3
@@ -550,6 +684,14 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="输出 JSON（机器可读）")
     ap.add_argument("--selftest", action="store_true",
                     help="跑内置故障注入自检（证明检查器会报错，而非恒绿灯）")
+    ap.add_argument("--exclude-mark", action="append", default=[], metavar="TEXT",
+                    help="含该文本的行不参与 E/W 与崩溃判据（可重复）；"
+                         "注入短测用 `--exclude-mark DRILL`")
+    ap.add_argument("--expect-overwritten", action="store_true",
+                    help="注入短测场景：把「errlog 被覆盖 == 0」由失败降级为说明"
+                         "（环被灌满正是要验证的路径）")
+    ap.add_argument("--expect-drain", action="store_true",
+                    help="注入短测场景：要求「errlog 待上报」末值为 0（排空判据）")
     args = ap.parse_args()
 
     if args.selftest:
@@ -560,7 +702,8 @@ def main() -> int:
         print(f"错误：日志文件不存在 {path}", file=sys.stderr)
         return 2
     try:
-        r = analyse(path, args.expect_sha)
+        r = analyse(path, args.expect_sha, args.exclude_mark,
+                    args.expect_overwritten, args.expect_drain)
     except OSError as e:
         print(f"错误：读取失败 {e}", file=sys.stderr)
         return 2
@@ -588,6 +731,14 @@ def main() -> int:
                      "connected_ever": r.mqtt_connected_ever,
                      "inflight_max": r.mqtt_inflight_max},
             "errlog": r.errlog_last,
+            "errlog_extra": {
+                "written_max": r.errlog_written_max,
+                "pending_first": r.errlog_pending_first,
+                "pending_max": r.errlog_pending_max,
+                "dump_rows": r.errlog_dump_rows,
+                "drill_rows": r.errlog_drill_rows,
+                "excluded_lines": r.excluded_lines,
+            },
             "failures": r.failures, "notes": r.notes,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
