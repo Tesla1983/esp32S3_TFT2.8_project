@@ -71,6 +71,38 @@ static const char *const TAG = "MQTT";
 /** 上报任务节拍（ms）。 */
 #define MQTT_TICK_MS 1000
 
+/* ══════════════════════════════════════════════════════════════════════════
+   批量注入自检（**默认 0**；方案与判据见 docs/errlog-burst-drill.md）
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/** 🔴 注入自检开关（默认 0）。与 `errlog.h` 的 `APP_ERRLOG_SELFTEST`、
+ *  `lcd.h` 的 `APP_LCD_FAIL_DRILL` 同款约定：只允许临时打开做一次专门短测。
+ *
+ *  **为什么需要它**：正常运行时一条错误都不产生（72 h 实测 E 级 0 条；8 h
+ *  长跑环 `写=0`）⇒ 16 KB 错误环**永远是空的**。空环只能证明"环是空的"，
+ *  证明不了"环满了会怎样" —— 而环满（`overwritten > 0`）恰恰是本模块最需要
+ *  验证的边界：`errlog_ack()` 的「只前进」撞上被覆盖游标、`el_clamp_cursor()`
+ *  的丢失记账、MQTT 侧 `pending` 的单调性，这些分支**只在环满时被激活**。
+ *
+ *  ⚠️ 与 `APP_ERRLOG_SELFTEST` 的分工（**不要混用**）：
+ *    · `APP_ERRLOG_SELFTEST`（errlog.h）= 开机写 **1 条** ⇒ 验证"写入 → 入环 →
+ *      `errlog_pump()` 回吐"这条链路是**通的**（一个点）。
+ *    · 本开关 = 持续批量注入 ⇒ 验证"积累到环满 → 逐条上报 → 排空"（一整条线）。
+ *
+ *  **代价（务必清楚）**：注入记录会占满错误环并覆盖真实错误 ⇒ **只允许在
+ *  专门的短测里打开**，绝不在长跑 / 回归基线上开。 */
+#define APP_ERRLOG_BURST_DRILL 0
+
+#if APP_ERRLOG_BURST_DRILL
+/** 每拍注入条数。**必须 > 1**：等于 1 时与上报速率相同 ⇒ 环里恒不积压，
+ *  永远压不到覆盖路径。取 5 ⇒ 净积压 4 条/拍。 */
+#define DRILL_PER_TICK 5u
+/** 注入持续拍数（= 秒，因节拍为 1 s）。300 × 5 = 1500 条，远超环容量
+ *  （16 KB ÷ ≈73 B/条 ≈ 224 条）⇒ 必然进入持续覆盖。之后**自动停止注入**，
+ *  让后续拍数专门观察排空。 */
+#define DRILL_TICKS 300u
+#endif
+
 /** 在飞条目多久未确认即放弃（ms）。放弃时**不 ack** ⇒ 下一拍重新 peek 到
  *  同一条并重发（至少一次）。10 s 相对一次 QoS1 往返（实测 ~100 ms）
  *  有两个数量级余量，不会误放弃。 */
@@ -115,6 +147,11 @@ static char s_json[MQTT_JSON_MAX];
 
 static char s_topic_errlog[MQTT_TOPIC_MAX];
 static char s_topic_status[MQTT_TOPIC_MAX];
+
+#if APP_ERRLOG_BURST_DRILL
+/** 注入自检已走过的拍数（仅注入版存在；达到 DRILL_TICKS 即停止注入）。 */
+static uint32_t s_drill_tick = 0;
+#endif
 
 /* ══════════════════════════════════════════════════════════════════════════
    JSON 组装
@@ -320,6 +357,27 @@ static void mqtt_report_task(void *arg) {
            不 ack ⇒ 下一拍重试；若持续失败，`failed` 计数会暴露。 */
       }
     }
+
+#if APP_ERRLOG_BURST_DRILL
+    /* 批量注入：前 DRILL_TICKS 拍每拍写入 DRILL_PER_TICK 条 E 级记录，达到
+       拍数即**停止**，让后面的拍专门观察排空（`待上报` 归零、`已上报` 继续
+       增长）—— 「积累」与「排空」必须在时间上分开，否则无法从计数趋势区分
+       "排不动"与"还在进"。正文刻意带 `DRILL` 标记：① 事后对账时可剔除；
+       ② 串口侧可用 soak_check 的 `--exclude-mark DRILL` 把它从 E/W 判据里
+       排除，使"真实 E/W"仍可独立判读。 */
+    if (s_drill_tick < DRILL_TICKS) {
+      if ((s_drill_tick % 60u) == 0u) {
+        ESP_LOGW(TAG, "[注入自检] 第 %u/%u 拍（每拍 %u 条；上报能力 1 条/拍）",
+                 (unsigned)s_drill_tick, (unsigned)DRILL_TICKS,
+                 (unsigned)DRILL_PER_TICK);
+      }
+      for (uint32_t i = 0; i < DRILL_PER_TICK; ++i) {
+        (void)errlog_add('E', "DRILL", "注入自检 t=%u/%u i=%u（刻意注入，非故障）",
+                         (unsigned)s_drill_tick, (unsigned)DRILL_TICKS, (unsigned)i);
+      }
+      s_drill_tick++;
+    }
+#endif
 
     vTaskDelay(pdMS_TO_TICKS(MQTT_TICK_MS));
   }
