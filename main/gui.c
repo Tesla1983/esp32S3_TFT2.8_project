@@ -174,7 +174,8 @@ static lv_obj_t *s_dial_canvas; /* ADI 自绘画布（天地/刻度/符号/指�
 /* 画布缓冲已随自绘引擎搬到 gui_draw.c（2026-09-24 P2-1）：用 gui_draw_buffer() / gui_draw_ready() 访问。 */
 static lv_obj_t *s_ladder_lbl[DIAL_LADDER_LABEL_N]; /* 俯仰梯数字（文本固定） */
 static int32_t s_ladder_deg[DIAL_LADDER_LABEL_N];   /* 每个标签对应的俯仰角 */
-static lv_obj_t *s_lbl_wifi;
+/* 状态栏 WiFi 由**图标**表示：句柄 / 缓冲 / 位图表 / 绘制函数全部收在
+   "状态栏 WiFi 图标"模块里（紧邻 gui_create_statusbar），此处不再有文本句柄。 */
 static lv_obj_t *s_lbl_clock;   /* 状态栏右侧：NTP 授时状态（"NTP OK"/"NTP WAIT"） */
 /* 【UI 重构 v2】温湿度卡：读数与单位**拆成两个 label**。
    🔴 LVGL 的 lv_label 只有**对象级**字体（样式挂对象上），`lv_label_set_recolor`
@@ -218,7 +219,9 @@ static lv_obj_t *s_lbl_imu_state;
 static int32_t s_cache_dial_roll20 = INT32_MIN; /* 表盘：roll 量化到 0.5° */
 static int32_t s_cache_dial_pitch20 = INT32_MIN;
 static int32_t s_cache_dial_valid = -1; /* -1 未绘 / 0 数据无效 / 1 有效 */
-static int32_t s_cache_rssi = INT32_MIN;
+static int32_t s_cache_wifi_lvl = -1; /* 状态栏 WiFi 图标等级 0..3（-1 = 未刷新过）。
+   🔴 节流键是**等级**不是原始 RSSI：文本时代用 RSSI ⇒ 每 1 dB 抖动都重绘一次；
+      图标化后只有跨阈值才需要重画（刷屏次数大幅收敛）。 */
 static bool s_cache_wifi;
 static int32_t s_cache_temp10 = INT32_MIN;
 static int32_t s_cache_hum10 = INT32_MIN;
@@ -392,7 +395,99 @@ static void clock_time_apply_ink_fix(lv_obj_t *label, const char *text) {
 #endif
 }
 
-/** 顶部状态栏：左 WiFi/RSSI，右 = NTP 授时状态（"NTP OK" 已授时 / "NTP WAIT" 未授时）。
+/* ══════════ 状态栏 WiFi 图标（16x14 自绘，取代原 "WIFI -62 dBm" 文本） ══════════
+ *
+ * tier 语义：0=空 1=圆点 2=内弧 3=中弧 4=外弧
+ * 显示规则：tier <= level+1 用"有效色"，其余用暗色 ⇒ 扇面轮廓恒在，"几格信号"一眼可读。
+ *   level 3 强（≥ -55 dBm）全亮 / 2 中（≥ -67）点+内+中 / 1 弱（≥ -80）点+内
+ *   level 0 极弱（< -80）只亮点 / 未连接 = 全暗 + C_ALERT 红色斜杠
+ *
+ * 🔴 为什么用**位图表**而不是运行时画弧：
+ *   · 形状由宿主机脚本 `.workbuddy/wifi_icon_gen.py` 确定性生成（几何参数见该文件），
+ *     固件只用下面两张表逐像素上色 ⇒ **审查图 = 上屏效果**，不存在两次光栅化差异；
+ *   · 固件侧不需要任何弧线光栅器（无浮点、无 sqrtf），代价仅 448 B 只读数据 + 448 B 缓冲；
+ *   · 🔴 改形状必须**改脚本再重新生成这两张表**，不要手改 —— 手改会与预览脱钩。
+ */
+#define WIFI_ICON_W 16
+#define WIFI_ICON_H 14
+#define WIFI_ICON_X 6   /* 与旧文本同为左对齐 x=6 */
+#define WIFI_ICON_Y 4   /* 22px 条带内垂直居中：(22-14)/2 = 4 */
+
+static const uint8_t s_wifi_tier[WIFI_ICON_H][WIFI_ICON_W] = {
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,4,4,4,4,4,4,4,0,0,0,0,0},
+    {0,0,4,4,0,0,0,0,0,0,0,4,4,0,0,0},
+    {0,4,0,0,0,0,0,0,0,0,0,0,0,4,0,0},
+    {4,0,0,0,0,3,3,3,3,3,0,0,0,0,4,0},
+    {0,0,0,3,3,0,0,0,0,0,3,3,0,0,0,0},
+    {0,0,3,0,0,0,0,0,0,0,0,0,3,0,0,0},
+    {0,0,0,0,0,2,2,2,2,2,0,0,0,0,0,0},
+    {0,0,0,0,2,2,0,0,0,2,2,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+};
+
+/* 未连接时的红色斜杠掩膜（左上 → 右下）。 */
+static const uint8_t s_wifi_slash[WIFI_ICON_H][WIFI_ICON_W] = {
+    {1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0},
+    {0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1},
+};
+
+static lv_obj_t *s_wifi_icon;                        /* 图标画布对象 */
+static uint16_t s_wifi_buf[WIFI_ICON_W * WIFI_ICON_H]; /* 448 B，内部 DRAM（非 PSRAM） */
+
+/** RSSI -> 等级（0..3）。阈值与常见 Wi-Fi 分级一致，覆盖 ESP32 实测范围。 */
+static int wifi_icon_level(int rssi_dbm) {
+  if (rssi_dbm >= -55) {
+    return 3;
+  }
+  if (rssi_dbm >= -67) {
+    return 2;
+  }
+  if (rssi_dbm >= -80) {
+    return 1;
+  }
+  return 0;
+}
+
+/** 重画图标缓冲（16x14 RGB565）并让 LVGL 刷新该区域。
+ *  只在"等级或连接态变化"时调用 —— 见 s_cache_wifi_lvl 的注释。 */
+static void wifi_icon_draw(int level, bool connected) {
+  const uint16_t c_bg = lv_color_to_u16(C_PANEL);
+  const uint16_t c_on = lv_color_to_u16(connected ? C_OK : C_DIM);
+  const uint16_t c_off = lv_color_to_u16(C_DIM);
+  const uint16_t c_slash = lv_color_to_u16(C_ALERT);
+  for (int y = 0; y < WIFI_ICON_H; y++) {
+    for (int x = 0; x < WIFI_ICON_W; x++) {
+      const uint8_t t = s_wifi_tier[y][x];
+      uint16_t c = (t == 0) ? c_bg : ((t <= level + 1) ? c_on : c_off);
+      if (!connected && s_wifi_slash[y][x] != 0u) {
+        c = c_slash;
+      }
+      s_wifi_buf[(size_t)y * WIFI_ICON_W + (size_t)x] = c;
+    }
+  }
+  if (s_wifi_icon != NULL) {
+    lv_obj_invalidate(s_wifi_icon);
+  }
+}
+
+/** 顶部状态栏：左 = WiFi 信号图标，右 = NTP 授时状态（"NTP OK" 已授时 / "NTP WAIT" 未授时）。
     IMU 实测采样率已按用户要求移到 ③ 页表盘下方（见 gui_create_attitude_ui），
     不再占用状态栏。 */
 static void gui_create_statusbar(lv_obj_t *root) {
@@ -400,8 +495,18 @@ static void gui_create_statusbar(lv_obj_t *root) {
   lv_obj_set_style_radius(bar, 0, LV_PART_MAIN);
   lv_obj_set_style_border_width(bar, 0, LV_PART_MAIN);
 
-  s_lbl_wifi = gui_add_label(bar, "WIFI --", &lv_font_montserrat_14, C_DIM);
-  lv_obj_align(s_lbl_wifi, LV_ALIGN_LEFT_MID, 6, 0);
+  /* WiFi 信号图标（16x14 自绘）：初值按"未连接"绘制 —— 与旧文本初值 "WIFI --"
+     语义一致，开机未连上时显示全灰 + 红斜杠，不会先闪一帧满格。 */
+  s_wifi_icon = lv_canvas_create(bar);
+  lv_obj_remove_style_all(s_wifi_icon);
+  lv_obj_set_size(s_wifi_icon, WIFI_ICON_W, WIFI_ICON_H);
+  lv_obj_set_pos(s_wifi_icon, WIFI_ICON_X, WIFI_ICON_Y);
+  /* 用非弃用接口：gui.c 里其余 lv_obj_remove_flag(...,LV_OBJ_FLAG_SCROLLABLE)
+     是历史写法（编译期弃用告警，非错误），新代码不再沿用。 */
+  lv_obj_set_scrollable(s_wifi_icon, false);
+  lv_canvas_set_buffer(s_wifi_icon, s_wifi_buf, WIFI_ICON_W, WIFI_ICON_H,
+                       LV_COLOR_FORMAT_RGB565);
+  wifi_icon_draw(0, false);
 
   /* 初值 "NTP WAIT" + 红：与 gui_update_status 的未授时分支配对，
      开机未授时阶段不会先显示一帧错误的绿色 "NTP OK"。
@@ -946,11 +1051,14 @@ static const char *gui_health_token(uint8_t health) {
 }
 
 void gui_update_status(const gui_status_t *status) {
-  if (status == NULL || s_lbl_wifi == NULL) {
+  if (status == NULL || s_wifi_icon == NULL) {
     return;
   }
 
-  const int32_t rssi = status->wifi_connected ? status->rssi_dbm : INT32_MIN;
+  /* WiFi 图标节流键 = **等级**（0..3），未连接时记为 -1。
+     🔴 不再用原始 RSSI：那会导致每 1 dB 抖动都重画一次（文本时代的既有行为）。 */
+  const int32_t wifi_lvl =
+      status->wifi_connected ? wifi_icon_level(status->rssi_dbm) : -1;
   /* 状态栏右侧的节流键 = NTP 授时标志（0/1）。原先是 IMU 采样率，
      采样率显示移到 ③ 页后，这里改判 time_valid。 */
   const int32_t ntp_ok = status->time_valid ? 1 : 0;
@@ -971,7 +1079,7 @@ void gui_update_status(const gui_status_t *status) {
                       status->weekday)
           : -1;
 
-  if (rssi == s_cache_rssi && status->wifi_connected == s_cache_wifi &&
+  if (wifi_lvl == s_cache_wifi_lvl && status->wifi_connected == s_cache_wifi &&
       ntp_ok == s_cache_rate && hhmm == s_cache_hhmm && ymd == s_cache_ymd &&
       sec == s_cache_sec &&
       (int32_t)status->imu_rate_hz == s_cache_imu_rate &&
@@ -991,18 +1099,13 @@ void gui_update_status(const gui_status_t *status) {
     return;
   }
 
-  char text[40];
-  if (rssi != s_cache_rssi || status->wifi_connected != s_cache_wifi) {
-    if (status->wifi_connected) {
-      snprintf(text, sizeof(text), "WIFI %d dBm", status->rssi_dbm);
-    } else {
-      snprintf(text, sizeof(text), "WIFI %s", "--");
-    }
-    lv_label_set_text(s_lbl_wifi, text);
-    lv_obj_set_style_text_color(s_lbl_wifi,
-                                status->wifi_connected ? C_OK : C_DIM,
-                                LV_PART_MAIN);
-    s_cache_rssi = rssi;
+  /* ── 状态栏左侧：WiFi 信号图标 ──
+   *  仅在"等级或连接态变化"时重画（节流键 wifi_lvl + wifi_connected）。
+   *  未连接：全部暗色 + 红斜杠（level 传 0，实际被 connected=false 覆盖为全暗）。 */
+  if (wifi_lvl != s_cache_wifi_lvl || status->wifi_connected != s_cache_wifi) {
+    wifi_icon_draw(status->wifi_connected ? wifi_lvl : 0,
+                   status->wifi_connected);
+    s_cache_wifi_lvl = wifi_lvl;
     s_cache_wifi = status->wifi_connected;
   }
   /* ── 状态栏右侧：NTP 授时状态 ──
@@ -1024,6 +1127,10 @@ void gui_update_status(const gui_status_t *status) {
                                 LV_PART_MAIN);
     s_cache_rate = ntp_ok;
   }
+
+  /* 共用文本缓冲：③ 页 IMU 采样率 / ② 页中文日期（原 WiFi 文本已改为图标，
+     不再占用本缓冲，但后两处仍需要它 ⇒ 声明保留）。 */
+  char text[40];
 
   /* ── ③ 页表盘下方：IMU 采样率 ──
    *
@@ -1190,7 +1297,7 @@ static void gui_invalidate_caches(void) {
   s_cache_dial_roll20 = INT32_MIN;
   s_cache_dial_pitch20 = INT32_MIN;
   s_cache_dial_valid = -1;
-  s_cache_rssi = INT32_MIN;
+  s_cache_wifi_lvl = -1; /* WiFi 图标等级（原 s_cache_rssi 已随文本移除而改名） */
   s_cache_temp10 = INT32_MIN;
   s_cache_hum10 = INT32_MIN;
   s_cache_rate = -1;
