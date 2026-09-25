@@ -160,3 +160,22 @@ AGENT/progress.md
 # 若将来某份作业区产物确实要入库，正确做法是**移到 docs/ 或 tools/**，
 # 而不是在这里加白名单。
 /.workbuddy/
+
+# ── 本地硬件资料（PDF/JPG）：不推送 GitHub ─────────────────────────────────
+# 用户 2026-09-25 决定：这 5 个器件手册/引脚图留在本地查阅，**不进版本控制、
+# 不推送远端**。🔴 全部写**精确路径**——裸 `*.pdf` / `*.jpg` 会吞掉真源码
+# （本项目已吃过三次亏：`*docs`、`make_boot_font.py`、裸 `wifi.h`）。
+/docs/ILI9341V Data Sheet(V.100)_20130425.pdf
+/docs/LSM6DS3_pin_1.jpg
+/docs/LSM6DS3_pin_2.jpg
+/docs/esp32S3开发板实物图.jpg
+/docs/lsm6ds3tr-c.pdf
+
+# ── 迁移前本地备份（过程数据，不入库）───────────────────────────────────
+# 2026-09-25 fast-forward 前备份的 E 盘旧改动（patch + 未跟踪/已忽略文件）。
+/_backup_before_ff/
+
+# ── 早期 Arduino 库残留（未使用）────────────────────────────────────────
+# 1.x 实际用的是 components/LSM6DS3/（已入库）；本目录是早期 Arduino 版库，
+# 未被任何 CMakeLists 引用。保留文件、仅忽略，避免误提交。
+/components/SparkFun_LSM6DS3_Arduino_Library/
