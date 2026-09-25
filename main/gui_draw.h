@@ -96,8 +96,24 @@
 #define DIAL_POINTER_R1 91      /* 滚转指针终止半径（原 62） */
 #define DIAL_LADDER_LBL_W 32    /* 俯仰梯数字标签固定宽（文本水平居中）（原 22） */
 #define DIAL_LADDER_LBL_H 23    /* 俯仰梯数字标签固定高（原 16） */
-#define DIAL_WING_HALF 44       /* 机翼符号半宽（原 30） */
-#define DIAL_WING_DROP 9        /* 机翼端头下折长度（原 6） */
+#define DIAL_WING_HALF 44       /* 机翼符号横线段**外端**半宽（原 30） */
+
+/* ── 机翼符号造型「——W——」（用户 2026-09-25 选定第 3 档 A2）──
+ * 原造型 = 一条横线（±44）+ 两端下折 9px + 中心方块；现改为
+ * **两段横线 + 中央 W**：
+ *   · 横线段：从 ±DIAL_WING_HALF 向内接到 ±DIAL_WING_W_HALF（**无缝相接**）
+ *   · W 的三个顶点在 ±W_HALF 与 0（都落在横线所在高度 cyi），
+ *     两个谷在 ±W_VALLEY、相对横线下移 W_DROP
+ * 🔴 `DIAL_WING_W_VALLEY` 必须 = `lroundf(DIAL_WING_W_HALF / 2)` = 8 ——
+ *    定稿渲染件就是这个取值（`.workbuddy/preview/wing_preview.py` 的
+ *    `make_dash_w(15, 11)`）。改任何参数都要重出渲染件再定稿，别只改 C。
+ * 🔴 **谷深取 11 而非 6**：谷深小时 W 的峰与横线同高且无缝，肉眼会把
+ *    "峰块 + 下行笔"自动归并成一条连续横线（ASCII 逐像素实测见
+ *    `docs/firmware-architecture.md` §7.18）⇒ 必须把 W 显著"沉下去"。
+ * ⚠️ 原 `DIAL_WING_DROP`（端头下折 9px）随"两端下折端头"一并删除 —— 已无使用者。 */
+#define DIAL_WING_W_HALF 15     /* W 横向半跨（顶点在 ±15 与 0） */
+#define DIAL_WING_W_DROP 11     /* W 谷深（谷底相对横线的下移量） */
+#define DIAL_WING_W_VALLEY 8    /* W 谷的横向偏移（= lroundf(15 / 2)） */
 #define DIAL_LADDER_LBL_FONT (&lv_font_montserrat_20) /* 梯数字字号（原 14；18 号未启用，取可用的 20） */
 
 /* ══════════ 对外接口 ══════════ */

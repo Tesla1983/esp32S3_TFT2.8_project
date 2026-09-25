@@ -363,17 +363,23 @@ void gui_adi_render(float roll_deg, float pitch_deg, bool valid) {
   gui_dline(cxi + 6, cyi - 63, cxi, cyi - 53, c_txt, 2);
 
   /* ── 6) 机翼符号：固定水平不跟天地转，颜色 = 倾角等级（绿/黄/红/灰） ──
-   *  想要更接近字母 W 的造型，把下面 4 行换成两组斜线即可：
-   *  gui_dline(cxi-30, cyi+6, cxi-15, cyi, c_sym, 3);
-   *  gui_dline(cxi-15, cyi, cxi,    cyi+6, c_sym, 3);
-   *  gui_dline(cxi,    cyi+6, cxi+15, cyi, c_sym, 3);
-   *  gui_dline(cxi+15, cyi, cxi+30, cyi+6, c_sym, 3);  */
-  gui_dline(cxi - DIAL_WING_HALF, cyi, cxi + DIAL_WING_HALF, cyi, c_sym, 3);
-  gui_dline(cxi - DIAL_WING_HALF, cyi, cxi - DIAL_WING_HALF,
-            cyi + DIAL_WING_DROP, c_sym, 3);
-  gui_dline(cxi + DIAL_WING_HALF, cyi, cxi + DIAL_WING_HALF,
-            cyi + DIAL_WING_DROP, c_sym, 3);
-  gui_dline(cxi, cyi, cxi, cyi, c_sym, 3); /* 中心方块 */
+   *  造型 = "——W——"：两段横线（±DIAL_WING_HALF → ±DIAL_WING_W_HALF，**无缝**）
+   *  + 中央 W（顶点 ±W_HALF 与 0，谷 ±W_VALLEY 下移 W_DROP）。
+   *  参数与定稿渲染件逐像素对齐（`.workbuddy/preview/wing_preview.py` 的
+   *  `make_dash_w(15, 11)`）⇒ 改这里的任一参数都要重出渲染件再定稿。
+   *  【v1.20 · 用户 2026-09-25 从 6 档候选中选定第 3 档 A2「深 W / 无缝 / 无端头」】
+   *  原造型 = 一条横线 + 两端下折 9px + 中心方块（中心方块被横线完全覆盖、本不可见）。
+   *  ⚠️ 本次删掉的旧注释里那组 4 行斜线**并不是 W** —— 它的顶点序列是
+   *     低-高-低-高-低（两个峰、三个谷）⇒ 画出来是 **M**；原注释"更接近字母 W 的造型"
+   *     属错误指引，一并删除以免后人照抄。 */
+  gui_dline(cxi - DIAL_WING_HALF, cyi, cxi - DIAL_WING_W_HALF, cyi, c_sym, 3);
+  gui_dline(cxi + DIAL_WING_W_HALF, cyi, cxi + DIAL_WING_HALF, cyi, c_sym, 3);
+  gui_dline(cxi - DIAL_WING_W_HALF, cyi, cxi - DIAL_WING_W_VALLEY,
+            cyi + DIAL_WING_W_DROP, c_sym, 3);
+  gui_dline(cxi - DIAL_WING_W_VALLEY, cyi + DIAL_WING_W_DROP, cxi, cyi, c_sym, 3);
+  gui_dline(cxi, cyi, cxi + DIAL_WING_W_VALLEY, cyi + DIAL_WING_W_DROP, c_sym, 3);
+  gui_dline(cxi + DIAL_WING_W_VALLEY, cyi + DIAL_WING_W_DROP,
+            cxi + DIAL_WING_W_HALF, cyi, c_sym, 3);
 
   /* ── 7) 滚转指针：沿球面“上”方向从中心指向顶部索引 ── */
   gui_dline((int32_t)lroundf(cx + (float)DIAL_POINTER_R0 * ux),
