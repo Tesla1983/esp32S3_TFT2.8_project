@@ -393,16 +393,140 @@ python -m esptool --chip esp32s3 -p COM3 -b 460800 --before default_reset --afte
 
 ## 八、已知取舍与边界（不做的与做不到的）
 
-- **不验证"断电/断网后的批量补发"**：本测试是设备在线时的"积累→上报→排空"。
-  "断网 30 分钟后重连补发"仍需**断电/断网注入**，与本测试不同，仍未实测
-  （见 `docs/robustness-assessment.md` §七·七）。
+- ~~**不验证"断电/断网后的批量补发"**~~ ✅ **已由 §九 的变体演练覆盖（2026-09-25）**：
+  原说明正确 —— 本测试（§一~§八）是设备**在线**时的"积累→上报→排空"，不含断链。
+  「**环内有积压 × 链路断开 → 重连补发 → 排空**」已作为**变体**单独执行，方法/时序/判据/结果见 **§九**。
 - **不覆盖 `esp-mqtt` 客户端任务的栈**：该任务无公开句柄 API ⇒ 登记不进 diag
   （`mqtt_report.c` 里已注明覆盖边界）。本测试会让它高频跑 publish，若它栈不足，
   表现会在 `mqtt_client` 组件的日志里，**不在** soak_check 的栈判据里。
+  ⚠️ 特别地，§九 新增的断连埋点**就是在该任务上下文里调用 `errlog_add()`** ——
+  它的栈安全由 §九 的判据 8 间接覆盖（无崩溃），但**仍不在** diag 的栈水位判据里。
 - **注入期间的真实错误会被覆盖掉**：这是刻意的（要压容量边界）。所以注入短测
   **绝不能**与长跑/回归基线合并，也**不能**在测试期间判断"真实错误率"。
-- **`被覆盖` 不是条数**：它是"游标被校正"的事件计数 ⇒ 不要用 `写 − 已上报 = 被覆盖` 去对账。
-- **完成后顺手可做的一项改进（不在本批）**：`MQTT_EVENT_DISCONNECTED` 分支只打了
-  `ESP_LOGW`，**没有 `errlog_add`** ⇒ 断连事件在错误档案里零留痕（本次 8 h 长跑实测：
-  串口有 `E (2490000) mqtt_client: No PING_RESP`，而环 `写=0`）。**「环里没有错误」
-  ≠「没有错误」**。补埋点要改固件 ⇒ 必须单独一批，不与本测试混做。
+- **`被覆盖` 不是条数**：它是"游标被校正"的**事件**计数（`errlog.c` 的 `el_clamp_cursor()`
+  与 `errlog_ack()` 两处各自增）⇒ 不要用 `写 − 已上报 = 被覆盖` 去对账（本次实测：
+  写 1501 − 已上报 364 = 1137，而 `被覆盖` 只有 183）。
+- ~~**完成后顺手可做的一项改进（不在本批）**~~ ✅ **已完成并实测（2026-09-25）**：
+  `MQTT_EVENT_DISCONNECTED` 分支原先只打 `ESP_LOGW`、**没有 `errlog_add`** ⇒ 断连在错误档案里零留痕
+  （8 h 长跑实测：串口有 `W MQTT: 与 broker 断开`，而环 `写=0`）⇒ **「环里没有错误」≠「没有错误」**。
+  现已补上，并且**必须带边沿过滤**（否则每 5 s 一条、4 h 约 2880 条会淹掉 16 KB 环）——
+  源码依据、过滤判据与实测证据（22 次事件 → 1 条环记录）见 **§九 的判据 7**。
+
+---
+
+## 九、变体演练：叠加「链路断开」（2026-09-25 已执行并通过）
+
+### 9.1 目标与前置
+
+补齐「至少一次投递」最后一块：**环内有积压 × 链路断开 → 重连补发 → 排空**。
+§一~§八 的本体演练里链路**全程正常**（只验了"链路正常时的积压→排空"）；
+8 h 长跑则验的是"**环为空**时的断连自愈"。**两者的交集从未成立过**，本变体补的正是它。
+
+前置与本体相同（见 §五步骤 0），**另加一条**：服务器侧需能对该设备源 IP 的 1883 端口做拦截（见 9.2）。
+
+### 9.2 断连怎么制造 —— 推荐用 `nftables` 按源 IP 封端口
+
+**先排除两种常见做法**：
+- ❌ **拔网线 / 关 AP**：设备侧不可控，且同时打断 WiFi 与 MQTT，混入不必要变量。
+- ❌ **`systemctl stop mosquitto`**：会连带断开 archive 订阅端，且 retained 语义受 broker 持久化配置影响 ——
+  引入的额外变量比要验证的还多。
+
+**推荐做法（本次实测）**：服务器侧新建**独立** `nftables` table，只拦"该设备源 IP → 1883"：
+
+```bash
+# 0) 取设备源 IP（现查，不要写死 —— 设备是 DHCP）
+ss -tn state established '( sport = :1883 )' | grep -v 127.0.0.1
+#    → Peer Address 即设备公网出口 IP
+
+# 1) 加规则（REJECT + tcp-reset ⇒ 设备立即感知断连，而非等 keepalive 超时）
+nft add table inet devdrill
+nft add chain inet devdrill input '{ type filter hook input priority -10; policy accept ; }'
+nft add rule inet devdrill input ip saddr <设备IP> tcp dport 1883 reject with tcp reset
+
+# 2) 解除（可完全回滚，无残留）
+nft delete table inet devdrill
+```
+
+**为什么这样最干净**：broker 与 archive 订阅服务**完全不被动到**（实测 `mosquitto NRestarts=0`、
+`mqtt-archive.service NRestarts=0`、本地订阅连接全程未断）⇒ retained 与订阅侧零扰动；
+独立 table + `policy accept` ⇒ 不匹配的流量不受影响；`delete table` 即彻底清除。
+
+**时序自动化**：把上面包成脚本，用 `setsid` 脱离 TAT 通道后台执行，与本地采集**同时启动**：
+
+```bash
+cat > /root/devdrill.sh <<'EOS'
+#!/bin/bash
+sleep 120                                     # T1：让环先灌满
+nft add table inet devdrill
+nft add chain inet devdrill input '{ type filter hook input priority -10; policy accept ; }'
+nft add rule inet devdrill input ip saddr __DEV_IP__ tcp dport 1883 reject with tcp reset
+echo "$(date -Is) RULE ADDED" >> /tmp/devdrill.log
+sleep 120                                     # T2：断连窗口长度
+nft delete table inet devdrill
+echo "$(date -Is) RULE REMOVED" >> /tmp/devdrill.log
+EOS
+chmod +x /root/devdrill.sh && setsid /root/devdrill.sh </dev/null >/dev/null 2>&1 &
+```
+⚠️ `setsid` + 重定向必须都要（TAT 通道会在主命令返回后回收进程组；实测加 `setsid` 后子进程存活）。
+⚠️ 执行前先 **dry-run**：建表→加规则→立即删，确认语法与"`nft list ruleset` 归零"。
+
+### 9.3 时序（本次实际，设备开机为 t=0）
+
+```
+t=0       烧录完成、设备启动（采集与之一同开始）
+t=0~303   APP_ERRLOG_BURST_DRILL=1 注入 1500 条（每拍 5 条）；t≈45 环满，之后持续覆盖
+t=120.6   规则生效 → 设备下一次 publish 被 RST → 立即断连  ← T1=120 s
+t=239.0   规则删除 → 5 s 后重连成功                        ← T2=120 s（窗口 118.4 s）
+t=246.5   已连上 broker，补发开始（1 条/秒）
+t≈303     注入停止（DRILL_TICKS=300 用尽）
+t≈525     待上报 归零 ⇒ 排空完成
+t=900     采集结束
+```
+**T1 取值依据**：环满发生在 t≈45 s（净积压 4 条/秒 ÷ 224 容量 ≈ 56 s）⇒ T1=120 s 留了 2.6 倍余量，
+确保"断连开始时环已满"。**T2 取值依据**：需 ≥ 2×keepalive(60 s) 才能让重连退避充分展开，
+又不至于挤压后面的排空时间（排空需 ≈222 s，本次留了 ≈600 s）。
+
+### 9.4 判据（10 条）
+
+| # | 判据 | 期望 |
+|---|---|---|
+| 1 | 断连被真实制造 | 串口 `MQTT: 与 broker 断开` 出现多次（间隔 ≈ 重连间隔 5~7.5 s）；`连接` 由 1 → 0 |
+| 2 | **断连期间积压保留** | `待上报` 保持高位不回落；`已上报` **停住不动** |
+| 3 | **重连后补发启动** | 重连成功后 `已上报` 恢复增长（≈1 条/秒） |
+| 4 | **最终排空** | `待上报` 末值 **0**；`写` 与 `head` 恒定不再变 |
+| 5 | 投递完整性 | 服务器侧**按 msg 内容去重**后的条数 ≈ 设备 `已上报` |
+| 6 | 断连埋点进环 | 环回吐出现 `=== [errlog] W MQTT: 与 broker 断开` |
+| 7 | **边沿过滤有效** | `DISCONNECTED` 事件数 ≫ 环内断连记录数（期望环内 = 1） |
+| 8 | 无崩溃 / 栈安全 | 崩溃 10 类全 0；`mqtt` 栈余量 ≥ 512 B |
+| 9 | 无泄漏 | PSRAM 最大空闲块不下降；内部堆历史最低不下探（或一次性下探后恒定） |
+| 10 | 工具判据 | `soak_check.py --expect-sha <注入版SHA8> --exclude-mark DRILL --expect-overwritten --expect-drain` **退出码 0** |
+
+### 9.5 本次实测结果（固件 `c794b6e2`，采集 900 s / 920 KB）
+
+- **判据 10** ⇒ 退出码 **0**（全部通过）。
+- 注入 1500 条；**断连窗口 118.4 s**；`DISCONNECTED` 事件 **22 次**。
+- 🔴 **环内断连记录 = 1 条**（判据 7）：`=== [errlog] t=119666ms W MQTT: 与 broker 断开（组件将自动重连）`。
+- 断连期间 `待上报` 恒 **222**、`已上报` 停在 92；恢复后 1 条/秒续增至 **364** ⇒ `待上报` 末 **0**。
+- 服务器侧：**去重 365 条 ↔ 设备 364 条（差 1，0.27%）** ⇒ 投递完整性成立。
+- 栈：`mqtt` 最低 **2564 B**；PSRAM 最大块恒 **7424 K**；`丢=0`。
+- 判据 7 的**源码依据**：`espressif__mqtt/mqtt_client.c` v1.1.0 中本事件由 `esp_mqtt_abort_connection()`
+  **无条件**发出（1005 行），而该函数**在连接/重连失败路径上也被调用**（2035 行、2043 行）
+  ⇒ 无条件埋点会在 broker 长期不可达时每 5 s 写一条（≈2880 条/4 h）⇒ 淹掉 16 KB 环。
+  **故判据取 `s_connected` 的下降沿**（只记"链路从正常变为异常"），重试次数交给 `s_failed` 计数。
+
+### 9.6 两处边界（必须知悉，不要读成"完全覆盖"）
+
+1. **环满场景下，断连记录可能来不及上报**：本次它写入时环已满（223 条待上报），排空过程中先被后续注入覆盖
+   ⇒ 服务器侧 `grep 与 broker 断开` = **0 条**。埋点的价值在**常态（环不满）**下成立；极端场景下能否上报
+   取决于"环容量 vs 覆盖速率"，这是固有取舍。
+2. **服务器副本出现 42 条重复投递**（原始 407 → 去重 365，≈11.5%）。已排除：archive 服务与 broker 均 `NRestarts=0`、
+   订阅连接全程未断（非重订阅/retained 重放；`errlog` 主题 `retain=0`）；设备侧无超时放弃（在飞峰值 1）
+   ⇒ 非设备重复 publish。剩余嫌疑是 **broker → subscriber 的 QoS1 重传**（archive 订阅 `-q 1`），
+   需 mosquitto 侧日志才能定论。**对系统正确性无影响**（设备 ack 由 PUBACK 驱动，与订阅侧无关）。
+   🔴 **但对后续对账有影响** ⇒ **对账必须"按 msg 内容去重"，且用上线通告行号切出本次记录**
+   （历史短测的 DRILL 记录会永久留在 `archive.log` 里，且与本次**逐字相同**，靠 `ts`/正文都无法区分）：
+   ```bash
+   B=$(grep -n 'fw":"<本次SHA8>' /var/lib/mqtt-archive/archive.log | tail -1 | cut -d: -f1)
+   awk -v b="$B" 'NR>b && /errlog/' /var/lib/mqtt-archive/archive.log | wc -l            # 本次收到的原始条数
+   awk -v b="$B" 'NR>b && /errlog/' /var/lib/mqtt-archive/archive.log      | grep -o '"msg":"[^"]*"' | sort -u | wc -l                                          # 去重后的条数
+   ```

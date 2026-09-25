@@ -3,8 +3,9 @@
  * @brief 错误档案的 MQTT 上报实现。设计依据与取舍见 mqtt_report.h 顶部。
  *
  * 结构概要：
- *   · 事件回调（运行在 **mqtt 组件自己的任务**上下文）只做三件事：
+ *   · 事件回调（运行在 **mqtt 组件自己的任务**上下文）只做**四件事**：
  *     置/清 `s_connected`、在 `PUBLISHED` 且 msg_id 匹配时 `errlog_ack()`、
+ *     断连时向错误档案写一条 W（见 `MQTT_EVENT_DISCONNECTED` 分支的说明）、
  *     计数。**不做任何网络或耗时操作**。
  *   · 上报任务（本模块自己的任务）每 1 s 一拍：超时放弃 → peek → publish。
  *   · 一次只允许一条在飞（in-flight=1）：既保证顺序与 `errlog` 的"最旧优先"
@@ -241,14 +242,50 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
              s_topic_errlog);
     break;
 
-  case MQTT_EVENT_DISCONNECTED:
+  case MQTT_EVENT_DISCONNECTED: {
+    /* 🔴 必须先取这个边沿标志，再置 `s_connected=false`（理由见下方埋点处）。 */
+    const bool was_connected = s_connected;
     s_connected = false;
     /* 🔴 在飞的那条**不推进 ack**。这是"至少一次"的落点：已发出但未收到
        PUBACK 的记录，重连后会被 `errlog_peek()` 再次取到并重发。
        若在这里 ack，它的投递状态就成了"既没成功、也被标记为已上报"。 */
     s_inflight_msg = -1;
     ESP_LOGW(TAG, "与 broker 断开（组件将自动重连）");
+
+    /* 🔴 断连要**进环**，但**只在"由连到断"的边沿上进（2026-09-25 补）。
+       ── 为什么要埋这个点 ──
+       起因是 8 h 长跑实测暴露的一处"假绿灯"：长跑期间串口记到 8 次
+       `W MQTT: 与 broker 断开`，而错误环统计 `写` **全程为 0** —— 于是
+       "环里没有错误"会被读成"没有错误"，实际是**这条错误根本没进环**。
+       环是现场留存的权威副本（USB 不插时串口什么也留不下），凡"值得事后
+       追溯"的事件都必须显式埋点 —— 与 `errlog.h` 顶部选"显式第二通道"
+       而非 `esp_log_set_vprintf()` 钩子是同一条逻辑。
+
+       ── 为什么不能无条件记 ──
+       查组件源码（`espressif__mqtt/mqtt_client.c` v1.1.0）：本事件由
+       `esp_mqtt_abort_connection()` **无条件**发出（见该文件 1005 行），
+       而该函数**在连接/重连失败路径上也被调用**（同文件 2035 行
+       `Error transport connect`、2043 行 `MQTT connect failed`）。
+       也就是说 broker 长期不可达时，每 `MQTT_RECONNECT_MS`(5 s) 就发一次
+       本事件 ⇒ 约 **2880 条/4 h**，16 KB 环（≈224 条）会被瞬间淹掉，
+       **真实错误反被覆盖** —— 埋点反而把环变成"断连垃圾桶"。
+       （顺带纠正一个读数：8 h 长跑判据里的"断连 8 次"**主要是重连失败
+        次数**，不是 8 次独立断连 —— 那 58.7 s 窗口内 7 次重连失败各发一条。）
+
+       ── 判据 ──
+       `was_connected == true` ⇒ 本次是"**链路从正常变为异常**"这一事件，
+       记一条；长时间离线期间的重试次数由 `s_failed` 计数与串口日志负责。
+       环的定位是**事件档案**，不是重试日志。
+
+       ── 上下文安全 ──
+       本回调运行在 esp-mqtt 自建任务（栈 6144）；`errlog_add()` 是纯内存写
+       + 锁（拿不到锁即丢弃并计数，**零阻塞**），不做网络或耗时操作
+       ⇒ 不违反文件顶部"回调不做网络/耗时操作"的约束。 */
+    if (was_connected) {
+      errlog_add('W', TAG, "与 broker 断开（组件将自动重连）");
+    }
     break;
+  }
 
   case MQTT_EVENT_PUBLISHED:
     /* QoS1 的投递确认。只有 msg_id 与在飞条匹配才算数。 */
