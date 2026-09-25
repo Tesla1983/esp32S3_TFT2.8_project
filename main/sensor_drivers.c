@@ -30,6 +30,64 @@ static bool s_bmp280_present = false;
 static bool s_aht20_present = false;
 
 /* ═══════════════════════════════════════════════════════════════════════
+ *  【第二梯队 · P1-2】运行期传感器掉线演练（默认 0 = 不编译进固件）
+ * ═══════════════════════════════════════════════════════════════════════
+ *  目的：`docs/robustness-assessment.md` §P1-2「传感器运行期掉线（热拔）」——
+ *        代码里已有降级路径、但**从未实测**。物理热拔要求人手在场且不可
+ *        复现；本开关在**驱动层**让触发命令返回失败，对调用方（main.c）
+ *        而言与"线掉了"完全同构：只看到一次非 ESP_OK 的返回。
+ *
+ *  为什么注入在 `*_start_*()` 而不是 `*_poll_*()`：
+ *        真实拔线的第一现场就是"触发命令发不出去"（I2C 写 NAK）。
+ *        start 失败 ⇒ `s_*_measuring` 不置位 ⇒ poll 分支**根本不会进** ⇒
+ *        这才与真拔线时 main.c 的走向逐字一致（若注入 poll，就凭空多走
+ *        了一条真拔线不会走的路径，测的就不是真场景了）。
+ *
+ *  取值：
+ *    0 = 关
+ *    1 = 只掉 AHT20   （单器件掉线 —— 最常见的杜邦线接触不良）
+ *    2 = 只掉 BMP280
+ *    3 = 两个一起掉   （这种才会让 HB_ENV_MEASUREMENT 真的断供）
+ *
+ *  时间窗（秒，自首次进入本函数起算）：
+ *        用**时间窗**而不是"掉了就永久"，这样一个窗口就能同时验证
+ *        「掉线期间的降级表现」与「插回后能否自愈」，不必分两次烧录。
+ *        前段与后段都取 >30 s —— 那是 HB_ENV_MEASUREMENT 的停滞阈值，
+ *        短于它则自愈判据验不出来（会误判成"自愈了"，其实是从没停滞过）。
+ *
+ *  ⚠️ 纪律与其它演练开关一致：默认 0；验收后必须改回 0 并重新编译、烧录、
+ *     回归。`#if` 把代码整段编译掉 ⇒ 释放固件与不启用时**逐字节等价**。
+ * ═══════════════════════════════════════════════════════════════════════ */
+#define APP_SENSOR_DROP_DRILL 0 /* 0=关 1=只看AHT20 2=只掉BMP280 3=都掉 */
+#define APP_SENSOR_DROP_START_S 60  /* 掉线窗口开始（秒） */
+#define APP_SENSOR_DROP_END_S 240   /* 掉线窗口结束（秒），此后视作"插回" */
+
+#if APP_SENSOR_DROP_DRILL != 0
+static int64_t s_drop_t0_us = 0;
+
+/**
+ * @brief 当前是否处于掉线窗口内。
+ *
+ * @param which 受影响的器件：1 = AHT20，2 = BMP280
+ * @return true = 演练要求本器件此刻"不应答"
+ * @note 两个器件共用同一个起算点（首次调用时刻），这样 AHT20 与 BMP280
+ *       的掉线边界严格对齐，不会出现一个先掉 5 s 的错位。
+ */
+static bool sr_drop_active(int which) {
+  if (APP_SENSOR_DROP_DRILL != 3 && APP_SENSOR_DROP_DRILL != which) {
+    return false;
+  }
+  if (s_drop_t0_us == 0) {
+    s_drop_t0_us = esp_timer_get_time();
+    return false; /* 起算点定在本拍，窗口从下一次调用开始算 */
+  }
+  const int64_t elapsed_s = (esp_timer_get_time() - s_drop_t0_us) / 1000000;
+  return (elapsed_s >= APP_SENSOR_DROP_START_S) &&
+         (elapsed_s < APP_SENSOR_DROP_END_S);
+}
+#endif /* APP_SENSOR_DROP_DRILL != 0 */
+
+/* ═══════════════════════════════════════════════════════════════════════
  *  AHT20
  * ═══════════════════════════════════════════════════════════════════════ */
 
@@ -66,6 +124,14 @@ static TickType_t s_aht20_trig_tick = 0;
 static bool s_aht20_measuring = false;
 
 esp_err_t sensor_env_start_aht20(void) {
+#if APP_SENSOR_DROP_DRILL != 0
+  /* 【P1-2 演练】掉线窗口内直接返回失败 = "芯片不应答"。
+     放在最前：真拔线时连写事务都发不出去，注入必须与它同构。 */
+  if (sr_drop_active(1)) {
+    s_aht20_measuring = false;
+    return ESP_ERR_TIMEOUT;
+  }
+#endif
   const uint8_t cmd[] = {0xAC, 0x33, 0x00};
   const esp_err_t ret = aht20_write_raw(cmd, 3);
   s_aht20_measuring = (ret == ESP_OK);
@@ -209,6 +275,13 @@ static TickType_t s_bmp280_trig_tick = 0;
 static bool s_bmp280_measuring = false;
 
 esp_err_t sensor_env_start_bmp280(void) {
+#if APP_SENSOR_DROP_DRILL != 0
+  /* 【P1-2 演练】同上，本处对应器件 = BMP280。 */
+  if (sr_drop_active(2)) {
+    s_bmp280_measuring = false;
+    return ESP_ERR_TIMEOUT;
+  }
+#endif
   const esp_err_t ret = bmp280_force_measurement(&s_bmp280_dev);
   s_bmp280_measuring = (ret == ESP_OK);
   s_bmp280_trig_tick = xTaskGetTickCount();
