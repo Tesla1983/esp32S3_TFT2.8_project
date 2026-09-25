@@ -1110,6 +1110,9 @@ static const char *gui_health_token(uint8_t health) {
   if ((health & GUI_HEALTH_BMP280_DOWN) != 0u) return "!BMP280";
   if ((health & GUI_HEALTH_AHT20_DOWN) != 0u) return "!AHT20";
   if ((health & GUI_HEALTH_ENV_STALL) != 0u) return "!ENV";
+  /* 【阶段 4.2】堆碎片放在**最后**判：不改变既有健康位的显示优先级
+     （屏幕只显示一个短码，先命中的赢）。 */
+  if ((health & GUI_HEALTH_HEAP_FRAG) != 0u) return "!HEAP";
   return "";
 }
 

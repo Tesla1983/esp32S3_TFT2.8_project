@@ -75,6 +75,7 @@ typedef struct {
 #define GUI_HEALTH_BMP280_DOWN (1u << 2) /**< BMP280 不存在/无应答 */
 #define GUI_HEALTH_AHT20_DOWN (1u << 3)  /**< AHT20 不存在/无应答 */
 #define GUI_HEALTH_ENV_STALL (1u << 4)   /**< 环境量心跳停滞（AHT20 或 BMP280 任一不出数） */
+#define GUI_HEALTH_HEAP_FRAG (1u << 5)   /**< 【阶段 4.2】内部堆碎片化（连续块跌破阈值） */
 
 /** 状态栏数据。 */
 typedef struct {

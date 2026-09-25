@@ -749,6 +749,14 @@ static void sensor_display_report_1hz(float temperature, float humidity,
     }
   }
 
+  /* 【阶段 4.2】内部堆碎片主动告警 ⇒ 一并合成进健康位。
+     复用既有的「健康位 → 屏幕标记 + 日志」机制，好处是不必新增一条观测接口，
+     且碎片告警也因此**在屏幕上可见**（不只串口/errlog/MQTT 可见），
+     与 P1-4 解决"静默降级"的初衷一致。 */
+  if (diag_heap_frag().frag_active) {
+    sensor_health |= GUI_HEALTH_HEAP_FRAG;
+  }
+
   /* 【P1-4 演练】注入一个假的降级位，让"健康位 → 界面标记 + 日志"
      这条链路真的被执行一次。注入点必须在**状态刷新之前** ——
      放在之后会变成"界面按 0x00 刷新、日志按 0xXX 记录"，两条证据不同源。 */
@@ -784,9 +792,9 @@ static void sensor_display_report_1hz(float temperature, float humidity,
       ESP_LOGI(TAG, "传感器健康位: 0x00 全部正常（%s）",
                (s_health_prev == 0xFFu) ? "首次检查" : "已恢复");
     } else {
-      /* 最长 9+13+15+14+12 = 63 字节，缓冲 96 足够（无需截断处理） */
+      /* 最长 9+13+15+14+12+10 = 73 字节，缓冲 96 足够（无需截断处理） */
       char hb[96];
-      snprintf(hb, sizeof(hb), "%s%s%s%s%s",
+      snprintf(hb, sizeof(hb), "%s%s%s%s%s%s",
                (sensor_health & GUI_HEALTH_IMU_DOWN) ? "IMU_DOWN " : "",
                (sensor_health & GUI_HEALTH_IMU_OVERRUN) ? "FIFO_OVERRUN "
                                                         : "",
@@ -794,7 +802,8 @@ static void sensor_display_report_1hz(float temperature, float humidity,
                                                         : "",
                (sensor_health & GUI_HEALTH_AHT20_DOWN) ? "AHT20_MISSING "
                                                        : "",
-               (sensor_health & GUI_HEALTH_ENV_STALL) ? "ENV_STALLED " : "");
+               (sensor_health & GUI_HEALTH_ENV_STALL) ? "ENV_STALLED " : "",
+               (sensor_health & GUI_HEALTH_HEAP_FRAG) ? "HEAP_FRAG " : "");
       ESP_LOGW(TAG, "传感器健康位: 0x%02X %s", (unsigned)sensor_health, hb);
     }
     s_health_prev = sensor_health;

@@ -62,6 +62,54 @@ static int s_task_count = 0;
 static TickType_t s_last_periodic_tick = 0;
 #define DIAG_PERIODIC_INTERVAL_MS 1000u
 
+/* ── 【阶段 4.2】堆碎片主动告警：阈值与状态 ──
+   判据推导与口径选择的完整理由见 diag.h 的说明块，这里只放"数"，
+   并把它们钉在编译期自检上。 */
+/** 健康基线（编译期常量）：本板实测 `largest_free_block` 的**恒定值**。
+ *  用途有两个，都**不是**用来当判据基线（判据基线用运行期收敛值）：
+ *    1) `DIAG_HEAP_FRAG_FLOOR` 的推导来源；
+ *    2) **开机自检**：若本机实测基线明显低于它，说明内存相关配置或环境变了
+ *       ⇒ 打一条 W 提示核对本常量。让这个数字**自审**，而不是悄悄过期。 */
+#define DIAG_HEAP_LARGEST_HEALTHY 31744u
+/** 硬兜底下限：largest 跌破此值 ⇒ **无条件**告警（不随基线漂移）。
+ *  取 16 384 B = 健康基线的一半 —— 与相对判据的 25% 形成两级：
+ *  下降 25% ⇒ 预警（碎片在累积）；下降 50% ⇒ 连续块已腰斩。 */
+#define DIAG_HEAP_FRAG_FLOOR 16384u
+/** 相对判据：`largest < BASE × (100 − 25)%` ⇒ 判为碎片。 */
+#define DIAG_HEAP_FRAG_DROP_PCT 25u
+/** 去抖：连续这么多拍（1 s/拍 ⇒ 3 s）都满足才确认。 */
+#define DIAG_HEAP_FRAG_DEBOUNCE 3u
+/** 预热：前这么多拍**只学基线、不判定**。
+ *  为什么必须有（2026-09-25 演练实测踩到）：基线是"本机健康上限"，若第一拍
+ *  就参与判定，一旦它是低值（演练注入 / 早期瞬态）就会被钉成基线，导致
+ *     · 告警文案自相矛盾（实测打出「基线 8192 B，阈值 6144 B，硬下限 16384 B」）；
+ *     · 相对判据被削弱到失效，只剩硬下限在兜；
+ *     · 硬下限提前生效 ⇒ 变成"开机即报"的假警。
+ *  预热期内只做"取最大值"，因此预热结束即得真基线（本板 = 31 744 B）。 */
+#define DIAG_HEAP_FRAG_WARMUP_SAMPLES 5u
+/* 编译期自检：硬兜底下限必须显著低于健康基线，否则健康机器一开机就误报。 */
+_Static_assert(DIAG_HEAP_FRAG_FLOOR < DIAG_HEAP_LARGEST_HEALTHY,
+               "堆碎片硬兜底下限必须低于健康基线，否则正常机器会持续误报");
+_Static_assert((DIAG_HEAP_FRAG_DROP_PCT > 0u) && (DIAG_HEAP_FRAG_DROP_PCT < 100u),
+               "堆碎片下降百分比必须落在 (0,100) 内");
+_Static_assert(DIAG_HEAP_FRAG_WARMUP_SAMPLES >= DIAG_HEAP_FRAG_DEBOUNCE,
+               "预热拍数应不小于去抖拍数，否则基线尚未收敛就开始判定");
+#if APP_HEAP_FRAG_DRILL == 1
+/* 演练时序自检：撤注时刻必须晚于"预热 + 去抖"的最短耗时（按 1 s/拍保守估计），
+   否则演练会在判据生效前就撤注 ⇒ 什么都验不到。 */
+_Static_assert(APP_HEAP_FRAG_DRILL_STOP_MS >=
+                   (DIAG_HEAP_FRAG_WARMUP_SAMPLES + DIAG_HEAP_FRAG_DEBOUNCE + 2u) * 1000u,
+               "演练撤注时刻太早：来不及走完预热 + 去抖 + 恢复三段");
+#endif
+
+static volatile uint32_t s_heap_largest_base = 0u; /* 本机基线，单调向上收敛 */
+static volatile uint32_t s_heap_largest_now = 0u;  /* 最近一次观测值（判据看到的那个） */
+static volatile uint32_t s_heap_frag_warmup = 0u;  /* 预热已完成的拍数 */
+static volatile uint32_t s_heap_frag_streak = 0u;  /* 连续满足判据的拍数 */
+static volatile bool s_heap_frag_active = false;   /* 是否处于告警态 */
+static volatile uint32_t s_heap_frag_events = 0u;  /* 累计进入告警态次数 */
+static bool s_heap_frag_boot_checked = false;      /* 开机自检是否已执行 */
+
 /* ────────────────────────────── 内部工具 ────────────────────────────── */
 
 /** 判断某个复位原因是否属于"真正的冷启动"（上电类）。
@@ -165,6 +213,120 @@ static const char *diag_reset_reason_str(esp_reset_reason_t r) {
   default:
     return "未识别";
   }
+}
+
+/* ────────────────────────────── 【阶段 4.2】堆碎片判据 ────────────────────────────── */
+
+/** 堆碎片判据的单步推进：输入观测到的最大连续块，输出是否处于告警态。
+ *
+ *  抽成独立函数的理由：**阈值 / 去抖 / 沿触发**三条规则集中在一处，不散落进
+ *  `diag_periodic` 的采样代码里 —— 这样"判据"是可单独推演、可复算的，
+ *  将来要给它写单测时也只依赖这一个入口。
+ *
+ *  ⚠️ 本函数**有副作用**（打日志 / 写 errlog / 改状态），只在 1 Hz 诊断节拍上
+ *     调用一次。它不参与任何业务控制流 —— "观测组件无副作用"指的是不影响业务，
+ *     不是"自己不写东西"（否则就报不出任何东西了）。
+ *
+ *  @param largest 本轮观测到的 `largest_free_block(MALLOC_CAP_INTERNAL)`（字节）。
+ */
+static void diag_heap_frag_step(uint32_t largest) {
+  /* ── 演练注入（默认整段编译掉）──
+     🔴 位置有两个硬要求：
+       ① 必须在**判据之前** —— 伪造的是喂给判据的观测输入，不是判据输出；
+       ② 必须在**预热之后** —— 预热期的任务是学基线，让它吃到伪值会把基线钉死
+          （2026-09-25 演练实测踩过：告警文案打出「基线 8192 B」，自相矛盾
+          且相对判据失效）。故注入条件里带了 `s_heap_frag_warmup >= 预热拍数`。
+     撤注由 STOP_MS 控制 ⇒ 同一次演练覆盖"报得出"与"停得下"两个方向。 */
+#if APP_HEAP_FRAG_DRILL == 1
+  if ((s_heap_frag_warmup >= DIAG_HEAP_FRAG_WARMUP_SAMPLES) &&
+      ((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) <
+       APP_HEAP_FRAG_DRILL_STOP_MS)) {
+    largest = 8192u;
+  }
+#endif
+
+  s_heap_largest_now = largest;
+
+  /* 基线收敛：取**最大值**（预热期与运行期都做）。碎片只会让 largest 下降
+     （健康时它是常数），所以历史最大值就是"这台机器曾经做到过的最大连续块"，
+     即健康上限。 */
+  if (largest > s_heap_largest_base) {
+    s_heap_largest_base = largest;
+  }
+  if (s_heap_largest_base == 0u) {
+    return; /* largest == 0 ⇒ 堆已无空闲，属异常采样，本拍不判定 */
+  }
+
+  /* 预热：只学基线、不判定。理由见 DIAG_HEAP_FRAG_WARMUP_SAMPLES 的注释。 */
+  if (s_heap_frag_warmup < DIAG_HEAP_FRAG_WARMUP_SAMPLES) {
+    s_heap_frag_warmup++;
+    return;
+  }
+
+  /* 开机自检（只做一次）：本机基线与文档记载的健康值差距过大 ⇒ 提示核对常量。
+     这**不是告警**（可能只是合法的配置差异），所以只打 W 且不入环。 */
+  if (!s_heap_frag_boot_checked) {
+    s_heap_frag_boot_checked = true;
+    const uint32_t tol = DIAG_HEAP_LARGEST_HEALTHY / 10u; /* 容差 10% */
+    if (s_heap_largest_base < (DIAG_HEAP_LARGEST_HEALTHY - tol)) {
+      ESP_LOGW(TAG,
+               "堆碎片：本机基线 %u B 明显低于文档记载的健康值 %u B（差 >10%%）"
+               " —— 请核对 diag.h 的 DIAG_HEAP_LARGEST_HEALTHY 是否已过期"
+               "（改过内存相关配置就会出现这种情况）",
+               (unsigned)s_heap_largest_base, (unsigned)DIAG_HEAP_LARGEST_HEALTHY);
+    }
+  }
+
+  const uint32_t threshold =
+      s_heap_largest_base - (s_heap_largest_base * DIAG_HEAP_FRAG_DROP_PCT / 100u);
+  /* 两条判据取"或"：相对下降（抓运行期逐渐碎化）OR 跌破硬下限（抓一开机就碎）。
+     🔴 硬下限必须**条件化**：仅当本机健康基线本身 ≥ 下限时才用它兜底。否则说明
+        这台机器的健康水平本来就低于该下限（**配置差异** —— 例如启用 TLS 后
+        mbedTLS 的静态/初始化缓冲把内部堆最大块压到 16 KB 以下），那时报的是
+        配置、不是碎片。条件化之前实测：只要基线低于下限，开机第一拍就打一条
+        假的 E 级告警（与"开机即碎"共用同一条路径，无法区分）。 */
+  const bool floor_applicable = (s_heap_largest_base >= DIAG_HEAP_FRAG_FLOOR);
+  const bool bad =
+      (largest < threshold) || (floor_applicable && (largest < DIAG_HEAP_FRAG_FLOOR));
+
+  if (!bad) {
+    s_heap_frag_streak = 0u;
+    if (s_heap_frag_active) {
+      s_heap_frag_active = false;
+      /* 恢复：W 级、**不入环**。理由同 heartbeat.c —— 恢复是正常事件，
+         写进 16 KB 环只会挤掉真正的故障记录。 */
+      ESP_LOGW(TAG, "堆碎片：已恢复 —— 内部堆最大连续块 %u B（基线 %u B，阈值 %u B）",
+               (unsigned)largest, (unsigned)s_heap_largest_base,
+               (unsigned)threshold);
+    }
+    return;
+  }
+
+  /* 去抖：连续 N 拍确认，挡掉"一次瞬时大分配把 largest 短暂拉低"的假阳性。 */
+  if (s_heap_frag_streak < DIAG_HEAP_FRAG_DEBOUNCE) {
+    s_heap_frag_streak++;
+  }
+  if (s_heap_frag_streak < DIAG_HEAP_FRAG_DEBOUNCE) {
+    return; /* 尚未达去抖次数 */
+  }
+  if (s_heap_frag_active) {
+    return; /* 已在告警态 ⇒ 沿触发，不重复写（防刷爆 16 KB 环，见陷阱 107） */
+  }
+
+  s_heap_frag_active = true;
+  s_heap_frag_events++;
+  ESP_LOGE(TAG,
+           "【堆碎片告警】内部堆最大连续块 %u B（基线 %u B，阈值 %u B，硬下限 %u B%s）"
+           " —— 总量不一定低，是**连续块**被切碎；≥%u B 的连续分配此时会失败",
+           (unsigned)largest, (unsigned)s_heap_largest_base, (unsigned)threshold,
+           (unsigned)DIAG_HEAP_FRAG_FLOOR,
+           floor_applicable ? "" : "【本机基线低于下限，本轮由相对判据触发】",
+           (unsigned)largest);
+  /* 入错误档案 ⇒ 经 MQTT 上报（`errlog_add` → mqtt_report 的 peek/ack 链路），
+     无人值守时也能事后复盘。写入频率已被 s_heap_frag_active 守卫限制为
+     "每次进入告警态一条"，不会刷爆 16 KB 环。 */
+  errlog_add('E', TAG, "【堆碎片告警】内部堆最大连续块 %u B（基线 %u B）",
+             (unsigned)largest, (unsigned)s_heap_largest_base);
 }
 
 /* ────────────────────────────── 对外接口 ────────────────────────────── */
@@ -350,6 +512,16 @@ void diag_periodic(void) {
   }
   s_blackbox.checksum = diag_checksum(&s_blackbox);
 
+  /* ── 2b. 【阶段 4.2】堆碎片主动告警 ──
+     这里只负责把**真实观测值**喂给判据；阈值 / 预热 / 去抖 / 沿触发 / 演练
+     注入全部在 `diag_heap_frag_step()` 内部 —— 判据与注入点放在一起，才能让
+     "注入一定发生在判据之前"这件事**不依赖调用方的写法**。
+     ⚠️ 传的是**真值** `int_largest`（不是被演练改过的值）：注入发生在
+        `diag_heap_frag_step` 内部、在**上面那段历史最低值统计之后** ⇒ 演练
+        绝不会污染 RTC 黑匣子的 `heap_internal_min_largest_block`（伪值跨复位
+        保留会毁掉真诊断），同时串口那行 `块31K` 也仍是真值。 */
+  diag_heap_frag_step((uint32_t)int_largest);
+
   /* ── 3. 打印一行汇总 ──
      一行放完便于串口长时间抓取后用脚本分析趋势。
      打印的是"历史最低余量"——单次采样没意义，最低值才是判断栈是否够用的依据。 */
@@ -497,3 +669,17 @@ void diag_note_twdt_timeout(void) {
 }
 
 const diag_blackbox_t *diag_blackbox_get(void) { return &s_blackbox; }
+
+diag_heap_frag_t diag_heap_frag(void) {
+  /* 只读、无副作用、无锁：五个字段都是 ≤32 位的标量，各自单独读；
+     Xtensa 上对齐单字读是原子的 ⇒ 不需要临界区就能拿到"单元素粒度自洽"的
+     快照（与 heartbeat_liveness() 同一论证）。跨字段可能差一拍，但本接口的
+     消费者（1 Hz 合成健康位）本来就只关心 frag_active 这一个布尔量。 */
+  diag_heap_frag_t snap = {0};
+  snap.inited = (s_heap_largest_base != 0u);
+  snap.frag_active = s_heap_frag_active;
+  snap.largest_now = s_heap_largest_now;
+  snap.largest_base = s_heap_largest_base;
+  snap.alert_count = s_heap_frag_events;
+  return snap;
+}
