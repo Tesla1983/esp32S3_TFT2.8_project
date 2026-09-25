@@ -58,14 +58,16 @@ static const char *TAG = "HEARTBEAT";
    放在一张表里，新增心跳源只需动这个表 + 在 main.c 加一个喂狗点，
    不用改本文件的任何逻辑。
 
-   ⚠️ **expect_ms 是「测量周期」，不是「计数间隔」**：`HB_ENV_MEASUREMENT`
-      在一个 5 s 周期内会被喂**两次**（AHT20 与 BMP280 各自完成时各喂一次，
-      见 main.c 的两处调用点），所以它的**计数**按 **0.4 Hz** 增长
-      （8 h soak 实测速率 20.0000 / **0.4000** / 0.1000 Hz），而不是 0.2 Hz。
-      判读增量时应看 {0,2} 的分布；若出现 +1，说明只有一路器件在出数 ——
-      那是**真实故障**，不是口径问题。
-      停滞判据用的是 budget_ms，与本值无关 ⇒ 本说明只是口径澄清，
-      不改变任何告警行为，也不需要改 expect_ms 的取值。 */
+   ⚠️ **expect_ms 是「测量周期」，不是「计数间隔」**。
+      历史口径（v1.16 及以前）：AHT20 与 BMP280 共用一条
+      `HB_ENV_MEASUREMENT`，一个 5 s 周期内被喂**两次** ⇒ 计数按 **0.4 Hz**
+      增长（8 h soak 实测 20.0000 / **0.4000** / 0.1000 Hz），判读时看
+      {0,2} 分布，出现 +1 就意味着"只有一路器件在出数"。
+      **【第四梯队 · 心跳拆两源】之后**：两个器件各一条独立源，
+      每条源在每个 5 s 周期内只被喂**一次** ⇒ 各自按 **0.2 Hz** 增长，
+      增量集合恒为 {0, 1} 且两条源**独立**判读 —— 任一条不再增长，
+      就是**那一个器件**的问题，不必再靠"增量为奇数"去反推是哪一个。
+      停滞判据用的是 budget_ms，与本值无关 ⇒ 本说明只是口径澄清。 */
 typedef struct {
   const char *name;   /* 日志里显示的名字 */
   uint32_t budget_ms; /* 本心跳源的停滞告警阈值（毫秒） */
@@ -75,7 +77,8 @@ typedef struct {
 /* ⚠️ 顺序必须与 hb_source_t 严格一致。 */
 static const hb_desc_t s_desc[HB_SOURCE_COUNT] = {
     [HB_SENSOR_ATTITUDE] = {"hb_sensor_attitude", 2000u, 50u},
-    [HB_ENV_MEASUREMENT] = {"hb_env_measurement", 30000u, 5000u},
+    [HB_ENV_AHT20] = {"hb_env_aht20", 30000u, 5000u},
+    [HB_ENV_BMP280] = {"hb_env_bmp280", 30000u, 5000u},
     [HB_WIFI_LINK] = {"hb_wifi_link", 60000u, 10000u},
 };
 
@@ -85,12 +88,14 @@ static const hb_desc_t s_desc[HB_SOURCE_COUNT] = {
    如果有人把 budget_ms 调到接近 expect_ms，这里会直接编译失败，
    而不是等到上板才以"周期性误报"的形式暴露 —— 上一次的教训。 */
 #define HB_BUDGET_SAFETY_FACTOR 4u
-_Static_assert((HB_SOURCE_COUNT == 3),
+_Static_assert((HB_SOURCE_COUNT == 4),
                "新增/删除心跳源后必须同步更新 s_desc 表与下面的断言");
 _Static_assert(2000u >= 50u * HB_BUDGET_SAFETY_FACTOR,
                "HB_SENSOR_ATTITUDE 停滞阈值相对产出周期余量不足");
 _Static_assert(30000u >= 5000u * HB_BUDGET_SAFETY_FACTOR,
-               "HB_ENV_MEASUREMENT 停滞阈值相对产出周期余量不足");
+               "HB_ENV_AHT20 停滞阈值相对产出周期余量不足");
+_Static_assert(30000u >= 5000u * HB_BUDGET_SAFETY_FACTOR,
+               "HB_ENV_BMP280 停滞阈值相对产出周期余量不足");
 _Static_assert(60000u >= 10000u * HB_BUDGET_SAFETY_FACTOR,
                "HB_WIFI_LINK 停滞阈值相对产出周期余量不足");
 
@@ -216,9 +221,11 @@ void heartbeat_report(void) {
      放在这里而不是 heartbeat_feed 里：feed 在 20 Hz 路径上，不必每拍都碰。 */
   twdt_poll_isr_event();
 
-  ESP_LOGI(TAG, "心跳计数: %s=%" PRIu32 "  %s=%" PRIu32 "  %s=%" PRIu32,
+  ESP_LOGI(TAG, "心跳计数: %s=%" PRIu32 "  %s=%" PRIu32 "  %s=%" PRIu32
+           "  %s=%" PRIu32,
            s_desc[HB_SENSOR_ATTITUDE].name, s_count[HB_SENSOR_ATTITUDE],
-           s_desc[HB_ENV_MEASUREMENT].name, s_count[HB_ENV_MEASUREMENT],
+           s_desc[HB_ENV_AHT20].name, s_count[HB_ENV_AHT20],
+           s_desc[HB_ENV_BMP280].name, s_count[HB_ENV_BMP280],
            s_desc[HB_WIFI_LINK].name, s_count[HB_WIFI_LINK]);
 }
 

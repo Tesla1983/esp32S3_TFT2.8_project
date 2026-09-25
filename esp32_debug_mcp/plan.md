@@ -1,3 +1,29 @@
+# ⛔ 状态：**设计草案，未立项、未实现（v1.17 明确标注）**
+
+本目录**只有这一份目录结构草图**，没有任何代码；`esp32-debug-mcp/` 这个包
+**不存在**于本机、也不在任何依赖里。
+
+> **为什么保留而不是删掉**：它是一个"把 GDB / OpenOCD / esptool / idf.py 封装成
+> MCP 工具"的形态设计，作为**技术选项留档**有价值（例如将来真要做多芯片调试面板时，
+> 这份分层——`mcp_server`（协议薄层）/ `debug_backend`（硬件交互）/ `database`（芯片
+> 静态数据）——可以直接复用）。
+>
+> **为什么暂不实现（v1.17 结论）**：本项目当前的调试需求已经用**更薄的工具**满足了，
+> 再做一层 MCP 只会增加维护面而收益为零 ——
+> · 构建/烧录：`.workbuddy/run_idf.py`（唯一受支持的 idf.py 入口）
+> · 复位：`.workbuddy/reset_cycles.py`（走 esptool `--before default_reset`，
+>   实测 20/20；原因见该文件头与陷阱库第 108 条）
+> · 日志：`.workbuddy/soak_capture.py` + `tools/log_query.py` + `tools/soak_check.py`
+> · 官方文档问答：`espressif-docs` MCP
+> · 在线调试：OpenOCD + GDB 直连（见 `docs/jtag-debugging.md`）
+>
+> ⚠️ 因此**不要**把下面的目录树当作"已有能力"引用；引用前先看这一行状态。
+
+---
+
+以下为原始设计草案（未实现）：
+
+```
 esp32-debug-mcp/
 │
 ├── README.md
@@ -77,3 +103,6 @@ esp32-debug-mcp/
             ├── __init__.py
             ├── test_debug.py
             └── test_flash.py
+```
+
+（草案结束 — 未实现，见文件头状态说明）

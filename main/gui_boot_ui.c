@@ -76,7 +76,7 @@ void gui_boot_ui_create(void) {
   s_scr_boot = lv_obj_create(NULL);
   lv_obj_set_style_bg_color(s_scr_boot, C_BG, LV_PART_MAIN);
   lv_obj_set_style_bg_opa(s_scr_boot, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_remove_flag(s_scr_boot, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(s_scr_boot, false);
 
   lv_obj_t *title = gui_add_label(s_scr_boot, "ATTITUDE SENSOR",
                                   &lv_font_montserrat_20, C_TEXT);
@@ -104,7 +104,7 @@ void gui_boot_ui_create(void) {
   lv_obj_set_style_bg_color(s_bar_boot, C_SENSOR_GREEN, LV_PART_INDICATOR);
   lv_obj_set_style_bg_opa(s_bar_boot, LV_OPA_COVER, LV_PART_INDICATOR);
   lv_obj_set_style_radius(s_bar_boot, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-  lv_obj_remove_flag(s_bar_boot, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(s_bar_boot, false);
 
   s_lbl_boot_pct = gui_add_label(s_scr_boot, "0%", &lv_font_montserrat_26, C_TEXT);
   lv_obj_align(s_lbl_boot_pct, LV_ALIGN_TOP_MID, 0, BOOT_PCT_Y);

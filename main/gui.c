@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "esp_timer.h" /* 【第四梯队 · R5-3】LVGL 锁等待计时 */
 #include "gui_boot_ui.h"
 #include "gui_draw.h"
 #include "gui_theme.h"
@@ -257,7 +258,7 @@ static lv_obj_t *gui_add_panel(lv_obj_t *parent, int32_t x, int32_t y,
   lv_obj_set_style_border_width(panel, 1, LV_PART_MAIN);
   lv_obj_set_style_border_color(panel, C_LINE, LV_PART_MAIN);
   lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN);
-  lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(panel, false);
   return panel;
 }
 
@@ -501,8 +502,12 @@ static void gui_create_statusbar(lv_obj_t *root) {
   lv_obj_remove_style_all(s_wifi_icon);
   lv_obj_set_size(s_wifi_icon, WIFI_ICON_W, WIFI_ICON_H);
   lv_obj_set_pos(s_wifi_icon, WIFI_ICON_X, WIFI_ICON_Y);
-  /* 用非弃用接口：gui.c 里其余 lv_obj_remove_flag(...,LV_OBJ_FLAG_SCROLLABLE)
-     是历史写法（编译期弃用告警，非错误），新代码不再沿用。 */
+  /* 【第四梯队】用非弃用接口 lv_obj_set_scrollable()。
+     v1.15 加这个图标时本文件其余 10 处还在用历史写法
+     `lv_obj_remove_flag(..., LV_OBJ_FLAG_SCROLLABLE)`（编译期弃用告警，
+     非错误）；v1.17 已把那 10 处 + gui_boot_ui.c 的 2 处一并换成
+     per-flag setter ⇒ 全工程弃用告警清零（等价性依据见 lvgl 9.6.0
+     src/core/lv_obj.c：弃用包装函数内部就是调这些 setter）。 */
   lv_obj_set_scrollable(s_wifi_icon, false);
   lv_canvas_set_buffer(s_wifi_icon, s_wifi_buf, WIFI_ICON_W, WIFI_ICON_H,
                        LV_COLOR_FORMAT_RGB565);
@@ -562,10 +567,10 @@ static void gui_dial_place_labels(float roll_deg, float pitch_deg) {
     const float dx = px - cx;
     const float dy = py - cy;
     if (sqrtf(dx * dx + dy * dy) > 108.0f) { /* 贴住刻度环/窗口外就不显示 */
-      lv_obj_add_flag(s_ladder_lbl[i], LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_hidden(s_ladder_lbl[i], true);
       continue;
     }
-    lv_obj_remove_flag(s_ladder_lbl[i], LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_ladder_lbl[i], false);
     /* 标签父对象是外框，画布在外框里内缩了 DIAL_INSET，坐标要补回来 */
     lv_obj_set_pos(s_ladder_lbl[i],
                    (int32_t)lroundf(px + (float)DIAL_INSET) -
@@ -592,12 +597,12 @@ static void gui_create_dial(lv_obj_t *root) {
   lv_obj_set_style_border_width(s_dial_case, DIAL_INSET, LV_PART_MAIN);
   lv_obj_set_style_border_color(s_dial_case, C_LINE, LV_PART_MAIN);
   lv_obj_set_style_pad_all(s_dial_case, 0, LV_PART_MAIN);
-  lv_obj_remove_flag(s_dial_case, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(s_dial_case, false);
   /* 🔴 【UI 重构】表盘只属于 ③ 页：② 页是桌面时钟、没有表盘位置，
      所以创建后**立刻隐藏**。首次切到 ③ 时由 gui_attitude_place_dial()
      迁移到 s_scr_attitude 并解除隐藏；切回 ② 时重新隐藏。
      不加这一句的话，② 页会一直显示这块 228x228 表盘（它会盖住时钟）。 */
-  lv_obj_add_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_dial_case, true);
 
   if (!gui_draw_init()) {
     return; /* 缓冲没拿到：只留外框，其它面板不受影响 */
@@ -608,7 +613,7 @@ static void gui_create_dial(lv_obj_t *root) {
   lv_obj_remove_style_all(s_dial_canvas);
   lv_obj_set_size(s_dial_canvas, DIAL_PX, DIAL_PX);
   lv_obj_center(s_dial_canvas);
-  lv_obj_remove_flag(s_dial_canvas, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(s_dial_canvas, false);
   lv_canvas_set_buffer(s_dial_canvas, gui_draw_buffer(), DIAL_PX, DIAL_PX,
                        LV_COLOR_FORMAT_RGB565);
 
@@ -734,7 +739,7 @@ static void gui_create_main_ui(void) {
   lv_obj_t *root = s_scr_main;
   lv_obj_set_style_bg_color(root, C_BG, LV_PART_MAIN);
   lv_obj_set_style_bg_opa(root, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(root, false);
 
   gui_create_statusbar(root);
   gui_create_dial(root);
@@ -754,7 +759,7 @@ static void gui_create_attitude_ui(void) {
   s_scr_attitude = lv_obj_create(NULL);
   lv_obj_set_style_bg_color(s_scr_attitude, C_BG, LV_PART_MAIN);
   lv_obj_set_style_bg_opa(s_scr_attitude, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_remove_flag(s_scr_attitude, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(s_scr_attitude, false);
 
   /* 【P1-4】健康位详码（左上角，红色，14 号）。
      文本初值为空串 ⇒ 健康时零宽度、不可见（用户要求"故障时才浮现"）。
@@ -790,6 +795,64 @@ static void gui_create_attitude_ui(void) {
 
 /** @brief 把 ADI 表盘摆到当前页面该在的位置（含对象迁移）。 */
 static void gui_attitude_place_dial(void);
+
+/* ══════════ 【第四梯队 · R5-3】LVGL 锁竞争量化判据 ══════════
+ *  R5 第 3 条原文：`esp_lvgl_port` 建的 LVGL 任务**核与优先级未显式指定**，
+ *  它要与 sensor_display_task（core1, prio 3）争 `lvgl_port_lock`，而
+ *  sensor_display_task 每 50 ms 都要拿这把锁刷 GUI —— **锁竞争路径从未做过
+ *  延迟上界分析**。当时的结论是"没有可观测手段 ⇒ 先补判据再决定动不动"，
+ *  本块就是那个判据。
+ *
+ *  做法：只在**取锁**前后各读一次 esp_timer（无锁、无堆、两次数十 ns），
+ *  记录本次开机以来的最大等待与此前是否取锁超时。三个量都只增不减
+ *  （最大等待在每次刷新里被读走后清零，见 gui_lock_stats）。
+ *
+ *  ⚠️ 为什么不用"平均等待"：平均值会把最要命的尖峰摊平；锁竞争的危害
+ *     全部体现在**长尾**上（拖长 sensor_display_task 的单拍 ⇒ 逼近 TWDT）。
+ *     所以这里只保留 **max** —— 它直接给出"单拍被锁拖长多少"的上界。
+ * ═══════════════════════════════════════════════════════════════════════ */
+static volatile uint32_t s_lock_max_us = 0;   /* 自上次取走以来的最大等待 */
+static volatile uint32_t s_lock_worst_us = 0; /* 本次开机以来的最大等待 */
+static volatile uint32_t s_lock_count = 0;    /* 取锁总次数 */
+static volatile uint32_t s_lock_timeout = 0;  /* 取锁超时（返回 false）次数 */
+
+/** @brief 取 LVGL 锁并计入锁竞争统计。语义与 `lvgl_port_lock()` 完全一致。 */
+static bool gui_lock(uint32_t timeout_ms) {
+  const int64_t t0 = esp_timer_get_time();
+  const bool ok = lvgl_port_lock(timeout_ms);
+  const uint32_t wait_us = (uint32_t)(esp_timer_get_time() - t0);
+  s_lock_count++;
+  if (wait_us > s_lock_max_us) {
+    s_lock_max_us = wait_us;
+  }
+  if (wait_us > s_lock_worst_us) {
+    s_lock_worst_us = wait_us;
+  }
+  if (!ok) {
+    s_lock_timeout++;
+  }
+  return ok;
+}
+
+void gui_lock_stats(uint32_t *max_us, uint32_t *worst_us, uint32_t *count,
+                    uint32_t *timeouts) {
+  /* 读走即清零：max_us 的语义是"**本窗口内**的最大等待"，供 1 Hz 判读；
+     而 worst_us 是开机以来的极值，永不清零（用于回答"到底有没有上界"）。 */
+  const uint32_t m = s_lock_max_us;
+  s_lock_max_us = 0;
+  if (max_us) {
+    *max_us = m;
+  }
+  if (worst_us) {
+    *worst_us = s_lock_worst_us;
+  }
+  if (count) {
+    *count = s_lock_count;
+  }
+  if (timeouts) {
+    *timeouts = s_lock_timeout;
+  }
+}
 
 esp_err_t gui_init(void) {
   if (lcd_get_panel() == NULL || lcd_get_io() == NULL) {
@@ -834,7 +897,7 @@ esp_err_t gui_init(void) {
   }
 
   /* 超时不用 0：LVGL 任务刚启动时可能短暂持锁 */
-  if (!lvgl_port_lock(1000)) {
+  if (!gui_lock(1000)) {
     ESP_LOGE(TAG, "等待 LVGL 锁超时，界面未创建");
     return ESP_ERR_TIMEOUT;
   }
@@ -937,7 +1000,7 @@ void gui_update_attitude(const gui_attitude_t *attitude) {
     return;
   }
 
-  if (!lvgl_port_lock(100)) {
+  if (!gui_lock(100)) {
     ESP_LOGW(TAG, "LVGL 锁超时，丢弃本帧姿态");
     return;
   }
@@ -984,7 +1047,7 @@ void gui_update_env(const gui_env_t *env) {
     return;
   }
 
-  if (!lvgl_port_lock(100)) {
+  if (!gui_lock(100)) {
     ESP_LOGW(TAG, "LVGL 锁超时，丢弃本次环境数据");
     return;
   }
@@ -1094,7 +1157,7 @@ void gui_update_status(const gui_status_t *status) {
     return;
   }
 
-  if (!lvgl_port_lock(100)) {
+  if (!gui_lock(100)) {
     ESP_LOGW(TAG, "LVGL 锁超时，丢弃本次状态更新");
     return;
   }
@@ -1315,7 +1378,7 @@ void gui_boot_finish(void) {
   if (s_scr_main == NULL || !gui_boot_active()) {
     return; /* 幂等：非 GUI 主线（无主页面）或已切页 */
   }
-  if (!lvgl_port_lock(1000)) {
+  if (!gui_lock(1000)) {
     ESP_LOGW(TAG, "LVGL 锁超时，引导页未能切换");
     return;
   }
@@ -1352,7 +1415,7 @@ static void gui_attitude_place_dial(void) {
     lv_obj_set_parent(s_dial_case, s_scr_attitude);
     lv_obj_align(s_dial_case, LV_ALIGN_TOP_MID, 0, ATTITUDE_DIAL_TOP);
     /* 解除 ② 页期间的隐藏（见下方 else 分支注释）：③ 页必须可见。 */
-    lv_obj_remove_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_dial_case, false);
     /* ③ 页只有表盘一个可见子对象 ⇒ 提到最前，保证压在最底层（未来若给 ③ 页
        加别的叠加元素，表盘仍在它们之下，符合"表盘是背景"的直觉）。 */
     lv_obj_move_to_index(s_dial_case, 0);
@@ -1368,7 +1431,7 @@ static void gui_attitude_place_dial(void) {
        当时 ② 页还没有时钟元素，所以旧版看不出问题；现在必须显式隐藏。 */
     lv_obj_set_parent(s_dial_case, s_scr_main);
     lv_obj_align(s_dial_case, LV_ALIGN_TOP_MID, 0, DIAL_TOP);
-    lv_obj_add_flag(s_dial_case, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_dial_case, true);
   }
 }
 
@@ -1382,7 +1445,7 @@ void gui_page_show(gui_page_t page) {
   if (page == s_page) {
     return; /* 幂等：重复请求同一页面不应触发整屏重画 */
   }
-  if (!lvgl_port_lock(100)) {
+  if (!gui_lock(100)) {
     ESP_LOGW(TAG, "LVGL 锁超时，切页未生效");
     return;
   }

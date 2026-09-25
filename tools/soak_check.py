@@ -183,6 +183,17 @@ class Report:
     hb_last: dict[str, int] = field(default_factory=dict)
     hb_rates: dict[str, float] = field(default_factory=dict)
 
+    # 【第四梯队 · R5】并发观测量（main.c 的 `└ 并发:` 行）。回答 R5 剩余两条：
+    #   拍间隔峰值 → "跨核 IPI / 缓存抖动到底有没有可观测量级的影响"；
+    #   锁极值/超时 → "LVGL 锁竞争的上界是多少、有没有真的取不到锁"。
+    # 分两桶：常规拍 = 随机干扰；含汇聚块的拍 = 每 1 s 一次的确定性成本。
+    conc_samples: int = 0
+    conc_gap_plain_max_ms: int = 0   # 常规拍间隔峰值（目标 50 ms）
+    conc_gap_report_max_ms: int = 0  # 含 1 Hz 汇聚块那一拍的间隔峰值
+    conc_lock_max_us: int = 0       # LVGL 锁等待「本秒 max」峰值
+    conc_lock_worst_us: int = 0     # LVGL 锁等待「开机以来极值」末值
+    conc_lock_timeouts: int = 0     # 取锁超时累计末值（非 0 = 有调用点没拿到锁）
+
     mqtt_last: dict[str, int] = field(default_factory=dict)
     mqtt_samples: int = 0
     mqtt_connected_ever: bool = False
@@ -382,6 +393,30 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
     else:
         r.notes.append("心跳行不足 2 条 ⇒ 频率判据未生效")
 
+    # ── 7b. 并发观测量（【第四梯队 · R5】main.c 的 `└ 并发:` 行）──────────────
+    # 行样本（v1.17 起）：
+    #   I (12000) MAIN:   └ 并发: core1 拍间隔 常规 max=53 ms / 含汇聚块 max=87 ms
+    #                   | LVGL 锁 max=120 us 极值=430 us 取锁=1180 超时=0
+    # 分两桶的理由：每 1 Hz 窗口里恰好有一拍要跑汇聚块（打 7 行日志 + diag +
+    # 心跳 + 本行），那一拍必然更长 ⇒ 混在一起统计会让确定性成本掩盖随机干扰。
+    #   常规拍 = R5-1 要的量（跨核 IPI / 抢占）；含汇聚块 = 确定性成本，单列。
+    # ⚠️ 该行只在 v1.17 及以后存在 ⇒ 老日志解析不到，只记说明、不算失败。
+    conc = []
+    for l in lines:
+        m = re.search(r"└ 并发: core1 拍间隔 常规 max=(\d+) ms / 含汇聚块 max=(\d+) ms "
+                      r"\| LVGL 锁 max=(\d+) us 极值=(\d+) us 取锁=(\d+) 超时=(\d+)", l)
+        if m:
+            conc.append(tuple(int(g) for g in m.groups()))
+    if conc:
+        r.conc_samples = len(conc)
+        r.conc_gap_plain_max_ms = max(c[0] for c in conc)
+        r.conc_gap_report_max_ms = max(c[1] for c in conc)
+        r.conc_lock_max_us = max(c[2] for c in conc)
+        r.conc_lock_worst_us = conc[-1][3]
+        r.conc_lock_timeouts = conc[-1][5]
+    else:
+        r.notes.append("未解析到「└ 并发」行 ⇒ R5 观测量未生效（v1.17 以前的日志没有此行）")
+
     # ── 8. MQTT 统计 ──────────────────────────────────────────────────────────
     mq = [_kv_ints(m.group(1)) for l in lines
           if (m := re.search(r"DIAG: mqtt: (.+)$", l.strip()))]
@@ -543,8 +578,22 @@ def render(r: Report, expect_sha: str | None) -> str:
         A("心跳实际频率（判读看增量，不看单点值）:")
         for k, v in sorted(r.hb_rates.items()):
             A(f"   {k:22s} {v:.3f} Hz   （{r.hb_first.get(k, 0)} → {r.hb_last.get(k, 0)}）")
-        A("   ℹ️ 参考值：hb_sensor_attitude≈20 Hz；hb_env_measurement≈0.4 Hz（两传感器各喂一次）；"
-          "hb_wifi_link≈0.1 Hz")
+        A("   ℹ️ 参考值（v1.17 起心跳拆两源）：hb_sensor_attitude≈20 Hz；"
+          "hb_env_aht20≈0.2 Hz；hb_env_bmp280≈0.2 Hz；hb_wifi_link≈0.1 Hz")
+        A("   ℹ️ v1.16 及以前为 hb_env_measurement≈0.4 Hz（两器件共用一条，各喂一次）")
+    A("")
+
+    # 并发（【第四梯队 · R5】）
+    if r.conc_samples:
+        A(f"并发观测量（{r.conc_samples} 个样本；R5 剩余两条的量化判据）:")
+        A(f"   core1 拍间隔：常规拍峰值 {r.conc_gap_plain_max_ms} ms（目标 50 ms）"
+          f"；含汇聚块那拍峰值 {r.conc_gap_report_max_ms} ms")
+        A(f"   LVGL 锁等待：本秒 max 峰值 {r.conc_lock_max_us} us，"
+          f"开机以来极值 {r.conc_lock_worst_us} us")
+        if r.conc_lock_timeouts:
+            A(f"   ❌ 取锁超时累计 {r.conc_lock_timeouts} 次（有调用点没拿到锁）")
+        else:
+            A("   ✅ 取锁超时 0 次")
     A("")
 
     # MQTT
@@ -735,6 +784,14 @@ def main() -> int:
                 "psram_largest_last_k": r.psram_largest_last_k,
             },
             "stacks": r.stacks, "hb_rates": {k: round(v, 4) for k, v in r.hb_rates.items()},
+            "concurrency": {
+                "samples": r.conc_samples,
+                "loop_gap_plain_max_ms": r.conc_gap_plain_max_ms,
+                "loop_gap_report_max_ms": r.conc_gap_report_max_ms,
+                "lock_max_us": r.conc_lock_max_us,
+                "lock_worst_us": r.conc_lock_worst_us,
+                "lock_timeouts": r.conc_lock_timeouts,
+            },
             "mqtt": {"last": r.mqtt_last, "samples": r.mqtt_samples,
                      "connected_ever": r.mqtt_connected_ever,
                      "inflight_max": r.mqtt_inflight_max},

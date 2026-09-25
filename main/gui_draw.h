@@ -117,7 +117,12 @@ bool gui_draw_ready(void);
 void gui_adi_render(float roll_deg, float pitch_deg, bool valid);
 
 /** 通用钳位。原为 gui.c 里的 static 函数，提为头文件 static inline
- *  ⇒ 全工程只有这一份实现（gui.c 的 gui_update_attitude 也用它）。 */
+ *  ⇒ 全工程只有这一份实现。
+ *  使用者：gui.c 的 gui_update_attitude、gui_draw.c 的球面投影、
+ *          main.c 的互补滤波积分步长 dt 钳位。
+ *  ⚠️ 本注释在 v1.16 及以前**不准确**：当时 main.c 另有一份逐字相同的
+ *     `imu_clampf()`（详见 main.c 的去重说明）。v1.17 已删掉那份，
+ *     "全工程只有这一份"自此与事实一致。 */
 static inline float gui_clampf(float v, float lo, float hi) {
   if (v < lo) {
     return lo;

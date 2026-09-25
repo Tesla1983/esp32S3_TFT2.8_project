@@ -74,7 +74,7 @@ typedef struct {
 #define GUI_HEALTH_IMU_OVERRUN (1u << 1) /**< 本秒内 FIFO 发生溢出（批读跟不上） */
 #define GUI_HEALTH_BMP280_DOWN (1u << 2) /**< BMP280 不存在/无应答 */
 #define GUI_HEALTH_AHT20_DOWN (1u << 3)  /**< AHT20 不存在/无应答 */
-#define GUI_HEALTH_ENV_STALL (1u << 4)   /**< 环境量心跳停滞（两器件都不出数） */
+#define GUI_HEALTH_ENV_STALL (1u << 4)   /**< 环境量心跳停滞（AHT20 或 BMP280 任一不出数） */
 
 /** 状态栏数据。 */
 typedef struct {
@@ -97,6 +97,18 @@ typedef struct {
     uint8_t weekday;      /* 0..6，0 = 星期日 */
     uint8_t sensor_health;/* 【P1-4】传感器健康位（GUI_HEALTH_*）；0 = 全部正常 */
 } gui_status_t;
+
+/* ══════════ 【第四梯队 · R5-3】LVGL 锁竞争统计 ══════════
+   R5 第 3 条（"锁竞争路径未做延迟上界分析"）此前判为**无观测手段可量化**，
+   故"先补判据再决定动不动" —— 本接口就是那个判据。
+
+   语义：
+     · `max_us`   = **自上次调用以来**的最大取锁等待（读走即清零，供 1 Hz 判读）
+     · `worst_us` = **本次开机以来**的最大取锁等待（永不清零 ⇒ 回答"有没有上界"）
+     · `count` / `timeouts` = 累计取锁次数 / 取锁超时次数（只增）
+   四个出参都是只读快照，任一可传 NULL。 */
+void gui_lock_stats(uint32_t *max_us, uint32_t *worst_us, uint32_t *count,
+                    uint32_t *timeouts);
 
 /**
  * @brief 初始化 LVGL port 与主界面（必须在 lcd_init() 之后、且不再调用 lcd_test_*）

@@ -28,6 +28,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "gui.h"
+#include "gui_draw.h" /* 【第四梯队】gui_clampf()（全工程唯一的钳位实现） */
 #include "gyro_tempcal.h"
 #include "heartbeat.h"
 #include "i2cdev.h"
@@ -599,20 +600,17 @@ static void lvgl_benchmark_init(void) {
 #define IMU_DT_MIN_S 0.001f
 #define IMU_DT_MAX_S 0.100f
 
-/**
- * @brief 把浮点值限制在 [lo, hi]（与 gui.c 的 gui_clampf 同语义）
- *        不用 IDF 的 clampf()：newlib/工具链没有该符号，
- *        直接调会被隐式声明告警而非报错，运行时才炸。
- */
-static float imu_clampf(float v, float lo, float hi) {
-  if (v < lo) {
-    return lo;
-  }
-  if (v > hi) {
-    return hi;
-  }
-  return v;
-}
+/* 【第四梯队 · 去重】原先这里有一份与 `gui_draw.h` 的 `gui_clampf()`
+   **逐字相同**的 `imu_clampf()`，而 gui_draw.h 的注释却写"全工程只有这一份
+   实现"—— 两份实现是事实，那条注释不准确。本批删掉本文件这份，改用共享实现
+   （`gui_draw.h` 的 static inline），于是注释重新成立。
+   取舍说明：这让 main.c 多包含了一个"绘图层"头文件。之所以仍这么做，是因为
+   项目里没有通用的 utils 头，而 `gui_draw.h` 那份是**先提出来准备共用**的
+   （原注释："原为 gui.c 里的 static 函数，提为头文件 static inline ⇒ 全工程
+   只有这一份实现（gui.c 的 gui_update_attitude 也用它）"）—— 与其新造一个
+   模块放 8 行钳位，不如兑现那句注释。
+   ⚠️ 仍然**不用** IDF 的 `clampf()`：newlib/工具链没有该符号，直接调只会得到
+      隐式声明告警而非报错，运行时才炸。 */
 
 // i2cdev 设备描述符与 AHT20/BMP280 的读写封装已移至 sensor_drivers.c
 // （2026-09-24 抽取，行为等价）。本文件只保留业务编排与日志措辞。
@@ -1104,11 +1102,14 @@ static void sensor_display_poll_env(float *temperature, float *humidity,
     if (ret_aht == ESP_OK) {
       *env_temp_valid = true;
       env_publish(*temperature, *humidity, *pressure, *env_temp_valid);
-      /* 【阶段 2b】L3 心跳：环境量流水线关口（AHT20 侧）。
-         AHT20 与 BMP280 只要**任一**真实出数就算这条流水线健康 ——
-         两个器件是同一根 I2C 总线上的独立设备，一个坏了不该让另一个
-         也跟着报故障。所以两处都喂同一个 HB_ENV_MEASUREMENT。 */
-      heartbeat_feed(HB_ENV_MEASUREMENT);
+      /* 【阶段 2b / 第四梯队】L3 心跳：环境量流水线关口（**AHT20 自己那条**）。
+         2026-09-25 拆两源：原先 AHT20 与 BMP280 共用一条
+         HB_ENV_MEASUREMENT（"任一器件出数即健康"）⇒ 单器件掉线会被另一个
+         器件**喂饱**，心跳不动、ENV_STALL 也不置位（P1-2 实测：只掉 AHT20
+         时屏幕/ringlog/errlog 三通道零痕迹，只有串口留 36 条 W）。
+         现在每个器件各一条独立源 —— 一个器件不出数只影响它自己那一源，
+         既保住了"一个坏了不连带另一个"，又让单器件掉线**可见**。 */
+      heartbeat_feed(HB_ENV_AHT20);
     } else if (ret_aht != ESP_ERR_NOT_FINISHED) {
       ESP_LOGW(TAG, "AHT20 read failed (ret=%d), keeping last values",
                ret_aht);
@@ -1125,9 +1126,9 @@ static void sensor_display_poll_env(float *temperature, float *humidity,
     if (ret_p == ESP_OK) {
       *pressure = pressure_pa / 1000.0f; /* Pa -> kPa */
       env_publish(*temperature, *humidity, *pressure, *env_temp_valid);
-      /* 【阶段 2b】L3 心跳：环境量流水线关口（BMP280 侧）。
-         与 AHT20 侧共用一个心跳源，任一器件出数即算健康。 */
-      heartbeat_feed(HB_ENV_MEASUREMENT);
+      /* 【阶段 2b / 第四梯队】L3 心跳：环境量流水线关口（**BMP280 自己那条**）。
+         与 AHT20 侧各喂各的源，理由见上面 AHT20 分支的注释。 */
+      heartbeat_feed(HB_ENV_BMP280);
     } else if (ret_p != ESP_ERR_NOT_FINISHED) {
       ESP_LOGW(TAG, "BMP280 read failed (ret=%d), keeping last values", ret_p);
     }
@@ -1144,14 +1145,19 @@ static void sensor_display_poll_env(float *temperature, float *humidity,
  *
  * 读写分工：
  *   · temperature/humidity/pressure、roll/pitch/yaw 只读（用于状态栏与 1 Hz 日志）；
- *   · *imu_frame_cnt / *rate_window_start 进出——本函数读完即清零并重置窗口。
+ *   · *imu_frame_cnt / *rate_window_start 进出——本函数读完即清零并重置窗口；
+ *   · gap_max_plain_ms / gap_max_report_ms 按值传入（调用方随后清零，见主循环）
+ *     ——【第四梯队 · R5-1】本秒内 core1 **两类拍**（常规拍 / 含 1 Hz 汇聚块的拍）
+ *     各自的最大间隔，只用于 1 Hz 并发观测量那一行。分两桶的理由见主循环注释。
  *
  * 函数内的 static 局部量（健康位上/下一次、FIFO 计数上一次）语义与拆分前一致：
  * 只有本任务会调用，且节拍不变 ⇒ 仍是"跨 1s 记忆"。 */
 static void sensor_display_report_1hz(float temperature, float humidity,
                                       float pressure, float roll, float pitch,
                                       float yaw, uint32_t *imu_frame_cnt,
-                                      TickType_t *rate_window_start) {
+                                      TickType_t *rate_window_start,
+                                      uint32_t gap_max_plain_ms,
+                                      uint32_t gap_max_report_ms) {
   /* 采样率按真实经过时间算（原来写死 *2 会把 20Hz 显示成 40Hz；
      AHT20 已改为非阻塞，窗口现在接近整 1s） */
   const TickType_t rate_now = xTaskGetTickCount();
@@ -1206,7 +1212,12 @@ static void sensor_display_report_1hz(float temperature, float humidity,
     if ((live.stalled_mask & (1u << HB_SENSOR_ATTITUDE)) != 0u) {
       sensor_health |= GUI_HEALTH_IMU_DOWN;
     }
-    if ((live.stalled_mask & (1u << HB_ENV_MEASUREMENT)) != 0u) {
+    /* 【第四梯队 · 心跳拆两源】任一条环境量心跳停滞 ⇒ 置 ENV_STALL。
+       语义变化（本次有意收紧）：原先两器件共用一条源 ⇒ 只有"两个器件
+       同时掉线"才置位；现在 AHT20 或 BMP280 **任一**掉线即置位 ——
+       这正是"单器件掉线可见"的落地方式。 */
+    if ((live.stalled_mask &
+         ((1u << HB_ENV_AHT20) | (1u << HB_ENV_BMP280))) != 0u) {
       sensor_health |= GUI_HEALTH_ENV_STALL;
     }
   }
@@ -1321,15 +1332,38 @@ static void sensor_display_report_1hz(float temperature, float humidity,
      这正是回答"PSRAM+CLIB malloc 会不会长期碎片化"所必需的数据源。 */
   diag_periodic();
 
-  /* 【阶段 2b】心跳统计。三条流水线的累计成功产出次数放在同一条日志里，
-     便于一眼看出"哪条没在动"：
+  /* 【阶段 2b / 第四梯队】心跳统计。**四条**流水线的累计成功产出次数放在同一条
+     日志里，便于一眼看出"哪条没在动"：
        hb_sensor_attitude 应约 20/s（每拍 +1）
-       hb_env_measurement 每个 5s 测量周期 +2（AHT20 与 BMP280 各完成一次
-                          各喂一次 ⇒ 计数实测 0.4 Hz，见 docs §2 soak 表）
+       hb_env_aht20       每个 5s 测量周期 +1（≈0.2 Hz）
+       hb_env_bmp280      每个 5s 测量周期 +1（≈0.2 Hz）
        hb_wifi_link       约每 10s +1（稳态检查节拍）
+     ⚠️ 拆两源前的口径是"hb_env_measurement 每 5s 周期 **+2**（0.4 Hz）"，
+        判读时要靠"增量是不是偶数"**反推**是哪一个器件掉了；现在两条源各自
+        独立，直接看是哪一条停了即可（见 heartbeat.h 的 HB_ENV_AHT20 注释）。
      heartbeat_report() 内部还会做两件事：逐源检查是否停滞（超阈值打 E 级
      「假活告警」），以及把阶段 2a 的 TWDT ISR 事件搬运到 RTC 黑匣子。 */
   heartbeat_report();
+
+  /* 【第四梯队 · R5】并发量化判据 —— 这是 R5 剩余两条"先补判据"的落地。
+     R5 第 1 条（跨核 IPI / 缓存抖动）与第 3 条（LVGL 锁竞争上界）此前都判为
+     "无可观测手段"，本行就是补上的那个手段，三个量各自回答一个问题：
+       · core1 拍间隔 max（目标 50 ms）—— core1 被 core0/兄弟任务拖长的最坏值；
+       · LVGL 锁 max / 极值（µs）—— 取锁等待的**长尾**（均值会把尖峰摊平，
+         而锁竞争的全部危害都在尖峰上：它直接加进本任务的单拍耗时）；
+       · 取锁 / 超时次数 —— 超时非 0 表示确有调用点没拿到锁（该次业务被跳过）。
+     ⚠️ 本行只**观察**、不改变任何行为；这里不设阈值、不告警 ——
+        阈值要等实测数据出来后再定（"先补判据再决定动不动"的原意）。 */
+  {
+    uint32_t lock_max_us = 0u, lock_worst_us = 0u, lock_cnt = 0u, lock_to = 0u;
+    gui_lock_stats(&lock_max_us, &lock_worst_us, &lock_cnt, &lock_to);
+    ESP_LOGI(TAG,
+             "  └ 并发: core1 拍间隔 常规 max=%u ms / 含汇聚块 max=%u ms "
+             "| LVGL 锁 max=%u us 极值=%u us 取锁=%u 超时=%u",
+             (unsigned)gap_max_plain_ms, (unsigned)gap_max_report_ms,
+             (unsigned)lock_max_us, (unsigned)lock_worst_us,
+             (unsigned)lock_cnt, (unsigned)lock_to);
+  }
 
 #if APP_GYRO_TEMPCAL
   /* ── 温漂标定进度：仅在采集会话进行中打印，避免稳态刷屏 ──
@@ -1414,9 +1448,50 @@ static void sensor_display_task(void *pvParameters) {
      钳位上限 100ms：防长时间滞回（看门狗复位前、断点停留）后
                      "一拍补几十拍"式积分，那会把姿态甩到离谱值。
      注：断点调试时 GDB 停住的时长同样会被计入 dt，上限钳位在此正是兜底。
-     限值宏 IMU_DT_MIN_S / IMU_DT_MAX_S 定义在上方 imu_clampf() 旁边。 */
+     限值宏 IMU_DT_MIN_S / IMU_DT_MAX_S 定义在上方；钳位函数改用共享的
+     gui_clampf()（见上方去重说明）。 */
   int64_t last_imu_us = esp_timer_get_time();
+
+  /* 【第四梯队 · R5-1】core1 主循环**最大拍间隔**（跨核 IPI / 缓存抖动的可观测代理）。
+     R5 第 1 条（WiFi 射频中断与 SNTP 回调在 core0 产生跨核 IPI、污染 core1 缓存）
+     一直判为"无观测手段可量化"。拍间隔就是它的**可见后果**：
+     本任务目标 50 ms 一拍，任何来自 core0 的干扰、任何兄弟任务抢占、
+     任何长 I2C/SPI 事务，都会把某一拍拉长 ⇒ 窗口内取最大值即可量化，
+     不需要（也无法）直接去数 IPI。
+     ⚠️ 与互补滤波的 dt 不是同一个量：dt 被钳在 [1ms, 100ms]，被钳掉的
+        那部分恰恰是这里要看的东西 ⇒ 本值取**未钳位**的真实间隔。
+
+     🔴 **必须分两桶统计（首次实测后加的）**：第一版只记一个 max，实测
+     中位数 87 ms 看着像"每拍都超标"，其实是被一个**确定性成本**带偏了 ——
+     每 1 Hz 窗口里恰好有一拍要跑汇聚块（打 7 行日志 + diag + 心跳 + 并发），
+     那一拍必然长于其余 19 拍。把它和"常规拍"混在一起统计，就等于让
+     1 Hz 的成本掩盖掉真正想看的随机干扰。因此：
+       · plain   —— **常规拍**的最大间隔 ⇒ 这才是 R5-1 要的量（随机干扰）；
+       · report  —— **含 1 Hz 汇聚块那一拍**的最大间隔 ⇒ 确定性成本，单列。
+     判读：plain 长期贴着 report 的值 ⇒ 干扰无处不在（真问题）；
+           plain 明显小于 report ⇒ 长尖峰只来自汇聚块本身（预期，非故障）。 */
+  int64_t last_loop_us = esp_timer_get_time();
+  uint32_t gap_max_plain_ms = 0u;  /* 常规拍 */
+  uint32_t gap_max_report_ms = 0u; /* 含 1 Hz 汇聚块的拍 */
+  bool last_had_report = false;    /* 上一拍是否跑了汇聚块（决定本拍进哪个桶） */
+
   while (1) {
+    /* 【第四梯队 · R5-1】本拍与上一拍的真实间隔（未钳位），按"上一拍是否
+       含汇聚块"分桶取最大值。放在循环**最前**：这样计时窗口覆盖了上一拍
+       末尾的 vTaskDelayUntil 与本次调度的全部等待时间。 */
+    {
+      const int64_t loop_now_us = esp_timer_get_time();
+      const uint32_t gap_ms = (uint32_t)((loop_now_us - last_loop_us) / 1000);
+      last_loop_us = loop_now_us;
+      if (last_had_report) {
+        if (gap_ms > gap_max_report_ms) {
+          gap_max_report_ms = gap_ms;
+        }
+      } else if (gap_ms > gap_max_plain_ms) {
+        gap_max_plain_ms = gap_ms;
+      }
+      last_had_report = false; /* 本拍自己还没跑过汇聚块 */
+    }
     /* ── 按键事件处理（非阻塞）──
        事件由 button_ctl 的转发回调（跑在 iot_button 内部任务里）投进队列，
        在这里（**主循环自己的任务上下文**）取出并处理。
@@ -1638,7 +1713,7 @@ static void sensor_display_task(void *pvParameters) {
 
         /* 互补滤波（alpha = 0.98）：陀螺积分给高频，加速度做低频校正。
            dt 用本拍实测间隔（见循环外说明），不再写死 0.05f。 */
-        const float dt = imu_clampf((float)(now_imu_us - last_imu_us) * 1e-6f,
+        const float dt = gui_clampf((float)(now_imu_us - last_imu_us) * 1e-6f,
                                     IMU_DT_MIN_S, IMU_DT_MAX_S);
         last_imu_us = now_imu_us;
         roll = 0.98f * (roll + gx * dt) + 0.02f * roll_acc;
@@ -1705,7 +1780,13 @@ static void sensor_display_task(void *pvParameters) {
        环境量与姿态角按值传入（只读）；两个统计量按指针进出（函数内会清零/重置）。 */
     if (tick_now % 20u == 0u) {
       sensor_display_report_1hz(temperature, humidity, pressure, roll, pitch,
-                                yaw, &imu_frame_cnt, &rate_window_start);
+                                yaw, &imu_frame_cnt, &rate_window_start,
+                                gap_max_plain_ms, gap_max_report_ms);
+      /* 【R5-1】窗口读走即清零 ⇒ 1 Hz 行里的两个 max 都是"本秒内"的；
+         并标出本拍含汇聚块，供下一拍的间隔分桶。 */
+      gap_max_plain_ms = 0u;
+      gap_max_report_ms = 0u;
+      last_had_report = true;
     }
 
     /* ── 每 5s：触发 AHT20 与 BMP280 各一次转换（forced） ──
