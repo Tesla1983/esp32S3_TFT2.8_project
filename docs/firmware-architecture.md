@@ -1,10 +1,34 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.17**（2026-09-25：**第四梯队（技术债/可选加深）四项闭环** —— #9 心跳拆两源（单器件掉线可见）/ #12 LVGL 弃用告警清零 / #13 R5 剩余两条补量化判据并取到实测上界 / #15 杂项去重）+ **首次用注入版固件验证「单器件掉线」新能力**）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.18**（2026-09-25：**第一梯队 #11 `main.c` 真重构（抽出 `sensor_app` 模块）** + 删掉遗留尾巴 `esp32_debug_mcp/` 设计草案）｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。
+
+> **v1.18 变更摘要（2026-09-25 · 第一梯队「`main.c` 真重构」批）**：本批**只做一件事**——
+> 把 `main.c` 里"传感器就绪 → 主循环"那条链整体搬到新模块 `main/sensor_app.c/.h`，
+> 并删掉一个从未实现的目录草稿。详见 **§7.16**。
+> · **规模账**（`tools/audit_c_funcs.py` 实测）：`main.c` **2361 → 1028 行**（−1333）、
+>   函数 **17 → 7**、函数体合计 **1828 行（77%）→ 750 行（72%）**；新增
+>   `sensor_app.c` **1381 行 / 11 函数 / 1091 行（79%）** + `sensor_app.h` **108 行**。
+> · 🔴 **抽出方式是纯搬移，且这次有可复跑的等价性证明**（不是"我读了一遍"）：
+>   `.workbuddy/p4ref/verify_pure_move.py` 从**重构前基线快照**出发，
+>   做两级判据 —— ① **单元级**：20 个片段剥注释后按**连续子序列**在目标文件里断言
+>   （顺序敏感 ⇒ 证明代码与字符串逐行相同、相对顺序未变）；② **整文件行账**：
+>   `非空行 +153 = 骨架 112 + 人工声明 41`、`非空行 −9 = 逐条声明的改写`，
+>   两条都要求"声明表恰好命中"，不允许多也不允许少。**`RESULT: PASS`**。
+> · 🔴 **搬移方式的关键设计**：把 `xTaskCreatePinnedToCore(...)` 一起收进
+>   `sensor_app_start(&hdl)` ⇒ 任务体 `sensor_display_task` **继续保持 `static`**
+>   （跨文件就必须去掉 static，白白扩大符号可见性）。**任务的名字 / 核 / 优先级 / 栈
+>   逐参数未变** ⇒ 串口日志里的任务名与 `diag` 槽位名都不变。
+> · 🔴 **`TAG` 故意仍叫 `"MAIN"` / `"BUTTON"`**：串口日志前缀是回归基线的一部分
+>   （`tools/soak_check.py` 按 TAG 分层统计历史日志），换文件不改名。
+> · **回归**：编译 **0 warning / 0 deprecated**；重烧后 45 s 冷启动
+>   `tools/soak_check.py --expect-sha a31fad2c` **退出码 0（全部判据通过）**，
+>   `hb_delta.py` 四源增量集合逐条吻合，时序观测量与 v1.17 基线同量级（见 §7.16）。
+> · **删尾巴**：`esp32_debug_mcp/plan.md`（只有目录树、无代码）**删除**。v1.17 曾给它加
+>   "未立项/未实现"横幅以求"别被当成已有能力引用"，本批改成更彻底的处置。
 
 > **v1.17 变更摘要（2026-09-25 · 第四梯队「技术债 / 可选加深」批）**：本批把第二梯队实测暴露出的
 > 一个**观测盲区真正修掉**，并给 R5 剩下两条补上量化判据，详见 **§7.15**。
@@ -26,6 +50,7 @@
 > · **#15 杂项**：`imu_clampf()` 与 `gui_draw.h` 的 `gui_clampf()` 逐字重复 ⇒ 删掉 main.c 那份，
 >   gui_draw.h 那句"全工程只有这一份实现"**从错误的注释变成事实**；`esp32_debug_mcp/plan.md`
 >   补**未立项/未实现**状态横幅（避免被当成已有能力引用）。
+>   ⚠️ **该文件已在 v1.18 删除**（横幅只是缓解，删除才是处置；见 §7.16 末尾）。
 > · ⚠️ **本批不改任何已验证的硬件/时序参数**（引脚、电平、SPI 80 MHz、`CONFIG_FREERTOS_HZ=100`
 >   全部未动），日志格式的**新增**为"多一条环境量心跳键 + 新增一行并发观测量"，旧解析器仍可读。
 
@@ -206,12 +231,19 @@
 > ⚠️ **先看这条**：本轮之后本文档 §一 里**所有源码行号锚点都已漂移**（`main.c` / `gui.c` 各自被拆过两次）。
 > 阅读约定不变且**比以往更重要**：行号是锚点不是契约，引用前一律 grep 核对语义。
 > 按文件而非按行号找代码即可：文件级结构见下面的 v1.8 文件表。
+> 🔴 **v1.18 起 `main.c` 又被拆了一次**（+`sensor_app.c/.h`）⇒ 本行以下**所有**
+> `main.c:NNNN` 形式的锚点**全部失效**，且 `main.c` 的行号会**变小**（不再是"往大漂"）。
+> 凡是描述"传感器链"的锚点（`sensor_display_task` / `*_bringup` / `*_poll_env` /
+> `*_report_1hz` / `lsm6ds3_init_and_check` / `imu_source_init` / 按键轮询的调用点等）
+> 现在都在 `main/sensor_app.c` 里；`app_main` / `wifi_task` / `usb_serial_jtag_task`
+> 仍在 `main/main.c`。定位方法：先 grep 函数名，再看它落在哪个文件。
 >
 > **v1.8 后的 `main/` 文件结构（新）**
 >
 > | 文件 | 行数 | 职责 |
 > |---|---|---|
-> | `main.c` | 2106 | 业务编排（`app_main` / `sensor_display_task` 401 行 / `wifi_task` / `usb_serial_jtag_task`） |
+> | `main.c` | 2106〔**v1.18：1028**〕 | 业务编排（`app_main` / `sensor_display_task` 401 行〔**v1.18 已移至 `sensor_app.c`**〕 / `wifi_task` / `usb_serial_jtag_task`） |
+> | **`sensor_app.c` / `.h`（v1.18 新增）** | **1381 / 108** | 传感器/GUI **主循环链**：`sensor_app_start()` 是唯一入口；内含 `sensor_display_task`（448 行）/ `bringup`（208）/ `poll_env`（42）/ `report_1hz`（246）与 6 个辅助单元。🔴 `TAG` 仍是 `"MAIN"`/`"BUTTON"` |
 > | `gui.c` | 1406 | 三层页面对象编排 + ② 页时钟 + **状态栏（含 16×14 WiFi 自绘图标，v1.15）** + 页面切换 |
 > | `gui_draw.c` / `.h` | 384 / 128 | ③ 页 ADI **自绘引擎**（只画像素、不建对象）；`DIAL_*` 几何常量与 `TILT_*` 的**唯一定义处** |
 > | `gui_boot_ui.c` / `.h` | 217 / 60 | **引导页**（自持 11 个状态对象 + `BOOT_*` 版面常量；对外 5 个接口） |
@@ -2508,7 +2540,7 @@ I (…) MAIN:   └ 并发: core1 拍间隔 常规 max=53 ms / 含汇聚块 max=
 | 项 | 处置 | 依据 |
 |---|---|---|
 | `imu_clampf()`（main.c）与 `gui_clampf()`（gui_draw.h）**逐字相同** | **删掉 main.c 那份**，改用共享实现（`main.c` 增加 `#include "gui_draw.h"`） | 让 gui_draw.h 那句"全工程只有这一份实现"**从失实变成事实**（原先它不准确）。取舍：main.c 多依赖一个绘图层头文件，但项目无通用 utils 头，而那份本就是"提出来准备共用"的 |
-| `esp32_debug_mcp/plan.md` 只有目录树、未实现 | 文件头加 **⛔ 未立项/未实现** 状态横幅 + 列出现有等效工具 | 避免目录树被当成"已有能力"引用（本仓已有 `run_idf.py`/`reset_cycles.py`/`soak_capture.py`/`log_query.py`/`espressif-docs` MCP 覆盖同类需求） |
+| `esp32_debug_mcp/plan.md` 只有目录树、未实现 | 文件头加 **⛔ 未立项/未实现** 状态横幅 + 列出现有等效工具 | 避免目录树被当成"已有能力"引用（本仓已有 `run_idf.py`/`reset_cycles.py`/`soak_capture.py`/`log_query.py`/`espressif-docs` MCP 覆盖同类需求）<br>⚠️ **v1.18 已删除该文件** —— 横幅只是缓解，删除才是处置（内容可从 v1.17 提交历史取回） |
 | W25Q128 未接线 | **无需改动**（核对确认） | 已在 **§五·待确认项第 1 条**（"W25Q128 未连接（明确状态）"）与 `Readme.md:147` 记录为"预期未来扩展点而非缺陷"，且 `main/`、`components/` **零代码引用**（`grep -rn "w25q"` 只命中文档） |
 
 #### 7.15.6 本批未做的三项（各有明确处置，不是遗漏）
@@ -2516,7 +2548,7 @@ I (…) MAIN:   └ 并发: core1 拍间隔 常规 max=53 ms / 含汇聚块 max=
 | # | 项 | 处置与理由 |
 |---|---|---|
 | 10 | 72 h 长测（P0-3） | **用户已指令暂停**；R8 已按"或"分支（周期性 heap 快照）结项 ⇒ 保持"可选加深验证"状态，不启动 |
-| 11 | `main.c` 封装度（**v1.17 收尾复测：2361 行 / 17 函数，函数体合计 1828 行 = 77%**；`sensor_display_task` **448** 行、`app_main` 392 行、`sensor_display_report_1hz` 245 行、`sensor_display_bringup` 208 行）<br>⚠️ 本文档早期引用的「2280 行 / 18 函数」是 v1.17 改动**前**的数字：`#15` 删掉与 `gui_draw.h` 重复的 `imu_clampf()` ⇒ 函数数 18→17；同一批新增 R5 观测量 ⇒ 行数 2280→2361 | **单独立批**：障碍是需搬 7 个文件级 + 4 个函数内 static（`tools/audit_c_funcs.py --scan` 是判据），属**真重构**，不应与"改固件即需重编烧录回归"的硬件批次混做 |
+| 11 | `main.c` 封装度（v1.17 收尾复测：**2361 行 / 17 函数，函数体合计 1828 行 = 77%**；`sensor_display_task` **448** 行、`app_main` 392 行、`sensor_display_report_1hz` 245 行、`sensor_display_bringup` 208 行）<br>⚠️ 本文档早期引用的「2280 行 / 18 函数」是 v1.17 改动**前**的数字：`#15` 删掉与 `gui_draw.h` 重复的 `imu_clampf()` ⇒ 函数数 18→17；同一批新增 R5 观测量 ⇒ 行数 2280→2361 | ✅ **v1.18 已完成**（单独立批，未与硬件批次混做）：抽出 `main/sensor_app.c/.h` ⇒ `main.c` **1028 行 / 7 函数 / 750 行（72%）**。证明方式与剩余项见 **§7.16** |
 | 14 | TLS 升级 + 服务器密码轮换 | **用户侧动作**：凭据与 mosquitto 本体在用户服务器上；红线规定 agent 不读凭据文件、不打印。当前明文 1883 是**已知取舍**（§MQTT），升 TLS 只需动 `mqtt_report.c` 2 处 —— 待用户决定时机 |
 
 #### 7.15.7 回归与等价性
@@ -2531,6 +2563,153 @@ I (…) MAIN:   └ 并发: core1 拍间隔 常规 max=53 ms / 含汇聚块 max=
 - 演练开关已复原为 **0**（`APP_SENSOR_DROP_DRILL=0`）并重编、烧录、回归 ——
   纪律同 `APP_LCD_FAIL_DRILL` / `APP_BOOT_PROGRESS_TWDT_STARVE_DRILL`：
   默认关、`#if` 整段编译掉、验收后必须还原。
+
+---
+
+### 7.16 v1.18 批（第一梯队「`main.c` 真重构」+ 删尾巴，2026-09-25）
+
+> 用户指令：**「实施第一梯队任务，然后删掉遗留的小尾巴 `esp32_debug_mcp` 设计草案」**。
+> 「第一梯队」= 进度报告里的 #11（`main.c` 封装度）+ 阶段 4.2（heap 碎片主动告警，小项）。
+> 本批**只做 #11**，它是一项**真重构**（不是改参数）—— 所以单独成批，不与"改固件即需
+> 重编/烧录/回归"的硬件批次混做。
+
+#### 7.16.1 为什么是「整条链」而不是「拆一半」
+
+障碍清单（v1.17 记录的）是"需搬 7 个文件级 + 4 个函数内 `static`"。
+关键判断：**`sensor_display_task` 拆一半毫无收益** —— 该函数体 448 行、与其他辅助单元
+共享 6 个文件级 `static`（`s_lsm6ds3` / `s_imu_fifo_ready` / 健康位前一状态 / 发布节流…）。
+只搬走它的某个子步骤，`static` 反而要被拆散成参数传递，语义风险高、收益只有几十行。
+⇒ 选择**把"从器件就绪一路跑到主循环"整条链整体搬家**，一次把 main.c 砍掉一半以上。
+
+#### 7.16.2 搬移范围（20 个片段，全部按锚点逐字节搬运）
+
+| 目标 | 片段 |
+|---|---|
+| `sensor_app.h`（4） | `APP_IMU_FIFO_SOURCE` · `APP_GYRO_TEMPCAL` · `APP_TWDT_STARVE_DRILL`（含 `RTC_NOINIT` 门闩长说明）· `APP_HEALTH_DRILL` |
+| `sensor_app.c` 宏（4） | `PIN_SCK..PIN_LSM6DS3_INT1` · `LSM6DS3_WHO_RETRY` · `IMU_DT_MIN_S/MAX_S`+去重说明 · `SENSOR_TASK_STACK_SIZE` |
+| `sensor_app.c` 函数（10） | `gyro_calib_progress` · `lsm6ds3_int1_isr` · `lsm6ds3_diag_read_who` · `lsm6ds3_init_and_check` · `env_publish` · `sensor_display_bringup` · `sensor_display_poll_env` · `sensor_display_report_1hz` · `sensor_display_task` · `twdt_starve_drill_should_fire`（`#if APP_TWDT_STARVE_DRILL` 整段） |
+| `sensor_app.c` 静态量（2） | `s_lsm6ds3` + `s_imu_fifo_ready`（含长注释）· 旧实现注释留档 + init 的 doxygen |
+
+**留下的**（`main.c` 仍有真实调用点）：include 区 · `TAG/TAG1/TAG2/TAG3` ·
+I2C 地址与 `PIN_BUTTON` · `buffer_jtag_size` · `WIFI_TASK_STACK_SIZE` ·
+`APP_LCD_SELF_TEST` · `APP_RUN_IMU_GUI` · `APP_BOOT_*` · `APP_PANIC_DRILL(+DELAY_MS)` ·
+`APP_WS2812_*` · `APP_RUN_LVGL_BENCHMARK` + `lvgl_benchmark_*` · `wifi_task` +
+`wifi_twdt_feed_cb` · `usb_serial_jtag_task` · `panic_drill_null_write` · `app_main`。
+
+🔴 **归属判据 = 唯一引用点**：只被搬走那条链引用的宏/`static` 跟着搬；
+两侧共用的（`PIN_BUTTON`、`TAG3`）留在 `main.c`。
+演练开关按既有约定**"开关跟实现走"**（与 `WIFI_RECONNECT_DRILL` 定义在 `wifi.h` 同一套）。
+
+#### 7.16.3 🔴 等价性证明（本批最有价值的产出）
+
+**声称**：被搬走的代码**逐字节未改、行为零差异**。
+**判据**：`.workbuddy/p4ref/verify_pure_move.py`（可复跑，`RESULT: PASS`），
+基线是**重构前的快照** `.workbuddy/p4ref/main.c.pre`（2361 行，
+`sha256[:16] = 58580b9c534c7b98`，脚本里**写死指纹**以防基线被换掉后判据自动放宽）。
+
+🔴 **基线本身也经独立取证**：`.workbuddy/` 被整目录忽略 ⇒ 换机器后快照要重建，
+而重建命令是 `git show <重构前的提交>:main/main.c > .workbuddy/p4ref/main.c.pre`
+（本批 = `fdadcec`）。**本次已实测 `cmp` 逐字节相同**；取错提交会被 L0 的指纹断言当场拦下
+⇒ 不存在"用一个错的基线证明通过"这条路。
+
+| 层 | 判据 | 结果 |
+|---|---|---|
+| **L2 单元级** | 用**执行侧同一个提取器**（同一份锚点定义 ⇒ 不会两处漂移）从基线取每个片段，**剥掉注释**后断言它作为**连续行序列**出现在目标文件里（**顺序敏感**） | 20/20 命中 |
+| **L2b 逐字节** | 对**未订正注释**的片段额外断言**逐字节**存在；并检查"被搬走的行有没有留在 main.c" | 17/17 逐字节相同；**0 行残留** |
+| **L1 整文件行账** | `非空行 +153 = 骨架 112（执行脚本常量，自动核对） + 人工声明 41（逐条写成因）`；`非空行 −9 = 逐条声明"被改写掉"的基线行`；两个声明表都要求**恰好命中**（多一条少一条都 FAIL） | 不丢 ✓ 不偷加 ✓ |
+| **L3 接线** | `main.c` 已含 `sensor_app.h`、已改为 `sensor_app_start(&hdl_sensor)`、旧调用不残留、任务体在 `sensor_app.c` 里仍是 `static`、`CMakeLists.txt` 已登记 `sensor_app.c` | ✓ |
+
+#### 7.16.4 🔴 纯搬移里躲不过的残余（9 行，逐条公开）
+
+判据**不能**证明"完全没动过" —— 诚实的做法是把残余**全部列出来**，每条带成因
+（脚本的 `DECLARED_REPLACED` 表就是这份清单，且**声明表过期也会 FAIL**）：
+
+| 被改写的基线行 | 换成了什么 | 属于 |
+|---|---|---|
+| `const BaseType_t task_sensor_ok = xTaskCreatePinnedToCore(`<br>`sensor_display_task, "sensor_display_task", SENSOR_TASK_STACK_SIZE, NULL,`<br>`3, &hdl_sensor, APP_CPU_NUM);` | `sensor_app_start(&hdl_sensor)` + 说明注释 | **接线**（唯一的行为面改动，见 §7.16.5 的逐参数对照） |
+| `⚠️ 与上面的 APP_PANIC_DRILL 的区别（别混）：` | `⚠️ 与 main.c 的 APP_PANIC_DRILL 的区别（别混）：` | 注释·主语过期 |
+| `LSM6DS3 的取数路径有两条，由下面的 APP_IMU_FIFO_SOURCE 选择：` | `…由 \`sensor_app.h\` 的 APP_IMU_FIFO_SOURCE 选择` | 注释·主语过期 |
+| `为什么在这里算：…两个 present 标志在 main.c、` / `停滞状态在 heartbeat…` | `…两个 present 标志来自 sensor_drivers（\`sensor_env_*_present()\`）…` | 注释·**事实订正**（原文断言"位置"，实为接口） |
+| `取舍说明：这让 main.c 多包含了一个"绘图层"头文件…` | `…这让本文件多包含了一个…（P4-1 之前这句话写的是 main.c …）` | 注释·主语过期 |
+| `// （2026-09-24 抽取，行为等价）。本文件只保留业务编排与日志措辞。` | `…main.c 只保留业务编排与日志措辞` + 一行说明主语为何过期 | 注释·主语过期 |
+
+**另有两类不入"行账"的必备改动**（因为改的是全新内容，不是替换）：
+`main/CMakeLists.txt` 的 `SRCS` 加 `"sensor_app.c"`；
+`main.c` 的 include 区**有意未裁剪**（详见下条）。
+
+🔴 **include 区有意未裁剪**：搬走后有 **12** 个头文件在 `main.c` 里**已无真实调用点**
+（`bmp280.h` / `driver/spi_master.h` / `esp_random.h` / `esp_system.h` / `gui_draw.h` /
+`gyro_tempcal.h` / `i2cdev.h` / `imu_source.h` / `lsm6ds3.h` / `lsm6ds3_reg.h` /
+`sensor_drivers.h` / `math.h`；判据 = 剥注释与字符串后检索代表性符号，
+复核脚本 `.workbuddy/p4ref/check_stale_includes.py`，改前计数 9/5/1/1/1/8/1/10/23/12/36/4）。
+**不删的理由**：删 include **不是"纯搬移"** —— 它要逐个头文件核对传递依赖，
+属于**本次等价性判据覆盖不到**的改动；本批目标是"搬走、行为一字不变"，故一律保留。
+⚠️ 与项目既有陷阱同源：**「未删 ≠ 还在用」** —— 别拿"include 还在"当作"这条链还在
+`main.c`"的证据，也别拿 `main.c` 的行数当封装度证据（判据是 `tools/audit_c_funcs.py`）。
+
+#### 7.16.5 关键设计：把"创建动作"一起收进 `sensor_app_start()`
+
+```c
+BaseType_t sensor_app_start(TaskHandle_t *out_handle) {
+  return xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
+                                 SENSOR_TASK_STACK_SIZE, NULL, 3, out_handle,
+                                 APP_CPU_NUM);
+}
+```
+
+- **为什么**：任务体 `sensor_display_task` 是 `static` 的。创建动作留在本文件里，
+  它才能**继续 static**；跨文件就必须去掉 `static`，白白扩大符号可见性
+  （本项目连 9 行的 `env_publish` 都保持 static）。
+- **逐参数对照（一字未变）**：任务体 / 名字 `"sensor_display_task"` /
+  栈 `SENSOR_TASK_STACK_SIZE`(8192) / 优先级 3 / 核 `APP_CPU_NUM`(core1)。
+  句柄由 `out` 参数回填，语义与原 `&hdl_sensor` 完全一致
+  ⇒ `diag_task_register(hdl_sensor,"sensor")` 与 `twdt_subscribe_business_tasks(...)`
+  的入参不变，`main.c` 也不再需要 `SENSOR_TASK_STACK_SIZE` / `APP_CPU_NUM`。
+- 🔴 **名字不许改短**：`"sensor_display_task"` 长度 19 > `configMAX_TASK_NAME_LEN=16`，
+  它正是"**禁止 `xTaskGetHandle` 按名反查**"那条实测陷阱（曾导致无限重启）的源头；
+  改短名字会让 `main.c` 里那份长注释与实测证据失去对应关系。
+- 🔴 **`TAG` 故意仍叫 `"MAIN"`/`"BUTTON"`**：`tools/soak_check.py` 按 TAG 分层统计，
+  换文件就改名会让全部历史日志与判据失去可比性。
+
+#### 7.16.6 固件身份链与回归
+
+| 阶段 | `ELF file SHA256`（前 8） | 说明 |
+|---|---|---|
+| 上一批交付版（v1.17 基线） | `7fe397fb` | 本批改动前的唯一已上机验证版；产物备份在 `.workbuddy/fwarchive/20260925_p4_before/`（含 `SHA256SUMS.txt`） |
+| **本批交付版** | **`a31fad2c`** | 冷启动回归 45 s |
+
+- **编译**：`grep -c warning:` = **0**、`grep -c deprecated` = **0**、`error:` = **0**；
+  `sensor_app.c.obj` 已生成（确认真的参与了编译，不是"加进 SRCS 但被忽略"）。
+- **重烧 + 45 s 冷启动回归**：`tools/soak_check.py --log … --expect-sha a31fad2c`
+  ⇒ **退出码 0，"全部判据通过"**：E 级 0、崩溃 10 类全 0、diag 最大间隔 1990 ms、
+  堆/PSRAM 零漂移、errlog 全游标 0、MQTT `连接=1 已上报=0 失败=0`、
+  栈最低 `mqtt` 2660 B / `sensor` 5932 B。
+- **心跳四源**（`hb_delta.py`）：`hb_sensor_attitude` **{20}** 19.976 Hz、
+  `hb_env_aht20` **{0,1}** 0.195 Hz、`hb_env_bmp280` **{0,1}** 0.195 Hz、
+  `hb_wifi_link` **{0,1}** 0.097 Hz ⇒ **与 v1.17 口径逐条吻合**（拆文件没动心跳）。
+- **时序观测量**（`└ 并发:` 行）：稳态（t ≥ 10 s）**常规拍 max 50 ms**（目标 50）、
+  含汇聚块那拍 83~95 ms；**LVGL 锁稳态 8~14 µs、取锁超时 0**。
+  ⚠️ 本批测得的开机极值是 **29 724 µs @ t=4520 ms**，而 v1.17 记录的是 64 549 µs
+  —— **同一个上电一次性事件**（`gui.c:836` 注释所述的"LVGL 任务刚启动时短暂持锁"），
+  具体量级随这次运行的引导期竞态而变。判据应表述为"**唯一 + 出现在 t≈4.5 s + 稳态 ≤20 µs**"，
+  **不要**把那个具体数字当成跨版本可比的常量（这是本批对 v1.17 §7.15.4 的一处口径收紧）。
+
+#### 7.16.7 顺带处置：删除 `esp32_debug_mcp/`
+
+- `git rm esp32_debug_mcp/plan.md`（已跟踪文件）、删掉空目录。
+- 处置理由：它只是"把 GDB/OpenOCD/esptool/idf.py 封装成 MCP"的**形态草图**，
+  零代码、零依赖、无实现计划；v1.17 加横幅只是**缓解**（防止被当成已有能力引用），
+  本批改成**删除**这一彻底处置。内容可从 v1.17 的提交历史取回。
+- 同批订正了 2 处引用它的文档措辞（v1.17 摘要 + §7.15.5 表格行）——
+  🔴 **删文件必须顺带扫引用**，否则留下悬空指针（`grep -rn esp32_debug_mcp` 现在应为 0 命中）。
+
+#### 7.16.8 已知遗留（本批明确不做）
+
+| 项 | 处置 |
+|---|---|
+| `main.c` 里仍可再抽的部分（`wifi_task` 193 行、`usb_serial_jtag_task` 71 行） | **不做**：本批已把 main.c 从 2361 降到 1028（−56%），函数体占比 72% 与 v1.17 的 77% 同级 ⇒ 收益递减；再拆会引入新的跨文件 `static` 问题 |
+| 阶段 4.2 heap 碎片**主动告警** | 仍在待办：R8 目前只有"周期性快照 + 事后判据"，**没有**"碎片超阈值即告警"。与 #11 无关，不混做 |
+| `main.c` 的 12 个"已无调用点"的 include | **有意保留**（见 §7.16.4 末尾）；要裁剪另立一批，判据是"删掉后编译通过 + 功能回归" |
 
 ---
 
