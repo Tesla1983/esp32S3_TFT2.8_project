@@ -424,6 +424,67 @@ bt                                # 栈回溯
 | `Error: The specified debug interface was not found` | `MI_02` 驱动被改 | 恢复为 WinUSB（本机原生即是，不需 Zadig） |
 | 断点位置/行号错乱 | 本地 ELF 与在跑的固件不一致 | 见 §4.1，比对 SHA256 |
 | OpenOCD 起不来、端口被占 | 上一次 OpenOCD 未退出 | 结束残留进程，确认 3333/4444 空闲 |
+| 设备管理器出现「未知 USB 设备(设备描述符请求失败)」、`VID_0000&PID_0002` | **USB 线缆差分线（D-/D+）虚接或断线**（2026-09-29 实测：D- 信号不稳定） | 换线，见 §8.1 |
+
+### 8.1 物理层：先排除线缆（软件排障前必做）
+
+上表其余条目都是软件层，唯独这条是硬件层，**必须最先排除**——否则会在驱动、配置上白查一轮。
+
+**判据（三选一命中即高度怀疑线缆）**
+
+1. 设备管理器出现 `VID_0000&PID_0002`，状态 `CM_PROB_FAILED_POST_START`，名称「未知 USB 设备(设备描述符请求失败)」；
+2. PnP 里 `VID_303A&PID_1001` 的实例**全部**是 `CM_PROB_PHANTOM`（曾在位、现在不在），而设备明明插着；
+3. OpenOCD 报 `esp_usb_jtag: could not find or open device!`，但驱动确认是 WinUSB。
+
+> 用这条命令查状态，区分"没插"和"插了但枚举失败"：
+> ```powershell
+> Get-PnpDevice | Where-Object { $_.InstanceId -match '303A' } |
+>   Select-Object FriendlyName, Status, InstanceId
+> # Status=Unknown + CM_PROB_PHANTOM → 不在位；若旁边另有 VID_0000&PID_0002 的 Error 设备 → 线的问题
+> ```
+
+**机理**：ESP32-S3 内置 USB 是**全速（FS，12 Mbps）**，数据靠 D+/D- 差分对传输，主机靠 D+ 上拉识别速度。D- 虚接或断裂时，差分信号退化为单端，接收端无法正确判决，描述符请求的 CRC 校验失败 → 主机拿不到 VID/PID，只能填占位值 `0000/0002`。
+
+**🔴 换线后别急着收工：能枚举 ≠ JTAG 可用**
+
+枚举只交换几个控制传输包（短、慢、有重试）；JTAG 走的是**持续 bulk 传输**，对信号完整性敏感得多。接触不良的线常表现为"COM3 出来了，但 OpenOCD 连上就掉、扫描链错乱、GDB 读写超时"。
+
+**换线后按三步验收**
+
+```powershell
+# ① 三个接口都在位、无黄色叹号（COM3 / Composite / USB JTAG debug unit）
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '303A' } |
+  Select-Object FriendlyName, Status
+
+# ② OpenOCD 能枚举到 TAP（本机历史值 0x120034e5）
+openocd -f board/esp32s3-builtin.cfg -c "init; exit"
+
+# ③ 稳定性：连上后跑几分钟 GDB，观察是否掉线（见 §4.2）
+```
+
+**选线建议**：尽量短、带屏蔽层、确认四芯全通（重点量 D-）。只通电源和 D+ 的线会表现出"设备有电、枚举一半"这类迷惑症状。
+
+**实测样例（2026-09-30，换线后三步全通过）**
+
+```text
+① 三个接口 Status=OK：COM3(usbser) / Composite(usbccgp) / USB JTAG debug unit(WinUSB)
+   VID_0000&PID_0002 错误设备已消失
+
+② Info : esp_usb_jtag: Device found. Base speed 40000KHz
+   Info : JTAG tap: esp32s3.tap0 tap/device found: 0x120034e5 (mfg: 0x272 (Tensilica), part: 0x2003, ver: 0x1)
+   Info : JTAG tap: esp32s3.tap1 tap/device found: 0x120034e5
+   Info : [esp32s3.cpu0/cpu1] Examination succeed
+
+③ 保持链路 ~50 s、三次 scan_chain，IdCode 恒为 0x120034e5 且 Expected 一致，
+   零 JTAG error / usb read failed / reconnect；targets 显示 cpu0/cpu1 均 running
+```
+
+⚠️ **连接会复位一次芯片**：首次访问 JTAG 时 OpenOCD 会打印
+`Debug controller was reset.` / `Core was reset.`——这是 ESP32-S3 examine 阶段的正常行为。
+**后果是应用会重启一遍**，想抓"运行中的现场"时必须先连好再等它跑起来，别指望 attach 到既有状态。
+
+> 附：JTAG 一旦连上，即反证 eFuse 的 `DIS_USB_JTAG` 未熔断（熔了就连不上），
+> 无需再跑 `espefuse.py summary`（那个走串口，会额外复位一次）。
 
 ---
 
