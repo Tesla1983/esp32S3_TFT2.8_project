@@ -74,28 +74,33 @@ PSRAM 零漂移、IMU 897/897 窗口增量恒 20。
 
 ## 物理排针映射表 (从上到下)
 
+> 🔴 **本表只说明「物理上引出了哪根脚」，不等于「该脚可用」。**
+> 本板是 ESP32-S3R16N8（16MB Flash + **8MB Octal PSRAM**，`CONFIG_SPIRAM_MODE_OCT=y`），
+> **GPIO26 ~ 37 全部被 Flash / PSRAM 总线占用**；其中 35 / 36 / 37 虽引出到右侧排针，
+> 也**不能接外设**。接任何新模块前，先看下文「GPIO 可用性判定」小节。
+
 | 左侧引脚 (Left) | 右侧引脚 (Right) | 功能 / 备注 (Notes)             |
 | :---------- | :----------- | :-------------------------- |
 | 3V3         | GND          | 电源输出 / 地                    |
 | 3V3         | TX (GPIO 43) | 3.3V 输出 / UART0 TX          |
 | RST         | RX (GPIO 44) | 复位 / UART0 RX               |
-| GPIO 4      | GPIO 1       | 通用 IO                       |
-| GPIO 5      | GPIO 2       | 通用 IO                       |
-| GPIO 6      | GPIO 42      | 通用 IO                       |
-| GPIO 7      | GPIO 41      | 通用 IO                       |
-| GPIO 15     | GPIO 40      | 通用 IO                       |
-| GPIO 16     | GPIO 39      | 通用 IO                       |
-| GPIO 17     | GPIO 38      | 通用 IO                       |
-| GPIO 18     | GPIO 37      | 通用 IO                       |
-| GPIO 8      | GPIO 36      | 通用 IO                       |
-| GPIO 3      | GPIO 35      | 通用 IO (注意：Strapping 引脚)     |
-| GPIO 46     | GPIO 0       | 通用 IO / Strapping 引脚 (Boot) |
-| GPIO 9      | GPIO 45      | 通用 IO / Strapping 引脚        |
-| GPIO 10     | GPIO 48      | 通用 IO / 板载 RGB LED          |
-| GPIO 11     | GPIO 47      | 通用 IO                       |
-| GPIO 12     | GPIO 21      | 通用 IO                       |
-| GPIO 13     | GPIO 20      | 通用 IO                       |
-| GPIO 14     | GPIO 19      | 通用 IO                       |
+| GPIO 4      | GPIO 1       | 左：外接按键（用户接线，高有效）/ 右：空闲 |
+| GPIO 5      | GPIO 2       | 左：🔴 EC11 A(S1) 占用 / 右：空闲 |
+| GPIO 6      | GPIO 42      | 左：🔴 EC11 SW(KEY) 占用 / 右：空闲（JTAG 复用） |
+| GPIO 7      | GPIO 41      | 左：LSM6DS3 CS / 右：空闲（JTAG 复用） |
+| GPIO 15     | GPIO 40      | 左：🔴 EC11 B(S2) 占用 / 右：空闲（JTAG 复用） |
+| GPIO 16     | GPIO 39      | 左：LoRa RST（**高阻不驱动**）/ 右：空闲（JTAG 复用） |
+| GPIO 17     | GPIO 38      | 左：LoRa UART1 TX 原生脚 / 右：空闲 |
+| GPIO 18     | GPIO 37      | 左：LoRa UART1 RX 原生脚 / 右：🔴 PSRAM 占用 |
+| GPIO 8      | GPIO 36      | 左：SPI MISO（LSM6DS3 SDO）/ 右：🔴 PSRAM 占用 |
+| GPIO 3      | GPIO 35      | 左：I2C SCL + Strapping / 右：🔴 PSRAM 占用 |
+| GPIO 46     | GPIO 0       | 左：LSM6DS3 INT1 + Strapping / 右：Strapping (Boot) |
+| GPIO 9      | GPIO 45      | 左：I2C SDA / 右：Strapping (VDD_SPI) |
+| GPIO 10     | GPIO 48      | 左：LCD CS / 右：🔴 板载 WS2812 |
+| GPIO 11     | GPIO 47      | 左：LCD MOSI / 右：空闲 |
+| GPIO 12     | GPIO 21      | 左：LCD SCLK / 右：空闲 |
+| GPIO 13     | GPIO 20      | 左：LCD RST / 右：🔴 USB D+（用板载 USB 时勿作 GPIO） |
+| GPIO 14     | GPIO 19      | 左：LCD DC / 右：🔴 USB D−（用板载 USB 时勿作 GPIO） |
 | 5V          | GND          | 5V 电源输入 / 地                 |
 | GND         | GND          | 地                           |
 
@@ -107,7 +112,13 @@ PSRAM 零漂移、IMU 897/897 窗口增量恒 20。
   - GND (左侧第22脚，右侧第1、21、22脚): 地
 - **通信接口 (UART)**:
   - UART0 TX: 右侧第2脚 (GPIO 43)
-  - UART0 RX: 右侧第3脚 (GPIO 44)
+  - UART0 RX: 右侧第3脚 (GPIO 44)，console 占用（`CONFIG_ESP_CONSOLE_UART_NUM=0`）
+  - UART1 TX/RX **IOMUX 原生脚**: GPIO 17 / GPIO 18（`soc/uart_pins.h` 的
+    `U1TXD_GPIO_NUM` / `U1RXD_GPIO_NUM`）；UART2 无原生脚，可经 GPIO Matrix 映射到任意空闲 IO
+- **外接输入模块 (用户自行接线)**:
+  - GPIO 4: 外接按键模块（高电平有效，`button_ctl` 驱动）
+  - GPIO 5 / 15 / 6: EC11 编码器 A(S1) / B(S2) / SW(KEY)（SW 低有效 + 内部上拉）；
+    2026-11-13 起采集层**无条件常驻**，两种构建都占用
 - **Strapping / 启动引脚 (Boot Strapping)**:
   - GPIO 0 (右侧第14脚): 低电平进入下载模式，高电平正常运行
   - GPIO 3 (左侧第13脚):  JTAG 信号源选择
@@ -116,6 +127,98 @@ PSRAM 零漂移、IMU 897/897 窗口增量恒 20。
 - **板载外设 (On-board)**:
   - GPIO 48 (右侧第16脚): 板载 RGB LED (通常为 WS2812)
   - USB Type-C 接口 (板载): 可直接用于 USB Serial/JTAG 调试或供电
+- **🔴 存储总线保留 (Flash / Octal PSRAM，不可接外设)**:
+  - GPIO 26 ~ 32: SPI Flash / PSRAM 总线，未引出排针
+  - GPIO 33 ~ 37: Octal PSRAM 的 SPIIO4 ~ IO7 + SPIDQS；本板 `CONFIG_SPIRAM_MODE_OCT=y`
+    ⇒ **35 / 36 / 37 虽引出到右侧排针，仍不可用**
+- **USB 数据脚 (内置 USB-Serial-JTAG)**:
+  - GPIO 19 (D−) / GPIO 20 (D+): 使用板载 USB 口时不可另作 GPIO
+
+## 🔴 GPIO 可用性判定（接外设前必读）
+
+> 上面的排针表只说明「物理上引出了哪根脚」。本板芯片是 **ESP32-S3R16N8**
+> （16MB Flash + **8MB Octal PSRAM**），有相当一部分脚**引出来了但不能用**。
+> 接任何新模块之前，先对一遍下面的表。
+
+### 官方依据
+
+ESP-IDF《GPIO API Reference》(esp32s3) 原文：
+
+> "GPIO26 ~ GPIO32 are usually used for SPI flash and PSRAM and not recommended
+> for other uses. When using Octal flash or Octal PSRAM or both, GPIO33 ~ GPIO37
+> are connected to SPIIO4 ~ SPIIO7 and SPIDQS. Therefore, on boards embedded with
+> ESP32-S3R8 / ESP32-S3R8V chip, GPIO33 ~ GPIO37 are also not recommended for
+> other uses."
+
+该页 IO dump 里这些脚标为 `RESERVED`，官方释义："the IO is occupied by either
+SPI flash or PSRAM. It is strongly not recommended to reconfigure them for other
+application purposes."
+
+> 引文后半句点名 R8 / R8V，是因为那两款芯片内置 Octal PSRAM；
+> **判据是「是否启用 Octal PSRAM」，不是具体型号**。本板虽是 ESP32-S3R16N8，
+> 但 `CONFIG_SPIRAM_MODE_OCT=y`，同样落入这条限制。
+
+本项目 `sdkconfig` 佐证：`CONFIG_SPIRAM_MODE_OCT=y`、`CONFIG_SPIRAM_CS_IO=26`、
+`CONFIG_SPIRAM_CLK_IO=30`、`CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`。
+
+⇒ **GPIO26 ~ 37 一律不接外设。** 26 ~ 32 没引出排针，看不出来；
+**35 / 36 / 37 引出来了，是排针表最容易踩的坑** —— 接上外设会干扰 PSRAM 总线，
+轻则外设读不到，重则系统起不来。
+
+### 已被占用
+
+| 类别 | GPIO | 说明 |
+| :-- | :-- | :-- |
+| 🔴 Flash / Octal PSRAM | 26 – 37 | 存储总线 `RESERVED`，不可另作他用 |
+| 🔴 板载外设 | 48 | GPIO48 = 板载 WS2812（`WS2812_led.c:15`） |
+| 🔴 外接模块 | 4 | GPIO4 = **用户自行接线的外接按键模块**（高有效，`main.c:103` 定义 / `main.c:1005-1009` 初始化）；源码注释与旧文档里的「板载按键」误称已于 2026-11-10 修正 |
+| 🔴 项目外设（显示 / IMU / I2C） | 3, 7, 8, 9, 10, 11, 12, 13, 14, 46 | I2C SCL/SDA (3/9，`sensor_drivers.c:18-19`)、LCD/SPI2 (8=MISO/LSM6DS3 SDO、10=CS、11=MOSI、12=SCLK、13=RST、14=DC，`lcd.h:33-39`)、LSM6DS3 CS (7) / INT1 (46，`sensor_app.c:74-78`) |
+| 🔴 项目外设（EC11 输入） | 5, 6, 15 | EC11 编码器（`main/ec11_probe.c:65-67`）：A=5(S1) / B=15(S2) / SW=6(KEY)，SW **低有效** + 内部上拉。2026-11-13 起采集层**无条件常驻**，两种构建都占用，不是「测试屏专属」脚 |
+| ⚠️ Strapping | 0, 3, 45, 46 | 启动配置脚，上电电平有约束；本项目已稳定占用 3 / 46，勿改动其外围电路 |
+| ⚠️ USB / UART0 | 19, 20 / 43, 44 | 19/20 = 内置 USB-Serial-JTAG 的 D−/D+；43/44 = UART0 TX/RX |
+
+### 空闲可用（可接新外设）
+
+| 位置 | GPIO |
+| :-- | :-- |
+| 左侧排针 | 无（16 / 17 / 18 已于 2026-11-14 接 LoRa，见下文） |
+| 右侧排针 | **1, 2, 21, 38, 39, 40, 41, 42, 47** |
+
+补充说明：
+
+- 🔴 **本表 2026-11-14 按源码实扫复核**：5 / 6 / 15 原列为空闲，现已被 EC11 常驻输入服务占用
+  （`main/ec11_probe.c:65-67`），勿再用于新外设；1 / 2 按排针表归到**右侧**（旧表误写左侧）。
+  复核范围：`main/`、`components/`、`sdkconfig`、本文件排针表。
+- 🔴 **16 / 17 / 18 已于 2026-11-14 18:23 接线占用**（用户确认），已从空闲清单移除 ⇒
+  现剩 **9 个空闲脚**（全部在右侧排针）。`APP_LORA_TEST=1` 构建由 `main/lora_probe.c`
+  占用 UART1；默认构建不占 UART1，但**物理接线仍在**，勿把这三脚另派他用。
+- 🟢 **UART1 已被 LoRa 占用**：17(TX) / 18(RX) 是官方 IOMUX 原生脚
+  （`soc/uart_pins.h` 的 `U1TXD_GPIO_NUM 17` / `U1RXD_GPIO_NUM 18`），
+  `uart_set_pin(UART_NUM_1, 17, 18, ...)` 可绕过 GPIO Matrix。
+  UART0（43/44）已被 console 占用；后续新增串口设备只剩 **UART2**（无 IOMUX 默认脚，
+  可经 Matrix 映射到剩余空闲脚）。
+- ⚠️ **GPIO39 ~ 42 是外部 JTAG 默认复用脚**（MTCK / MTDO / MTDI / MTMS）。本项目用内置
+  USB-Serial-JTAG（`board/esp32s3-builtin.cfg`），故这四脚空闲；若将来改接外部 JTAG
+  调试器，它们会被占用，需另选引脚。
+- ⚠️ GPIO16 是 UART0 的 CTS IOMUX 保留位；本项目 UART0 只作 console、未启用硬件流控，
+  故可安全作普通 IO。若将来开启 UART0 流控需挪走。
+- **GPIO21 确实空闲**：`CONFIG_I2CDEV_DEFAULT_SDA_PIN=21` / `SCL_PIN=22` 只是
+  `esp-idf-lib/i2cdev` 组件的**默认值**，本项目在 `sensor_drivers.c:18-19` 定义、
+  `:345` 与 `:380-381` 显式传入 SDA=9 / SCL=3，默认值不生效（且 ESP32-S3 没有 GPIO22）。
+- 🔴 **GPIO4 归属已澄清（用户 2026-11-10 确认）**：该按键是**用户自行接线的
+  外接模块**，不是板上焊死的器件；源码注释与旧版文档里的「板载按键」均为误称，
+  已于 2026-11-10 全部修正。
+  主版本固件通过 `button_ctl` 占用此脚 ⇒ **本线上 GPIO4 仍不可作空闲脚**，
+  除非先拔掉按键并改固件禁用 `button_ctl`（改固件须重编 + 烧录回归）。
+  2.0 线固件已删 `button_ctl`、不读此脚 ⇒ **拔掉外接按键后，GPIO4 在 2.0 线可用**。
+- 🔴 **电位红线**：ESP32-S3 的 GPIO **不是 5V 容忍**（绝对最大 3.6V）。外接模块一律
+  接 **3.3V**；模块若自带上拉到 VCC，接 3.3V 后输出高电平才是 3.3V。接 5V 会把
+  高压灌进 GPIO。
+- 🔴 **中断红线**：全局 GPIO ISR 服务已由 `sensor_app.c:565` 用
+  `gpio_install_isr_service(ESP_INTR_FLAG_IRAM)` 安装（供 GPIO46 的 LSM6DS3 INT1），
+  `iot_button` 也在 GPIO4 挂了 handler。新增中断时**不要重复 install**
+  （返回 `ESP_ERR_INVALID_STATE` 要容忍，照抄 `sensor_app.c:566-567` 写法），
+  且 handler 必须 `IRAM_ATTR`、ISR 内禁止 `ESP_LOGx` / 访问 flash。
 
 ## 🔌 硬件接线指南
 
@@ -146,15 +249,23 @@ PSRAM 零漂移、IMU 897/897 窗口增量恒 20。
 
 ### GY-LSM6DS3 陀螺仪模块
 
-| 左侧丝印    | 右侧丝印 | ESP32S3引脚     |     |
-| :------ | :--- | :------------ | --- |
-| （M3螺丝孔） | VIN  | 5V0           |     |
-| DCS     | 3V3  | 3V3           |     |
-| INT2    | GND  | GPIO 46(INT1) | GND |
-| INT1    | SCL  | GPIO 12       |     |
-| SCX     | SDA  | GPIO 11       |     |
-| SDX     | CS   | GPIO 7        |     |
-| （M3螺丝孔） | SAO  | GPIO 8        |     |
+> 旧表把「模组左右两侧丝印 + ESP32 引脚 + GND」挤成四列，`GND` 行与 `INT1` 的
+> `GPIO46` 发生错位，容易读成「GND 接 GPIO46」。2026-11-14 按 `sensor_app.c:74-78`
+> 与 `lcd.h:33-39` 核对后重排如下。
+
+| 模组丝印 | ESP32-S3 | 说明 |
+| :-- | :-- | :-- |
+| VIN | 5V0 | 模组电源 |
+| 3V3 | 3V3 | 模组 3.3V |
+| GND | GND | 共地 |
+| SCL | GPIO 12 | SPI SCLK（与 LCD 共用 SPI2） |
+| SDA | GPIO 11 | SPI MOSI |
+| SAO | GPIO 8 | SPI MISO / LSM6DS3 SDO |
+| CS | GPIO 7 | LSM6DS3 片选 |
+| INT1 | GPIO 46 | FIFO 水印中断（`sensor_app.c:78`） |
+
+模组另一面丝印 `DCS` / `INT2` / `SCX` / `SDX` 在旧表左列**没有给出 ESP32 引脚**，
+按未接线处理（`INT2` 悬空不影响 FIFO 水印路径）；若实物另有接线，须现场复核后再改本表。
 
 ### W25Q128 模块 （待连接）
 
@@ -167,13 +278,146 @@ PSRAM 零漂移、IMU 897/897 窗口增量恒 20。
 | CLK |    |
 | DI  |    |
 
+### TP1110-MK20 LoRa 模块（AT 串口型，**已接线 / UART1 自检已上板 / 空口未通**）
+
+> 🔴 **状态（2026-11-14 18:23 起）**：用户已完成 ESP32-S3 侧接线（17/18/16），
+> 主节点 UART1 自检 + ④ 信息屏已实现、重编、烧录、冷启动验证；**模块尚无任何回显**，
+> 因此还没有做空口收发。结论与排查方向见本节末尾「实测结论」。
+> 凡改固件必须重编 + 烧录 + 冷启动核对 `app_init` 的 ELF SHA256（本项目红线）。
+
+**模块引脚表**（依据用户提供的 TP1110-MK20 模组图，21 mm × 48.5 mm）：
+
+| 管脚 | 名称 | 类型 | 功能说明（原表） |
+| :-- | :-- | :-- | :-- |
+| 1 | WAKE | I/O | GPIO 可定义 |
+| 2 | RST | I | 模块复位，**低电平有效**，拉低至少 **5 ms**（模块内部有上拉及滤波电容） |
+| 3 | AT_RXD | I | AT 串口接收，从 DTE 的 TXD 端收数据，**3.3V TTL**，默认 **115200 bps** |
+| 4 | AT_TXD | O | AT 串口发送，发到 DTE 的 RXD 端，**3.3V TTL**，默认 **115200 bps** |
+| 5 | RI | I/O | GPIO 可定义 |
+| 6 | VCC | P | 电源输入 **2.6–5.5V，典型 5.0V** |
+| 7 | GND | P | 地 |
+| 8 / 9 / 10 | 固定孔 | / | 机械固定孔，可焊接孔固定或螺母垫圈固定，**不接电气** |
+
+⚠️ 这是 **AT 指令串口模块**，不是 SPI 的 SX127x：不需要 MOSI / MISO / SCK / NSS / DIO
+那一套，最少只需 **2 根 GPIO**（TXD/RXD），加上复位脚也才 3 根。
+
+**推荐接线（UART1 + RST，三根都在左侧排针连续）**
+
+| ESP32-S3 | 模块管脚 | 说明 |
+| :-- | :-- | :-- |
+| GPIO 17 | 3 `AT_RXD` | `UART1_TX`，官方 IOMUX 原生脚（`U1TXD_GPIO_NUM 17`） |
+| GPIO 18 | 4 `AT_TXD` | `UART1_RX`，官方 IOMUX 原生脚（`U1RXD_GPIO_NUM 18`） |
+| GPIO 16 | 2 `RST` | 🔴 **本轮保持上电默认高阻输入、固件完全不配置**；模块内部上拉自行拉高 |
+| 独立 3.3V | 6 `VCC` | 见下方供电红线 |
+| GND | 7 `GND` | **必须共地** |
+
+固件侧：`uart_set_pin(UART_NUM_1, 17, 18, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE)`
+可直连 IOMUX、绕过 GPIO Matrix；UART0(43/44) 已被 console 占用，UART1 归 LoRa、UART2 空闲。
+`WAKE`(1) / `RI`(5) 悬空。
+
+🔴 **为什么 RST 不驱动**：模块 RST 内部已有上拉到 VCC，空闲即高、模块能自行启动；
+把 GPIO16 留成高阻输入就没有任何灌电流路径。若配置成推挽输出拉高/拉低，一旦 VCC
+误接 5V，RST 上拉会把超过 3.6V 的电平经管脚灌进 ESP32-S3。等确认供电确为 3.3V
+且拿到模块手册后，再按「开漏 + 拉低 ≥5 ms」补复位能力。
+
+**🔴 硬件安全红线（按本项目禁令逐条核算）**
+
+- **VCC 一律接 3.3V，不接「典型 5.0V」**：ESP32-S3 的 GPIO **不是 5V 容忍**
+  （绝对最大 3.6V）。模块串口是 3.3V TTL，且 `RST` 由模块**内部上拉** —— 上拉电源是
+  模块内部 3.3V 还是 VCC，图中未说明，按最坏情况处理 ⇒ 统一 3.3V 供电。
+  3.3V 落在模块允许的 2.6–5.5V 范围内，可正常工作。
+- **RST 用开漏（`GPIO_MODE_OUTPUT_OD`），禁止推挽强灌**：按内部上拉 10 kΩ 量级估算，
+  拉低电流约 0.3 mA，远低于 500 mA 红线；不要为了「更可靠」改成推挽输出高电平。
+- **供电单独走一路**：官方《TP1110-MK20 模组技术规格书 V1.1》§3.2 标注
+  **峰值供电电流 120 mA**（推荐 5V；本项目用 3.3V）。板载 3.3V 已同时供 TFT 背光
+  （硬件常亮，`lcd.h:40`）、WS2812、IMU 与 WiFi，叠加发射峰值会逼近 USB 500 mA 上限
+  ⇒ 建议给 LoRa 单独一路 3.3V（**留 ≥200 mA 余量**）并共地；规格书建议模组电源输入端
+  就近并联 **47 µF 陶瓷电容**，本项目另加 0.1 µF 退耦。总电流超过 500 mA 的方案不做。
+- **先装天线再上电发射**：空载发射可能损伤模块射频功放。
+- TX 线串小阻值电阻（如 100 Ω）抑制谐波兼限流；`WAKE` / `RI` 若要接 GPIO，
+  须先确认同为 3.3V 电平。
+
+**已实现（2026-11-14，主版本树，`-DAPP_LORA_TEST=1`）**
+
+| 文件 / 位置 | 作用 |
+| :-- | :-- |
+| `main/CMakeLists.txt` | `APP_LORA_TEST` CACHE 开关（默认 0）；`lora_probe.c` / `gui_lora.c` **无条件**编入、内部 `#if` 门控；`esp_driver_uart` 无条件进依赖表 |
+| `main/lora_probe.c/.h` | UART1 自检：8N1、通用 AT 握手、原始 HEX+ASCII 回显、临界区快照、芯片内部回环自检、GPIO18 空闲电平只读诊断、**固定 115200 + 3 种帧格式轮换**（用户 20:08 确认默认 115200，波特率维度已删）、收到回显即锁定、连续 6 次零回显自动解锁 |
+| `main/gui_lora.c/.h` | ④ LoRa 信息屏，240×320 全 ASCII 绿光 CRT：链路状态 / `LB:PASS` / 探测计数 / 最近一帧 HEX+ASCII / 波特率 / 安全标注 |
+| `main/gui.h` / `gui.c` | 新增 `GUI_PAGE_LORA`，统一走 `gui_page_show()`；屏不存在则拒绝切入 |
+| `main/sensor_app.c` | **GPIO4 外接按键双击**进 / 出 ④ 屏（单击保持已验收的 ②↔③ 翻页）；④ 屏可见时 20 Hz 刷新 |
+| `main/main.c` | `lora_probe_start()` 无条件调用（OFF 构建为空 stub） |
+
+📄 **④ 屏 UI 中文译文参考图**（2026-11-14）：`docs/lora-第四屏UI中文参考.md`，
+内含 `docs/images/gui_lora_zh.png`（中文译文版）与 `gui_lora_compare.png`（中英并排对照）。
+🔴 该图是**文档排版示意，不是实物截图、不是固件改动**：板上固件用内置 Montserrat
+字库只能显示 ASCII，中文图未改固件、未重编烧录。出图脚本 `tools/render_gui_lora_zh.py`
+按 `gui_lora.c` 的坐标与 `gui_theme.h` 配色 1:1 还原，可重生成。
+
+🟢 **AT 指令以官方手册为准**（2026-11-14 用户提供
+`H:\IDM\13-TP1110-MK20\13-TP1110-MK20\01软件\TP1110-MK20-使用说明书-V1.1.pdf`）：
+`at+<命令>` 执行 / `at+<命令>?` 查询 / `at+<命令>=<参数>` 配置，`\r\n` 结尾，大小写
+不敏感。**手册里没有裸 `AT` 命令**，这正是一个多月零回显的根因：模块出厂默认在
+**数据透传模式**（§4.4），只认 `+++` 切模式，而 `+++` 必须带 CRLF 才被识别。
+
+> 📌 常用指令速查见 `docs/TP1110-MK20-AT指令.md`。
+
+**实测结论（2026-11-14 21:00 —— 已打通，最新）**
+
+板上固件 ELF `5970c5b353d119c9e1236fd3324d1919bab4cfc2a819ab8b96ebe36962974029` /
+BIN `7524c044cad500a2a97222cefe0cde543c3415471a3d207947eb30037aa54136`，
+`app_init` 打印 `5970c5b35…` 已交叉核对。
+
+- ✅ **AT 链路已通**：`+++\r\n` 立即回 `OK\r\n`（`HEX 4F 4B 0D 0A`），随后 6 条查询
+  全部有响应，连续两轮稳定重复；0 条 E 级、无崩溃、LVGL 锁超时=0。
+- 📋 **模块自报的真实参数**（非推测）：
+
+  | 查询 | 返回 | 含义 |
+  | :-- | :-- | :-- |
+  | `AT+VER?` | `V1.0.6_T250908_…` | 固件 V1.0.6，2025-09-08 构建 |
+  | `AT+UART?` | `UART: banud:115200` | 串口 115200（模块把 `baud` 拼成了 `banud`） |
+  | `AT+EUI?` | `FF0500004171` | 模块 ESN |
+  | `AT+FREQ?` | `FREQ:470.110MHz` | 频点 470.110 MHz（手册默认） |
+  | `AT+PWR?` | `20 dBm` | **发射功率 20 dBm（0–20 的上限）** |
+  | `AT+SYMBOL?` | `19.2 kbps@9.6 khz` | 空口速率 19.2 kbps（手册默认） |
+
+- 🔴 **根因是两个命令错误叠加，不是接线**：此前累计 55 次探测零回显是因为
+  ① 发的是裸 `AT\r\n` / `AT\r` —— **这不是该模块的命令**（手册全是 `at+xxx`）；
+  ② `+++` 发成 3 字节无 CRLF —— 必须 `+++\r\n` 才被识别。
+  `GPIO18 空闲电平=1` 这条早期证据本来就已经指向「模块和 RX 线都没问题」。
+- ⚠️ 历史那次 `[LOCKED] @38400` 定性为：某组合碰巧让模块回了一个字节。
+  锁定 / 自动解锁机制已随本次改造**整段删除**，改为固定序列循环。
+- 🔧 固件结构大幅简化：取消波特率×帧格式轮询与锁定解锁，固定 115200 循环
+  `+++ → AT+VER? → AT+UART? → AT+EUI? → AT+FREQ? → AT+PWR? → AT+SYMBOL?`
+  （7 条 × 3.2 s ≈ 22 s 一轮），每轮重发 `+++` 可自愈。
+- ⚠️ **当前固件把模块留在 AT 模式**（每 22 s 重新进一次），适合读参数；
+  下一步做空口收发需二选一：AT 模式用 `AT+SEND=<addr>,<len>,<hex>`，
+  或发 `AT+EXIT=1` 回透传模式直接串口收发。
+
+**后续工作（空口收发，尚未开始）**
+
+1. 决定工作模式：AT 模式用 `AT+SEND=<addr>,<len>,<hex>`（接收方输出
+   `+NNMI:<len>,<data>`），或发 `AT+EXIT=1` 回透传模式后直接串口收发。
+2. 两端参数必须一致：频点 `470.110MHz`（`AT+FREQ?`）、空口速率 `19.2 kbps`
+   （`AT+SYMBOL?`）；地址用 `AT+ADDR=<n>` 错开，发送用 `AT+SEND=0` 广播最省事。
+3. 🔴 发射功率当前是 **20 dBm（上限）**，发射瞬间电流按 ≥200 mA 预留；
+   VCC 固定 3.3V、天线先装再上电。
+4. 改固件后照常：重编 → 烧录 → 冷启动核对 `app_init` ELF SHA256 →
+   `tools/check_isolation.py --all`。
+
 ---
 
-### 按键 模块
+### 按键 模块（**外接**，用户自行接线）
+
+> 🔴 **GPIO4 的按键不是板载器件**，是用户自己接的外接模块（2026-11-10 用户确认）。
+> 源码注释与旧文档中的「板载 KEY / 板载按键」均为误称（2026-11-10 已全部修正）；
+> 板载/外接归属一律以本文件的接线小节为准，勿据源码注释判断。
+> 拔掉该模块后 GPIO4 在硬件层面即释放；但本线固件仍通过 `button_ctl` 驱动它，
+> 要改接其它外设须先禁用该组件并**重编 + 烧录回归**。
 
 | 接口  | esp32S3针脚 | 说明 |
 | :-- | :-------- | :-- |
-| OUT | GPIO4 | 板载 KEY，**高电平有效**（按下 = 高电平） |
+| OUT | GPIO4 | **外接按键模块**，**高电平有效**（按下 = 高电平） |
 
 #### 一、复用入口
 
@@ -214,7 +458,7 @@ const button_ctl_cfg_t cfg = {
     .gpio_num          = 4,     /* 0 = 用 BUTTON_CTL_DEFAULT_GPIO */
     .long_press_ms     = 0,     /* 0 = 用 BUTTON_CTL_LONG_PRESS_MS  (1000) */
     .short_press_ms    = 0,     /* 0 = 用 BUTTON_CTL_SHORT_PRESS_MS (300) */
-    .active_level      = true,  /* 板载 KEY 高有效，必须显式给 */
+    .active_level      = true,  /* 外接按键模块高有效，必须显式给 */
     .enable_power_save = false, /* 本项目不睡眠 */
 };
 esp_err_t ret = button_ctl_init(&cfg, NULL, NULL);

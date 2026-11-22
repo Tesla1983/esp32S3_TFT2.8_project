@@ -9,10 +9,15 @@
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
 #include "esp_timer.h" /* 【第四梯队 · R5-3】LVGL 锁等待计时 */
+#include "ec11_indev.h" /* 常驻旋钮输入服务：无条件 include，GUI 侧出口 */
 #include "gui_boot_ui.h"
 #include "gui_draw.h"
 #include "gui_theme.h"
 #include "gui_widgets.h"
+#if APP_EC11_TEST
+#include "gui_ec11.h" /* ③ EC11 测试屏：仅测试固件编译 */
+#endif
+#include "gui_lora.h" /* ④ LoRa 信息屏：无条件 include，OFF 时为空 stub */
 #include "lcd.h"
 #include "lvgl.h"
 #include "time_sync.h"
@@ -165,6 +170,14 @@ static lv_obj_t *s_scr_main;
    切页时用 lv_obj_set_parent() 在两张屏之间整体迁移 —— 不复制、不新增
    第二块画布缓冲，因此不引入任何新的 PSRAM 占用。 */
 static lv_obj_t *s_scr_attitude;
+#if APP_EC11_TEST
+/* ③ EC11 测试屏：由 gui_ec11_create() 建好后把屏幕对象交给本文件统一调度。
+   只在 APP_EC11_TEST=1 时存在；默认构建下 s_scr_ec11 恒为 NULL。 */
+static lv_obj_t *s_scr_ec11;
+#endif
+/* ④ LoRa 信息屏：无条件声明，OFF 构建下 gui_lora_screen() 恒返回 NULL，
+   gui_page_show() 会据此拒绝切入，不会切到空屏。 */
+static lv_obj_t *s_scr_lora;
 static gui_page_t s_page = GUI_PAGE_MAIN; /* 当前页面（引导页期间恒为 MAIN） */
 
 
@@ -906,6 +919,32 @@ esp_err_t gui_init(void) {
   gui_boot_ui_create();
   gui_create_main_ui();
   gui_create_attitude_ui(); /* 【P0-2】③ 姿态仪全屏页：只建骨架，不加载 */
+#if APP_EC11_TEST
+  gui_ec11_create(); /* ③ EC11 测试屏：同样只建骨架、不加载 */
+  s_scr_ec11 = gui_ec11_screen();
+  if (s_scr_ec11 == NULL) {
+    ESP_LOGW(TAG, "EC11 测试屏未创建，GUI_PAGE_EC11 将被忽略");
+  }
+#endif
+  gui_lora_create(); /* ④ LoRa 信息屏：OFF 构建为空操作 */
+  s_scr_lora = gui_lora_screen();
+  if (s_scr_lora == NULL) {
+    ESP_LOGI(TAG, "④ LoRa 信息屏未启用（APP_LORA_TEST=0），GUI_PAGE_LORA 将被忽略");
+  }
+
+  /* ── EC11 常驻输入服务：注册 LVGL encoder indev（与 APP_EC11_TEST 无关）──
+     🔴 必须在**本锁区内**调用：lv_indev_create / lv_group_create 是 LVGL
+        对象操作，只能在持有 LVGL 锁时执行；调用方（这里）已取锁。
+     🔴 失败只降级记日志，绝不 return/abort —— 旋钮是可选输入，
+        不能让它拖垮已验收的显示初始化。
+     🔴 焦点组初始为空 ⇒ LVGL encoder 处理直接 return ⇒ 现有 4 个屏零影响。 */
+  {
+    const esp_err_t indev_err = ec11_indev_init();
+    if (indev_err != ESP_OK) {
+      ESP_LOGW(TAG, "旋钮输入设备未注册(%s)：界面照常工作",
+               esp_err_to_name(indev_err));
+    }
+  }
   lvgl_port_unlock();
 
   ESP_LOGI(TAG, "GUI ready: %dx%d, draw_buf=%d px x2, swap_xy=%d, mirror=(%d,%d)",
@@ -1442,6 +1481,24 @@ void gui_page_show(gui_page_t page) {
   if (s_scr_main == NULL || s_scr_attitude == NULL) {
     return; /* 非 GUI 主线（LCD 未起），无页面可切 */
   }
+  if (page >= GUI_PAGE_COUNT) {
+    return; /* 非法页：含默认构建下请求 EC11 屏的场景 */
+  }
+#if APP_EC11_TEST
+  /* 测试屏创建失败（例如 LVGL 初始化异常）时，拒绝切入空屏 */
+  if (page == GUI_PAGE_EC11 && s_scr_ec11 == NULL) {
+    ESP_LOGW(TAG, "EC11 测试屏不存在，忽略切页请求");
+    return;
+  }
+#else
+  if (page == GUI_PAGE_EC11) {
+    return; /* 默认构建没有这张屏 */
+  }
+#endif
+  if (page == GUI_PAGE_LORA && s_scr_lora == NULL) {
+    ESP_LOGW(TAG, "④ LoRa 信息屏未启用，忽略切页请求");
+    return;
+  }
   if (gui_boot_active()) {
     return; /* 引导页期间不允许切页：切走会把初始化进度藏起来 */
   }
@@ -1453,17 +1510,56 @@ void gui_page_show(gui_page_t page) {
     return;
   }
   s_page = page;
+  /* EC11 页不是姿态页 ⇒ 表盘由 else 分支迁回主界面并隐藏，不会出现在测试屏上 */
   gui_attitude_place_dial();
-  lv_obj_t *const dst = (page == GUI_PAGE_ATTITUDE) ? s_scr_attitude : s_scr_main;
+  lv_obj_t *dst = (page == GUI_PAGE_ATTITUDE) ? s_scr_attitude : s_scr_main;
+#if APP_EC11_TEST
+  if (page == GUI_PAGE_EC11) {
+    dst = s_scr_ec11;
+  }
+#endif
+  if (page == GUI_PAGE_LORA) {
+    dst = s_scr_lora;
+  }
   lv_screen_load(dst);
   lv_obj_invalidate(dst); /* 整屏重画一次，避免迁移后残留 */
+#if APP_EC11_TEST
+  if (page == GUI_PAGE_EC11) {
+    gui_ec11_on_show(); /* 作废节流缓存 ⇒ 进屏首帧必定刷出最新读数 */
+  }
+#endif
+  if (page == GUI_PAGE_LORA) {
+    gui_lora_on_show(); /* 同上：进屏首帧必定刷出最新回显 */
+  }
   lvgl_port_unlock();
 
-  ESP_LOGI(TAG, "切页 → %s",
-           (page == GUI_PAGE_ATTITUDE) ? "姿态仪全屏页" : "主界面");
+  const char *page_name = "主界面";
+  if (page == GUI_PAGE_ATTITUDE) {
+    page_name = "姿态仪全屏页";
+  }
+#if APP_EC11_TEST
+  if (page == GUI_PAGE_EC11) {
+    page_name = "③ EC11 测试屏";
+  }
+#endif
+  if (page == GUI_PAGE_LORA) {
+    page_name = "④ LoRa 信息屏";
+  }
+  ESP_LOGI(TAG, "切页 → %s", page_name);
 }
 
 gui_page_t gui_page_toggle(void) {
+#if APP_EC11_TEST
+  if (s_page == GUI_PAGE_EC11) {
+    gui_page_show(GUI_PAGE_MAIN);
+    return s_page;
+  }
+#endif
+  /* ④ 页单击退出回主界面（与 ③ EC11 页一致），不参与 ②↔③ 的往复。 */
+  if (s_page == GUI_PAGE_LORA) {
+    gui_page_show(GUI_PAGE_MAIN);
+    return s_page;
+  }
   gui_page_show((s_page == GUI_PAGE_ATTITUDE) ? GUI_PAGE_MAIN
                                               : GUI_PAGE_ATTITUDE);
   return s_page;

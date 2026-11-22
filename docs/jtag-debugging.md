@@ -486,6 +486,65 @@ openocd -f board/esp32s3-builtin.cfg -c "init; exit"
 > 附：JTAG 一旦连上，即反证 eFuse 的 `DIS_USB_JTAG` 未熔断（熔了就连不上），
 > 无需再跑 `espefuse.py summary`（那个走串口，会额外复位一次）。
 
+### 8.2 驱动重装无效的情形：先看绑定，再看线缆（2026-11-10 实测）
+
+**日志位置先别找错**：`C:\Users\Administrator\AppData\Local\eim\logs\eim.log` 是
+2026-10-20 安装 IDF 6.1 的源码树遍历日志，里面没有驱动安装记录；驱动记录在
+**`eim_gui.log`**。成功原文：`2026-08-03 19:36:30 INFO - Driver installed successfully:
+ESP32 USB JTAG Driver`；2026-11-10 22:43–22:50 四次点击都只回
+`Driver is already installed: ESP32 USB JTAG Driver`（**跳过，未重新绑定**）。
+
+EIM 用的官方包（本机唯一版本、无更新版）：
+`https://dl.espressif.com/dl/idf-driver/idf-driver-esp32-usb-jtag-2021-07-15.zip`
+（5 446 239 B，SHA256 `84e741db…`），解压出 `USB_JTAG_debug_unit.inf/.cat`，
+匹配 `USB\VID_303A&PID_1001&MI_02`；系统驱动库中为 **`oem86.inf`**，
+签名者 `Espressif Systems (Shanghai) Co., Ltd.`、Provider `libwdi`、版本 `6.1.7600.16386`。
+
+**判据：驱动绑定本来就是对的，重装解决不了离线**
+
+| 节点 | Service / Provider | HasProblem |
+|---|---|---|
+| `MI_00` CDC 串口 | `usbser` / Microsoft | False |
+| 复合设备 `…\1C:DB:D4:99:5B:F8` | `usbccgp` / Microsoft | False |
+| `MI_02` JTAG unit | `WinUSB` / libwdi（`oem86.inf`） | False |
+
+**换线前（当日早些时候）**：三条 `303A` 节点 `Status=Unknown`（历史/离线），另有
+`USB\VID_0000&PID_0002\…&2` **ProblemCode=43**（设备描述符请求失败），
+且挂在与复合设备同一 `USB\ROOT_HUB30` 下 ⇒ 命中 §8.1 的线缆判据。
+`pnputil /add-driver <INF> /install` 只回「包已存在于驱动库 → oem86.inf」，
+OpenOCD 复测仍 `esp_usb_jtag: could not find or open device!`（RC=1）。
+
+🔴 **结论**：`MI_02` 绑定 WinUSB 且 `HasProblem=False` 时，
+**不要再重装驱动**，直接按 §8.1 换数据线、插芯片原生 USB 口（D−=GPIO19 / D+=GPIO20）、
+断电重启板子。驱动安装无法修复物理层描述符失败。
+
+✅ **换线后验证通过（2026-11-10 23:16，用户已换线）**：三条 `303A` 节点全
+`Status=OK`（`MI_02` = WinUSB / ProblemCode=0，COM3 回归）；OpenOCD
+`board/esp32s3-builtin.cfg` 找到两个 TAP `0x120034e5`、`cpu0/cpu1 Examination succeed`；
+`mdw` 读到 eFuse 原始值 `0x60007044=0xd4995bf8` / `0x60007048=0x00001cdb`
+⇒ MAC `1c:db:d4:99:5b:f8`。**驱动零改动即恢复，反证根因在线缆、不在驱动**。
+
+🔴 **安全边界**：设备级重绑与 `pnputil /scan-devices` 需**管理员权限**（当前
+Agent 会话非管理员，RC=5 被拒）。**禁用/重置 USB 集线器、删除驱动包、
+改注册表、动系统服务一律不做**（硬件安全禁令第 0 条，锚定行为本身）。
+需要重绑时，由用户本人在提权 PowerShell 里运行
+`.workbuddy/tmp/jtag_driver/reinstall_jtag_driver.ps1`（只做 `add-driver /install`
++ `/scan-devices` + 只读快照 + OpenOCD 复测，不删任何东西）。
+
+### 8.3 OpenOCD 批处理读寄存器：`-c` 必须逐条拆开（2026-11-10 实测）
+
+🔴 **同一个 `-c` 里用分号串命令会让 `mdw` 静默不输出**：`halt` 是异步的，
+后续 `mdw` 在 target 未就绪时执行，OpenOCD 既不报错也不打印结果，
+`rc=0`、只拿到 0/2 个寄存器 —— 极易被误判成「JTAG 通道不可用」。
+
+| 写法 | 结果 |
+|---|---|
+| `-c "init; halt; mdw 0x60007044; mdw 0x60007048; resume; exit"` | ❌ 无任何 mdw 输出 |
+| `-c "init" -c "halt" -c "mdw 0x60007044" -c "mdw 0x60007048" -c "resume" -c "shutdown"` | ✅ 两行寄存器值 |
+
+末尾用 `shutdown`（`exit` 在 0.12 已废弃并触发 DEPRECATED 警告）。
+该契约已固化进 `tools/port_resolve.py` 的 `JTAG_CMDS` 与 `--selftest` 回归用例。
+
 ---
 
 ## 9. 完整流程速览

@@ -1614,7 +1614,7 @@ L3 = 三源心跳（产出仍新鲜）；内部证据一条 —— **折返检�
 |---|---|
 | `components/imu_source/`（`imu_source.c/.h`） | **R9 闭环**：FIFO + INT1 硬件批采、无锁 seq 发布、递归总线锁、启动失败自动回退 |
 | `components/gyro_tempcal/`（`gyro_tempcal.c/.h`） | 陀螺零偏-温度补偿（会话采集 + 最小二乘 + 稳态回退），NVS 落盘 |
-| `components/button_ctl/`（`button_ctl.c/.h`） | 板载按键组件化，**边沿/状态事件投递语义**见组件头 §事件投递语义 |
+| `components/button_ctl/`（`button_ctl.c/.h`） | 外接按键模块组件化，**边沿/状态事件投递语义**见组件头 §事件投递语义 |
 | `main/main.c`（2104 行） | 集成上述三者；新增按键事件有界排空、FIFO 回退路径、`APP_PANIC_DRILL` 脚手架 |
 | `tools/字体构造手册.md` | 引导页字库手工构造 6 步 SOP + 坑速查 + sparse cmap 查法 |
 | `tools/make_boot_font.py` | 字体子集生成器（词法扫描 + `REQUIRED_CHARS` + 双重自检） |

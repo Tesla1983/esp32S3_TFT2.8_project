@@ -171,18 +171,35 @@ void gui_boot_finish(void);
 bool gui_boot_active(void);
 
 /* ── 页面切换（按键翻页用）────────────────────────────────────────────
-   屏幕共三态：
-     ① 引导页      —— 上电初始化进度（s_scr_boot，自动切走，不可手动进入）
-     ② 主界面      —— 状态栏 + 表盘 + 角度行 + 环境卡 + 陀螺行（s_scr_main）
-     ③ 姿态仪全屏页 —— 只放大显示姿态仪本身，**不含**其它传感器元素
+   引导页不算可交互屏（上电进度，自动切走、不可手动进入）。
+   可交互页共 4 个（2026-11-14 新增第 4 页）：
+     ② 主界面        —— 状态栏 + 桌面时钟 + 温湿度卡（GUI_PAGE_MAIN）
+     ③ 姿态仪全屏页  —— 只放大显示姿态仪本身（GUI_PAGE_ATTITUDE）
+     ③ EC11 测试屏   —— 旋转方向 / 计数 / 按键状态 / 测试状态
+                          （GUI_PAGE_EC11，仅 APP_EC11_TEST=1 时创建）
+     ④ LoRa 信息屏   —— UART1 链路状态 / AT 握手计数 / 原始 HEX+ASCII 回显
+                          （GUI_PAGE_LORA，仅 APP_LORA_TEST=1 时创建）
 
-   ②↔③ 由按键单击切换（见 main.c 的 BUTTON_CTL_EVT_CLICK 分支）。
-   引导页显示期间调用这两个接口**无副作用**（直接忽略）。 */
+   ②↔③姿态页：默认与 EC11 测试构建都由外接按键模块（GPIO4）单击切换；
+   EC11 测试构建额外由 EC11 自带 SW（GPIO6）的短按 / 长按驱动切页，
+   事件在 sensor_app.c 主循环里消费。EC11 的 A/B 相为 GPIO5 / GPIO15，
+   与 GPIO4 互不冲突，外接按钮始终可用（button_ctl 两种构建都初始化）。
+   ④ LoRa 信息屏：GPIO4 **双击**进 / 出（该事件原先只打日志、无动作），
+   单击语义保持 ②↔③ 不变 ⇒ 不破坏已验收的翻页手感。
+
+   🔴 2026-11-13 起 EC11 采集层（ec11_probe.c）与 LVGL encoder 输入设备
+   （ec11_indev.c）**无条件常驻**，APP_EC11_TEST 只控制「③ 测试屏 +
+   SW 切屏入口」；常驻服务用空焦点组 ⇒ 现有 UI 零副作用。
+   详见 docs/ec11-常驻输入服务.md、docs/ec11-屏幕测试与按键入口.md。
+   引导页显示期间调用这些接口**无副作用**（直接忽略）。 */
 
 /** 页面标识 */
 typedef enum {
-    GUI_PAGE_MAIN = 0, /**< 主界面（含全部传感器信息） */
-    GUI_PAGE_ATTITUDE, /**< 姿态仪全屏页（仅姿态，无其它传感器元素） */
+    GUI_PAGE_MAIN = 0,  /**< ② 主界面（含全部传感器信息） */
+    GUI_PAGE_ATTITUDE,  /**< ③ 姿态仪全屏页（仅姿态，无其它传感器元素） */
+    GUI_PAGE_EC11,      /**< ③ EC11 测试屏（可交互页第 3 屏，仅测试固件） */
+    GUI_PAGE_LORA,      /**< ④ LoRa/MK20 信息屏（第 4 屏，仅 APP_LORA_TEST=1） */
+    GUI_PAGE_COUNT,     /**< 页数上界，不用于显示 */
 } gui_page_t;
 
 /**
@@ -191,7 +208,7 @@ typedef enum {
 void gui_page_show(gui_page_t page);
 
 /**
- * @brief 在「主界面 ↔ 姿态仪全屏页」之间切换
+ * @brief 在「主界面 ↔ 姿态仪全屏页」之间切换（当前在 EC11 屏时回主界面）
  * @return 切换**之后**所处的页面（引导页期间返回引导页实际将要进入的页面，即 MAIN）
  */
 gui_page_t gui_page_toggle(void);

@@ -8,10 +8,23 @@
 #define APP_RUN_LVGL_BENCHMARK 0
 #endif
 
+/* ── ③ EC11 测试屏开关（2026-11-13 起不再控制输入服务）──────────────────
+   值由 main/CMakeLists.txt 覆盖：idf.py -DAPP_EC11_TEST=1 build
+   🔴 2026-11-13：EC11 采集层（ec11_probe）与 LVGL 桥接（ec11_indev）已改为
+      **无条件常驻**，默认构建也运行，只是焦点组为空 ⇒ 现有交互零变化。
+      本开关现在只决定「是否建 ③ 测试屏 / 是否消费 SW 语义事件做切屏」。
+   两种构建里外接按键模块(GPIO4)都照常初始化，②↔③ 翻页保持可用。 */
+#ifndef APP_EC11_TEST
+#define APP_EC11_TEST 0
+#endif
+
 #include "WS2812_led.h"
 #include "bmp280.h"
 #include "boot_flow.h"
 #include "button_ctl.h"
+#include "ec11_probe.h" /* 常驻输入服务：无条件 include */
+#include "goose_ec11_bridge.h" /* Goose 旁路解码（观察用） */
+#include "lora_probe.h" /* ④ LoRa 自检：无条件 include，OFF 为空 stub */
 #include "diag.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -967,7 +980,7 @@ void app_main(void) {
   panic_drill_null_write();
 #endif
 
-  /* ── 板载按键（GPIO4）──
+  /* ── 外接按键模块（GPIO4，用户自行接线，非板载器件）──
      初始化与事件订阅全部收进 button_ctl 组件（见 components/button_ctl/）。
      这里只做两件事：给配置、判返回值。
 
@@ -984,10 +997,16 @@ void app_main(void) {
         改为：记日志 + 上引导页，启动流程照常走完（按键只是可选功能）。
         这也与本项目"外设失败降级、不阻塞主流程"的一致做法吻合
         （对比 AHT20 / BMP280 的处理）。
-     阈值 1000/300 由组件默认值提供（实物实测调准，见 button_ctl.h）。 */
+     阈值 1000/300 由组件默认值提供（实物实测调准，见 button_ctl.h）。
+
+     🔴 2026-11-12 修正：EC11 的 A/B 相在 GPIO5/GPIO15（见 ec11_probe.c），
+        SW 在 GPIO6，与 GPIO4 外接按键模块**互不冲突** ⇒ button_ctl 在
+        EC11 测试构建里也照常初始化，外接按钮的 ②↔③ 翻页功能保持可用，
+        不再因 EC11 测试而被跳过。EC11 测试任务在下方 #if APP_EC11_TEST 里
+        单独启动。 */
   const button_ctl_cfg_t button_cfg = {
       .gpio_num = PIN_BUTTON,
-      .active_level = true, /* 板载 KEY：按下为高电平 */
+      .active_level = true, /* 外接 KEY 模块：按下为高电平 */
   };
   const esp_err_t button_ret = button_ctl_init(&button_cfg, NULL, NULL);
   if (button_ret != ESP_OK) {
@@ -997,6 +1016,25 @@ void app_main(void) {
   } else {
     boot_flow_log_line("按键就绪！", true);
   }
+
+  /* ── EC11 常驻输入服务（2026-11-13：无条件启动）──────────────────────
+     与 APP_EC11_TEST 无关：默认构建也起 10 ms 采集任务 + 发布步数/事件。
+     LVGL 侧出口 ec11_indev_init() 已在 gui_init() 的 LVGL 锁内注册；
+     此处启动时 read_cb 若先跑，会因 driver_ready=false 回报全 0，安全。
+     A/B=GPIO5/15、SW=GPIO6，独立于 GPIO4 外接按键模块，无脚冲突。 */
+  ec11_probe_start();
+
+  /* ── Goose 旁路解码（2026-11-17）──────────────────────────────────────
+     只观察不参与：ec11_probe 的采样任务每拍额外把 A/B 电平入队，
+     Goose 任务解出 pos/detents 后喂给 ③ 屏与我们自己的 PCNT 计数对照。
+     失败时只打日志降级（③ 屏显示 GOOSE ----/---），不影响输入链路。 */
+  goose_ec11_start();
+
+  /* ── ④ LoRa / TP1110-MK20 UART1 自检（2026-11-14）─────────────────────
+     无条件调用：APP_LORA_TEST=0 时 lora_probe_start() 是空 stub，
+     UART1 与 GPIO16 都不碰；ON 时只占 UART1(GPIO17/18)，
+     RST(GPIO16) 保持上电默认高阻、不配置不驱动（见 lora_probe.h）。 */
+  lora_probe_start();
 
   /* 【P0-2】WS2812 状态灯收尾：结果色 10s → 闪烁 5s → 熄灭（阻塞 15s）。
      成功判据 = 三个常驻任务全部创建成功 **且** 引导期无任何失败结论。

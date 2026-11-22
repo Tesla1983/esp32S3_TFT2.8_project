@@ -1,4 +1,4 @@
-# button_ctl —— 板载按键（GPIO4）封装见 include/button_ctl.h
+# button_ctl —— 外接按键模块（GPIO4）封装见 include/button_ctl.h
 #
 # button 放 REQUIRES（而非 PRIV_REQUIRES）：公开头文件 button_ctl.h 里
 # 用到了 button_handle_t（button_ctl_get_handle() 的返回类型），

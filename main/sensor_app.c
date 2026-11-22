@@ -44,6 +44,12 @@
 #include "freertos/task.h"
 #include "gui.h"
 #include "gui_draw.h"
+#if APP_EC11_TEST
+#include "ec11_probe.h" /* EC11 快照 + SW 事件队列（③ 测试屏数据源） */
+#include "gui_ec11.h"   /* gui_ec11_update() */
+#endif
+#include "lora_probe.h" /* ④ LoRa 信息屏数据源；无条件 include，OFF 为空 stub */
+#include "gui_lora.h"   /* gui_lora_update() */
 #include "gyro_tempcal.h"
 #include "heartbeat.h"
 #include "i2cdev.h"
@@ -1056,9 +1062,26 @@ static void sensor_display_task(void *pvParameters) {
                                            : "主界面");
           break;
         }
+        /* ④ LoRa 信息屏入口（2026-11-14）：GPIO4 **双击**进 / 出。
+           选中双击而不是单击，是因为单击已承载已验收的 ②↔③ 翻页语义，
+           改它会破坏用户手感；DOUBLE_CLICK 原先只打日志、无任何动作，
+           是最干净的挂载点。OFF 构建下 gui_lora_screen()==NULL，
+           gui_page_show() 会拒绝切入 ⇒ 双击只是打一行日志，行为不变。
+           ⚠️ iot_button 报双击时可能伴随一次 CLICK 先翻页，最终落点仍由
+              这里的 show(LORA) 决定，不需要额外屏蔽。 */
+        case BUTTON_CTL_EVT_DOUBLE_CLICK: {
+          ESP_LOGI(TAG3, "按键事件：%s", button_ctl_event_name(btn_evt));
+          if (gui_page_get() == GUI_PAGE_LORA) {
+            ESP_LOGI(TAG3, "GPIO4 双击：退出 ④ LoRa 信息屏");
+            gui_page_show(GUI_PAGE_MAIN);
+          } else {
+            ESP_LOGI(TAG3, "GPIO4 双击：进入 ④ LoRa 信息屏");
+            gui_page_show(GUI_PAGE_LORA);
+          }
+          break;
+        }
         /* 只对"用户可感知的语义动作"打日志；按下/抬起/保持这类
            中间态事件量大且无信息量，静默跳过（迁移前是 8 种全打）。 */
-        case BUTTON_CTL_EVT_DOUBLE_CLICK:
         case BUTTON_CTL_EVT_LONG_START:
         case BUTTON_CTL_EVT_LONG_UP:
           ESP_LOGI(TAG3, "按键事件：%s", button_ctl_event_name(btn_evt));
@@ -1067,6 +1090,88 @@ static void sensor_display_task(void *pvParameters) {
           break;
         }
       }
+    }
+
+#if APP_EC11_TEST
+#if APP_EC11_AUTOSHOW
+    /* 诊断模式（默认关闭）：引导页结束后自动切到 ③ 测试屏一次。
+       用于在无人按键的情况下验证「建屏 → lv_screen_load → 首帧刷新 →
+       持续 20 Hz 刷新」这条链路不会崩。正常交付 -DAPP_EC11_AUTOSHOW=0。 */
+    {
+      static bool s_autoshow_done = false;
+      if (!s_autoshow_done && !gui_boot_active()) {
+        s_autoshow_done = true;
+        ESP_LOGW(TAG3, "诊断模式：上电自动切入 ③ EC11 测试屏");
+        gui_page_show(GUI_PAGE_EC11);
+      }
+    }
+#endif
+
+    /* ── EC11 按键入口（SW = GPIO6）────────────────────────────────────
+       EC11 的 A/B 相在 GPIO5/15、SW 在 GPIO6，与 GPIO4 外接按键模块互不冲突；
+       外接按钮(GPIO4)与 EC11 自带 SW 各自驱动切页，互不影响。
+
+       事件由 ec11_probe 的 10 ms 采集任务投队列，在**本主循环任务**里
+       消费后才调 gui_page_show()，与 button_ctl 的转发约定完全一致：
+       不在采集任务里碰 LVGL，不在回调里做切屏。
+
+       交互约定（详见 docs/ec11-屏幕测试与按键入口.md）：
+         · 短按 CLICK       → 非测试屏时「一键进入第三屏」；
+                              已在测试屏时复位计数 / 三项检查。
+         · 长按 LONG_PRESS  → 测试屏内返回主界面；
+                              非测试屏时切换 ② 主界面 ↔ ③ 姿态页。
+         · PRESS / LONG_RELEASE 只刷新屏上「按键状态」，不切屏
+           ⇒ 长按退出后松手不会再误触一次，切换稳定。
+       ⚠️ 有界排空（8 条/拍），与上方 button_ctl 同样的纵深防御。
+       🔴 2026-11-13 路由：仅 EC11_ROUTE_LEGACY 消费这些事件。
+          未来菜单页把路由切到 EC11_ROUTE_LVGL 后，SW 由 LVGL read_cb
+          映射成 LV_KEY_ENTER；此处必须跳过，否则一次短按既切屏又触发
+          焦点控件（双重响应）。LEGACY 是默认值 ⇒ 现有行为零变化。 */
+    if (ec11_probe_get_route() == EC11_ROUTE_LEGACY) {
+      ec11_event_t ec_evt;
+      for (int n = 0; n < 8 && ec11_probe_poll_event(&ec_evt); ++n) {
+        const gui_page_t pg = gui_page_get();
+        switch (ec_evt) {
+        case EC11_EVT_CLICK:
+          if (pg == GUI_PAGE_EC11) {
+            ESP_LOGI(TAG3, "EC11 SW 短按：复位计数与检查项");
+            ec11_probe_reset();
+          } else {
+            ESP_LOGI(TAG3, "EC11 SW 短按：进入 ③ EC11 测试屏");
+            gui_page_show(GUI_PAGE_EC11);
+          }
+          break;
+        case EC11_EVT_LONG_PRESS:
+          if (pg == GUI_PAGE_EC11) {
+            ESP_LOGI(TAG3, "EC11 SW 长按：返回主界面");
+            gui_page_show(GUI_PAGE_MAIN);
+          } else {
+            ESP_LOGI(TAG3, "EC11 SW 长按：切换主界面 / 姿态页");
+            gui_page_toggle();
+          }
+          break;
+        default:
+          /* PRESS / LONG_RELEASE 只由快照刷新到屏幕，不参与切屏 */
+          break;
+        }
+      }
+    }
+
+    /* ③ EC11 测试屏：20 Hz 刷新。只在可见时取 LVGL 锁，
+       避免给其它页面引入额外锁竞争（CONFIG_LV_DEF_REFR_PERIOD=33 ms）。 */
+    if (gui_page_get() == GUI_PAGE_EC11) {
+      ec11_snapshot_t ec_snap;
+      ec11_probe_get_snapshot(&ec_snap);
+      gui_ec11_update(&ec_snap);
+    }
+#endif
+
+    /* ④ LoRa 信息屏：与 ③ 同频刷新，仅在本页可见时取 LVGL 锁。
+       OFF 构建下该页永远不可达 ⇒ 空 stub 不会被调用到，零开销。 */
+    if (gui_page_get() == GUI_PAGE_LORA) {
+      lora_snapshot_t lora_snap;
+      lora_probe_get_snapshot(&lora_snap);
+      gui_lora_update(&lora_snap);
     }
 
     /* ── IMU 采样 + 姿态解算 ──

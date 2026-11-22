@@ -1,6 +1,6 @@
 /**
  * @file button_ctl.h
- * @brief 板载按键（GPIO4）的封装：初始化 + 事件订阅 + 事件转发。
+ * @brief 外接按键模块（GPIO4）的封装：初始化 + 事件订阅 + 事件转发。
  *
  * 设计目标（为什么要有这个组件）：
  *   1. **把按键从 main.c 里摘出来**：原实现 ~45 行堆在 app_main 末尾，
@@ -100,7 +100,7 @@ extern "C" {
 #define BUTTON_CTL_SHORT_PRESS_MS 300
 
 /**
- * @brief 默认 GPIO（板载按键 KEY 接在 GPIO4）。
+ * @brief 默认 GPIO（外接按键模块 KEY 接在 GPIO4；非板载器件）。
  *
  * 说明：ESP32-S3 的 GPIO4 是普通 IO，无 strapping / 无特殊限制。
  * 本项目另一处 GPIO 中断是 GPIO46（LSM6DS3 INT1），两者不冲突。
@@ -161,7 +161,7 @@ typedef struct {
     int gpio_num;             /**< 0 = 用 BUTTON_CTL_DEFAULT_GPIO */
     uint16_t long_press_ms;   /**< 0 = 用 BUTTON_CTL_LONG_PRESS_MS (1000) */
     uint16_t short_press_ms;  /**< 0 = 用 BUTTON_CTL_SHORT_PRESS_MS (300) */
-    bool active_level;        /**< 按下时的电平：1 = 高电平有效（板载 KEY 为 1） */
+    bool active_level;        /**< 按下时的电平：1 = 高电平有效（外接 KEY 模块为 1） */
     /** 是否启用省电模式（light sleep 唤醒源）。
         本项目不睡眠，保持 false；置 true 会要求 GPIO 是合法唤醒源。 */
     bool enable_power_save;

@@ -1,6 +1,6 @@
 /**
  * @file button_ctl.c
- * @brief 板载按键封装实现（设计说明见 button_ctl.h）。
+ * @brief 外接按键模块封装实现（设计说明见 button_ctl.h）。
  *
  * 结构：
  *   §1 内部状态
@@ -222,7 +222,7 @@ esp_err_t button_ctl_init(const button_ctl_cfg_t *cfg, button_ctl_cb_t cb,
     }
     /* active_level / enable_power_save 是 bool，0 值本身合法（低电平有效
        / 不省电），所以沿用调用方给的 0；默认路径下 cfg==NULL 时
-       memset 已置 0 = 低有效 + 不省电。板载 KEY 是**高有效**，调用方
+       memset 已置 0 = 低有效 + 不省电。外接 KEY 模块是**高有效**，调用方
        应显式给 active_level=true（本项目的 main.c 就是这么调的）。 */
 
     s_user_cb = cb;
