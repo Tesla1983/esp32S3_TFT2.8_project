@@ -36,7 +36,14 @@ CONFIG_LV_FONT_MONTSERRAT_26=y
 #   E (1210) wifi_init: Failed to deinit Wi-Fi (0x3001) /
 #   ESP_ERROR_CHECK failed: 0x101 (ESP_ERR_NO_MEM) at wifi.c:88 (esp_wifi_init)
 # 改用标准 malloc：大块请求自动落 PSRAM，内部 DMA 内存留给 WiFi/LCD。
-CONFIG_LV_USE_CLIB_MALLOC=y
+# 2026-11-26：进一步改成**自定义分配器**（main/lvgl_mem_psram.c 实现
+# lv_malloc_core / lv_realloc_core / lv_free_core），所有 LVGL 分配**无条件**
+# 走 MALLOC_CAP_SPIRAM。原因：CLIB + SPIRAM_MALLOC_ALWAYSINTERNAL=4096 只把
+# ≥4 kB 的请求送到 PSRAM，而界面对象树是几百个 <1 kB 的小块 ⇒ 全部落在内部堆，
+# 建主界面那一刻把 31 kB 的最大连续块劈成 7.5 kB（实测 19:01 冷启动曲线：
+# free 57K→19K、largest 31K→7K，触发 !HEAP 告警 7680 B）。
+# 自定义分配器不依赖大小阈值，小对象也直接进 PSRAM（LVGL 对象不会被 DMA 访问）。
+CONFIG_LV_USE_CUSTOM_MALLOC=y
 # 让 >4kB 的分配优先落 PSRAM（默认 16kB 偏大，LVGL 的 UI 对象会挤占内部 RAM）
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 # 仅 BUILTIN 模式生效；CLIB 模式下该符号不在 Kconfig 中（写了会触发

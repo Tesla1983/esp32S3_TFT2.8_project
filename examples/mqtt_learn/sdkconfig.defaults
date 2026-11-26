@@ -1,0 +1,14 @@
+# 板子：ESP32-S3R16N8（16 MB Flash + 8 MB Octal PSRAM），与主工程同板。
+# 这里只写"不写就跑不起来"的项；其余用 IDF 默认值，免得掩盖真正要学的东西。
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+
+# 控制台走内置 USB-Serial-JTAG（板载，无外接串口芯片）
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# 把 MQTT 的坑提前摆到明面上：
+#   SKIP_PUBLISH_IF_DISCONNECTED —— 断线时 publish 直接返回 -1、不入 outbox（§1/§7 依赖它）
+CONFIG_MQTT_SKIP_PUBLISH_IF_DISCONNECTED=y

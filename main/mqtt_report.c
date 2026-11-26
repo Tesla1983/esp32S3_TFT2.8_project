@@ -12,6 +12,8 @@
  *     一致，又保证 outbox 深度 ≤ 1（远低于 4096 B 的硬阀）。
  */
 
+#if APP_MQTT_REPORT
+
 #include "mqtt_report.h"
 
 #include <stdio.h>
@@ -506,3 +508,31 @@ mqtt_report_stats_t mqtt_report_get_stats(void) {
 }
 
 bool mqtt_report_connected(void) { return s_connected; }
+
+#else /* APP_MQTT_REPORT == 0 */
+
+/* ── 未编入 MQTT 时的空实现 ──────────────────────────────────────────────
+   2026-11-26：broker 已下线，MQTT 上报通道改为**默认不编入**
+   （CMake 开关 APP_MQTT_REPORT，默认 0）。代码留在树里作为学习材料，
+   独立可运行的范例见 examples/mqtt_learn/。
+   这里只提供与头文件完全一致的空实现，目的是让 main.c / diag.c 的调用点
+   一行都不用改（与 lora_probe.c 的 OFF 空 stub 是同一手法）。 */
+
+#include "mqtt_report.h"
+
+#include "esp_log.h"
+
+esp_err_t mqtt_report_init(void) {
+    ESP_LOGI("MQTT", "MQTT 上报未编入（APP_MQTT_REPORT=0，无 broker）；"
+                     "范例见 examples/mqtt_learn/");
+    return ESP_FAIL;
+}
+
+mqtt_report_stats_t mqtt_report_get_stats(void) {
+    const mqtt_report_stats_t st = {0};
+    return st;
+}
+
+bool mqtt_report_connected(void) { return false; }
+
+#endif /* APP_MQTT_REPORT */

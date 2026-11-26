@@ -1,0 +1,9 @@
+## IDF Component Manager Manifest File
+#
+# ESP-MQTT 自 ESP-IDF v6.0 起**已移出主仓库**（components/ 下没有 mqtt 了），
+# 只能经组件管理器从 Registry 拉取。版本精确锁定，理由与主工程相同：
+# 范围写宽会在重新解析依赖时换成另一个修订构建，进而触发 managed_components
+# 整包重装（主工程 2026-09-19 踩过这个坑）。
+dependencies:
+  idf: '>=6.0.0'
+  espressif/mqtt: "1.1.0"

@@ -615,7 +615,10 @@ void diag_periodic(void) {
              (int)ms.started, (int)ms.connected, ms.published, ms.failed,
              ms.pending_inflight);
   } else {
-    ESP_LOGI(TAG, "mqtt: 未启用（初始化失败，见启动期 E 级日志）");
+    /* 两种情况都会走到这里：① 编译期未编入（APP_MQTT_REPORT=0，2026-11-26 起的
+       默认值，broker 已下线）；② 编入了但初始化失败。二者在启动日志里可区分：
+       未编入会打 "MQTT 上报未编入（APP_MQTT_REPORT=0…）"。 */
+    ESP_LOGI(TAG, "mqtt: 未启用（APP_MQTT_REPORT=0 未编入，或初始化失败）");
   }
 }
 

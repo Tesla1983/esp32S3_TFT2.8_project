@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #define GOOSE_EC11_Q_LEN 8
@@ -24,6 +25,8 @@
 static const char *TAG = "GOOSE";
 
 static QueueHandle_t s_q;
+/* A 方案：Goose 任务的 24 KB 栈在 PSRAM（启动时申请一次，不释放）。 */
+static StackType_t *s_psram_stack;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static int32_t s_pos;
 static int32_t s_detents;
@@ -109,6 +112,31 @@ void goose_ec11_start(void) {
     /* 🔴 必须在建任务之前、且在本线程调用：ec11_init 启动的是 main 的
        thread program，attach 检查它是否已启动（未启动返回 -1）。 */
     ec11_init(0, NULL);
+
+    /* ── 任务栈放 PSRAM（2026-11-26，!HEAP 取证结论）──
+       这个 24 KB 栈原先由 xTaskCreate 从**内部堆**分配，恰好落在开机时唯一的
+       31 KB 大块里，把它劈成 7.5 KB + 24 KB：
+         t=3.1 s largest 31K → t=4.6 s largest 7K（同窗口内还有建主界面）
+       于是 diag 的判据（基线 31 744、阈值 23 808）此后恒成立，屏幕常驻 !HEAP。
+       CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y 已在 sdkconfig.defaults 中开启，
+       故这里用 xTaskCreateStatic + PSRAM 栈；TCB 只有 ~100 B，留在内部 RAM。
+       取不到 PSRAM 时**退回内部栈**（宁可有碎片也不能让 Goose 旁路起不来）。 */
+    static StaticTask_t s_task_tcb;
+    s_psram_stack = heap_caps_malloc(GOOSE_EC11_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_psram_stack != NULL) {
+        if (xTaskCreateStatic(goose_ec11_task, "goose_ec11", GOOSE_EC11_STACK, NULL,
+                              GOOSE_EC11_PRIO, s_psram_stack, &s_task_tcb) != NULL) {
+            ESP_LOGI(TAG, "Goose 任务栈在 PSRAM（%d B，内部堆占用 0）", GOOSE_EC11_STACK);
+            ESP_LOGI(TAG, "Goose EC11 旁路已启动（观察用，不参与 LVGL 输入）");
+            return;
+        }
+        ESP_LOGW(TAG, "xTaskCreateStatic 失败，改用内部栈创建");
+        heap_caps_free(s_psram_stack);
+        s_psram_stack = NULL;
+    } else {
+        ESP_LOGW(TAG, "PSRAM 栈分配失败，改用内部栈（内部堆最大连续块会再少 %d B）",
+                 GOOSE_EC11_STACK);
+    }
 
     if (xTaskCreate(goose_ec11_task, "goose_ec11", GOOSE_EC11_STACK, NULL,
                     GOOSE_EC11_PRIO, NULL) != pdPASS) {

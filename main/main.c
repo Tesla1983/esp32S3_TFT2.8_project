@@ -626,8 +626,17 @@ static void __attribute__((noinline)) panic_drill_null_write(void) {
        （那份字表还要同步进字体子集，见 tools/make_boot_font.py）。
    主循环若需要按键事件，调 button_ctl_poll_event() 在本任务里安全处理。 */
 
+/* LVGL 自定义分配器的链接锚点（实现在 main/lvgl_mem_psram.c）。
+   🔴 为什么需要它：本工程的链接行里 lvgl 静态库出现两次（main 的依赖一次、
+   esp_lvgl_port 的依赖又一次），而 `lv_mem.c.obj` 是第二次扫描时才被拉进来的。
+   那时 libmain.a 已经扫完 ⇒ 分配器的 5 个 `lv_*_core` 符号悬空（实测
+   `undefined reference to lv_mem_init` 链接失败）。从这一行显式引用同一
+   .obj 里的函数，让它在扫描 libmain.a 时就被拉入。 */
+void lvgl_mem_psram_anchor(void);
+
 void app_main(void) {
   ESP_LOGI(TAG, "app_main starting, creating tasks...");
+  lvgl_mem_psram_anchor();
 
   /* 【P0-2】WS2812 状态灯进入"初始化中"（黄色）。放在最早，
      这样从开机到引导页走完的整段都有灯光指示。LED 起不来不影响主流程。 */

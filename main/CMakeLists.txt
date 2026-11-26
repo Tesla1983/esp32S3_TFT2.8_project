@@ -30,6 +30,15 @@ set(APP_EC11_AUTOSHOW "0" CACHE STRING
 set(APP_LORA_TEST "0" CACHE STRING
     "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认关闭，不改变既有行为）")
 
+# ── MQTT 上报通道（2026-11-26 起默认关闭）──────────────────────────────
+# 背景：broker（203.195.211.64:1883）已下线，未关闭时客户端每 60 s 重连一次
+# 并打 `esp-tls: Connection reset by peer`，把"串口日志 = 回归基线"这条资产污染了。
+# 默认 0 ⇒ mqtt_report.c 里只留 3 个空 stub（与 APP_LORA_TEST 同一手法），
+# main.c / diag.c 的调用点零改动；代码本体保留，作为学习材料。
+# 独立可运行的教学范例：examples/mqtt_learn/（不在本工程构建范围内）。
+set(APP_MQTT_REPORT "0" CACHE STRING
+    "编译 MQTT 错误上报通道（默认关闭；需要有 broker 才打开）")
+
 set(APP_SRCS
     "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c"
     "gui_boot_ui.c" "gui_draw.c" "gui.c" "time_sync.c"
@@ -52,6 +61,9 @@ set(APP_SRCS
     # lora_proto：空口应用层帧（SOF/SEQ/CRC16/ACK），纯函数、无全局状态，
     # 与 RA6E2 侧 src/lora/lora_proto.c 逐字节同构（两树刻意复制，改必同步）。
     "lora_probe.c" "gui_lora.c" "lora_proto.c"
+    # LVGL 自定义分配器（CONFIG_LV_USE_CUSTOM_MALLOC=y 时必须提供 5 个 *_core）：
+    # 把界面对象全部放 PSRAM，内部堆不再被几百个小块劈碎（2026-11-26 !HEAP 修复）。
+    "lvgl_mem_psram.c"
     "fonts/lv_font_boot_cjk_18.c"
     "fonts/lv_font_boot_cjk_26.c"
     "fonts/lv_font_dseg7_69.c"
@@ -76,6 +88,9 @@ set(APP_PRIV_REQUIRES
     # （已被 UART0 console 使用、本来就会链接的）依赖，无额外体积。
     esp_driver_uart
     esp_event esp_netif esp_wifi nvs_flash esp_psram
+    # heap：lvgl_mem_psram.c 用 heap_caps_malloc/heap_caps_get_info；
+    #       goose_ec11_bridge.c 的 PSRAM 任务栈也用同一套接口。
+    heap
     esp_timer esp_driver_usb_serial_jtag
     # 🔴 ec11 必须**无条件**列在依赖里：ESP-IDF 对组件依赖图有缓存，
     #    把 requires 放进 if() 里做条件 append，增量重配时只有 SRCS 会刷新，
@@ -99,11 +114,17 @@ idf_component_register(SRCS ${APP_SRCS}
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_EC11_TEST=${APP_EC11_TEST}
                            APP_EC11_AUTOSHOW=${APP_EC11_AUTOSHOW}
-                           APP_LORA_TEST=${APP_LORA_TEST})
+                           APP_LORA_TEST=${APP_LORA_TEST}
+                           APP_MQTT_REPORT=${APP_MQTT_REPORT})
 if(APP_LORA_TEST)
     message(STATUS "APP_LORA_TEST=ON：UART1(GPIO17/18) LoRa 自检 + ④ 信息屏启用；RST(GPIO16) 保持高阻不驱动")
 else()
     message(STATUS "APP_LORA_TEST=OFF：LoRa 自检与 ④ 信息屏均为空 stub，UART1 不占用")
+endif()
+if(APP_MQTT_REPORT)
+    message(STATUS "APP_MQTT_REPORT=ON：MQTT 上报通道编入（需要可达的 broker）")
+else()
+    message(STATUS "APP_MQTT_REPORT=OFF：MQTT 上报为空 stub，不建客户端、不连网（范例见 examples/mqtt_learn/）")
 endif()
 if(APP_EC11_TEST)
     message(STATUS "APP_EC11_TEST=ON：③ EC11 测试屏 + SW 切屏入口启用；EC11 常驻输入服务无条件运行")
