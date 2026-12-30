@@ -95,14 +95,15 @@ esp_err_t wifi_init(const char *ssid,
                             const char *hostname);
 
 /**
- * 等待联网成功（无限等待，主流程中慎用，可能永久阻塞）
+ * 等待联网成功（无限等待，主流程中慎用，可能永久阻塞）。
+ * 未初始化或初始化失败已降级（同步对象已释放）时立即返回，不阻塞。
  */
 void wifi_wait_connected(void);
 
 /**
  * 等待联网成功，带超时
  * @param timeout_ms 最长等待毫秒数；0 表示无限等待
- * @return true 已连接，false 超时未连接
+ * @return true 已连接；false 超时未连接，或模块未初始化/已降级（立即返回）
  */
 bool wifi_wait_connected_timeout(uint32_t timeout_ms);
 

@@ -1,6 +1,6 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.21**（2026-12-30：**Wi-Fi 模块冻结前收口** —— 命令 API 统一 1 s 总预算与 `submitted`/错误码契约；NVS 不可用降级（不擦 NVS、`nvs_enable=false`、`WIFI_STORAGE_RAM`、去掉 `wifi_init` 的 `ESP_ERROR_CHECK`）；事件/命令队列分离 + 溢出重同步；压测任务生命周期修复）｜ 上一版 v1.20（2026-09-25：**③ 页机翼符号造型改「——W——」**，只动几何、配色一行未动）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.22**（2026-12-30：**Wi-Fi 冻结前尾项收口** —— 默认 STA netif 改低层 API 逐步判错（消除 `esp_netif_create_default_wifi_sta()` 内部 abort 例外）；`wifi_wait_connected_timeout()` 空句柄保护；回执队列 16→17（1 正在执行 + 16 排队）；事件重同步补 `CONNECTING` 丢事件宽限期处理；压测新增真实满队列（`xQueueSend` 失败路径）与 `CONNECTING` 丢事件阶段；共用工具链文档 TARGET 旧描述同步）｜ 上一版 v1.21（2026-12-30：命令 API 1 s 预算/`submitted` 契约、NVS 不可用 RAM 降级、事件/命令队列分离+溢出重同步）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 > **文档增补（2026-09-25）**：新增 **§十 UI 设计理念与配色规范（用户声明）** —— 无特别要求时一律走「绿光 CRT / LED 单色终端」风格（线条色 + 字色统一亮绿）。**本次无固件改动。**
@@ -9,6 +9,27 @@
 > 分支 `master`）；两边 md 文档**允许互读借鉴**。
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。下文 v1.20 及更早的摘要均为历史记录；当前实现以正文标注「2026-12-30」/「现行」的段落为准。
+
+> **v1.22 变更摘要（2026-12-30 · 第四次审计 P2/P3 收尾）**
+> · **默认 STA netif 无 abort 创建**：`wifi_init()` 不再调用内部含 `assert()+ESP_ERROR_CHECK`
+>   的 `esp_netif_create_default_wifi_sta()`，改为按官方公开等价步骤逐步判错：
+>   `esp_netif_new(ESP_NETIF_DEFAULT_WIFI_STA())` → `esp_netif_attach_wifi_station()` →
+>   `esp_wifi_set_default_wifi_sta_handlers()`；失败时销毁半成品并返回错误（不再有已知 abort 例外）。
+> · **等待 API 空句柄保护**：`wifi_wait_connected_timeout()` 在 `s_wifi_event_group == NULL`
+>   （未初始化/初始化失败已清理）时直接返回 `false`，不会把空句柄传给 `xEventGroupWaitBits`；
+>   `wifi_wait_connected()` 未初始化时立即返回。
+> · **回执队列 16→17**：最坏情况 = 所有者正在执行 1 条（已出队）+ 命令队列 16 条 = 17 条在途，
+>   `WIFI_REPLY_QUEUE_LEN = WIFI_CMD_QUEUE_LEN + 1`。
+> · **重同步补 CONNECTING 丢事件**：`wifi_resync_from_driver()` 对 `CONNECTING` 且链路未建立的
+>   情况增加 2 s 宽限期（`WIFI_CONNECT_RESYNC_GRACE_MS`，`s_resync_pending` 下拍复查，避免误杀
+>   正常关联等待）；超过宽限期仍无链路则按断开进退避重连，不必等 45 s 看门狗。
+> · **压测覆盖补齐**：`WIFI_CMD_DRILL` 阶段 4b 真正填满 `s_evt_queue`（第 17 条触发真实
+>   `xQueueSend` 失败 → `s_evt_overflow` → 重同步 → 队列恢复可再用）；阶段 4c 让 `CONNECTING`
+>   中的 `DISCONNECTED` 事件被丢弃，验证宽限期后 ~5 s 内重连（实测 5202 ms，远小于 45 s 看门狗）。
+> · **测试范围声明**：`WIFI_NVS_FAIL_DRILL` 仅替换 `nvs_flash_init()` 返回值（分支注入），
+>   不触碰板上真实 NVS 分区；真实 NVS 分区损坏场景未在板上复现（保护 `gyrocal` 标定，不擦分区）。
+> · **共用文档同步**：`docs/工具链共用与项目隔离规范.md` 的「主版本还缺 CONFIG_IDF_TARGET 一行」与
+>   §7.2 旧描述已更新（两棵树均已显式固定 `esp32s3`），主/2.0 两份保持字节一致。
 
 > **v1.21 变更摘要（2026-12-30 · Wi-Fi 模块收口，主版本 `master`）**
 > · **命令 API 契约（`main/wifi.c` `wifi_post_cmd` / `main/wifi.h`）**：`wifi_disconnect_ex()` /
@@ -835,6 +856,11 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 > `WIFI_STORAGE_RAM`），其它步骤失败清理资源后返回错误由 `wifi_task` 降级。
 > 压测开关（默认 0，正式固件必须为 0）：`WIFI_CMD_DRILL`（跨任务命令/回执/溢出重同步，阶段 1–4）、
 > `WIFI_NVS_FAIL_DRILL`（1=`NO_FREE_PAGES`、2=`ESP_FAIL` 模拟 NVS 初始化失败）。
+>
+> **2026-12-30 四次收口（审计 P2/P3 尾项）**：默认 STA netif 改 `esp_netif_new` +
+> `esp_netif_attach_wifi_station` + `esp_wifi_set_default_wifi_sta_handlers` 逐步判错；
+> `wifi_wait_connected_timeout` 空事件组返回 false；回执队列 17 深；`wifi_resync_from_driver`
+> 补 `CONNECTING` + 链路未建立（2 s 宽限期 + pending 复查，超时快速退避重连）。
 >
 > **两次故障注入实测**（`WIFI_RECONNECT_DRILL`，定义在 `main/wifi.h`）：
 >
@@ -1687,7 +1713,7 @@ L3 = 三源心跳（产出仍新鲜）；内部证据一条 —— **折返检�
 
 | 文件 | 内容 |
 |---|---|
-| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，单所有者 + 临界区快照；事件队列与命令队列分离 16 深、溢出按驱动真实状态重同步；跨任务命令 `req_id` 回执队列 16 深、1 s 总预算、`submitted`/三态错误契约；NVS 不可用降级为 `nvs_enable=false` + `WIFI_STORAGE_RAM`、`wifi_init` 无 `ESP_ERROR_CHECK`）、`WIFI_RECONNECT_DRILL` / `WIFI_CMD_DRILL` / `WIFI_NVS_FAIL_DRILL`（默认 0，验收后必须关闭）开关 |
+| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，单所有者 + 临界区快照；事件队列 16 深 / 命令队列 16 深 / 回执队列 17 深；事件溢出按驱动真实状态重同步（含 `CONNECTING` 宽限期）；跨任务命令 1 s 总预算、`submitted`/三态错误契约；NVS 不可用降级为 `nvs_enable=false` + `WIFI_STORAGE_RAM`、`wifi_init` 无 `ESP_ERROR_CHECK`、低层 API 创建默认 netif 无 abort 例外）、`WIFI_RECONNECT_DRILL` / `WIFI_CMD_DRILL`（阶段 1–4c）/ `WIFI_NVS_FAIL_DRILL`（默认 0，验收后必须关闭）开关 |
 | `main/main.c`（2340 行） | P1-4a/P1-4b 接线、`APP_HEALTH_DRILL`、P0-1 的 `APP_TWDT_STARVE_DRILL`、P0-2 的按键翻页与 WS2812 时序 |
 | `main/gui.h` / `gui.c` | P1-4b：`GUI_HEALTH_*` 位定义 + `gui_status_t.sensor_health` + 状态栏 `!` / 页面③短码（健康时零宽度） |
 | `main/WS2812_led.c` | P0-2：`LED_STRIP_MEMORY_BLOCK_WORDS` 1024→**0**（真实缺陷修复）+ 去掉 `ESP_ERROR_CHECK` 改降级返回 |

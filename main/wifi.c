@@ -6,6 +6,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_defaults.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
@@ -88,9 +89,10 @@ typedef struct {
  * 真实状态重同步（wifi_resync_from_driver）。 */
 #define WIFI_EVT_QUEUE_LEN 16
 #define WIFI_CMD_QUEUE_LEN 16
-/* 回执队列与命令队列等长：最坏情况下 16 条命令同时在途（调用者已超时释放锁、
- * 所有者一次性排空命令队列并逐条回执），队列短于命令队列就可能丢回执。 */
-#define WIFI_REPLY_QUEUE_LEN WIFI_CMD_QUEUE_LEN
+/* 回执队列 = 命令队列 + 1：所有者正在处理 1 条已出队命令时，命令队列仍可
+ * 存满 WIFI_CMD_QUEUE_LEN 条 ⇒ 最坏同时在途 1 + 16 = 17 条命令、17 条回执
+ * （2026-12-30 审计修正：原 = 16 少算正在执行的那一条）。 */
+#define WIFI_REPLY_QUEUE_LEN (WIFI_CMD_QUEUE_LEN + 1)
 /* 命令接口总预算（2026-12-30 审计 P2-1）：锁等待 + 入队 + 回执等待合计。 */
 #define WIFI_CMD_TIMEOUT_MS 1000u
 
@@ -154,6 +156,7 @@ static SemaphoreHandle_t s_cmd_lock;   /* 串行化跨任务命令调用者 */
 static uint32_t s_cmd_seq;             /* 命令请求编号发号（s_cmd_lock 内递增） */
 static esp_netif_t *s_sta_netif;       /* 重同步查询 IP 用；wifi_init 创建 */
 static volatile bool s_evt_overflow;   /* 事件队列溢出/丢事件标记（s_mux 保护） */
+static bool s_resync_pending;          /* 事件丢失重同步宽限期复查（仅所有者访问） */
 
 /* s_pub 的临界区：所有者写（wifi_publish）、任意任务读（getter）。 */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -230,6 +233,9 @@ static wifi_pub_state_t s_pub;
 #define WIFI_RETRY_BASE_MS 500u         /* 首次退避时长 */
 #define WIFI_RETRY_CAP_MS 30000u        /* 退避上限（此后恒定 30s 一次） */
 #define WIFI_CONNECT_WATCHDOG_MS 45000u /* CONNECTING 停留上限 */
+/* 事件丢失后重同步对 CONNECTING 的宽限期：避免把正常的关联/DHCP 等待误判为
+ * 连接失败；超过该时长仍未关联成功则按失败进退避重连（远快于 45s 看门狗）。 */
+#define WIFI_CONNECT_RESYNC_GRACE_MS 2000u
 #define WIFI_RETRY_LOG_VERBOSE_N 5u     /* 前 N 次逐条打 */
 #define WIFI_RETRY_LOG_EVERY 10u        /* 之后每 N 次打一条 */
 
@@ -355,6 +361,8 @@ static void wifi_set_state(wifi_state_t st) {
   }
   s_state = st;
   s_state_since_us = esp_timer_get_time();
+  /* 状态真实变化后，上一状态遗留的"宽限期后复查"不再适用 */
+  s_resync_pending = false;
 }
 
 /** 指数退避：连续失败 streak 次（从 0 起算）后应等待 min(500ms << streak, 30s) */
@@ -646,6 +654,7 @@ static void wifi_resync_from_driver(void) {
   }
 
   if (link_up && has_ip) {
+    s_resync_pending = false;
     if (!s_connected || s_state != WIFI_STATE_CONNECTED) {
       WIFI_DIAG_INC(resync_online);
       ESP_LOGW(TAG, "事件丢失重同步：链路在线且有 IP，恢复 CONNECTED");
@@ -654,8 +663,36 @@ static void wifi_resync_from_driver(void) {
     return;
   }
 
-  /* 链路已断，或自称已连接但 netif 无 IP：按断开处理，走标准退避重连 */
+  if (link_up && !has_ip) {
+    /* 已关联但尚未拿到 IP：若仍宣称 CONNECTED 则按断开处理；
+       否则属于正常的 DHCP 等待（GOT_IP 丢失已在上一分支处理），交给看门狗。 */
+    s_resync_pending = false;
+    if (s_connected || s_state == WIFI_STATE_CONNECTED) {
+      WIFI_DIAG_INC(resync_offline);
+      wifi_on_disconnected(0, true);
+    }
+    return;
+  }
+
+  /* 以下 link_up == false（驱动未关联 AP） */
   if (s_connected || s_state == WIFI_STATE_CONNECTED) {
+    s_resync_pending = false;
+    WIFI_DIAG_INC(resync_offline);
+    wifi_on_disconnected(0, true);
+    return;
+  }
+
+  if (s_state == WIFI_STATE_CONNECTING) {
+    /* CONNECTING 期间事件丢失（多为 DISCONNECTED 丢失）：
+       · 宽限期内不判失败（避免把正常关联流程误杀），置 pending 下拍再查；
+       · 超过宽限期链路仍未建立 ⇒ 按连接失败进退避重连，不必等 45s 看门狗。 */
+    const int64_t age_us =
+        (s_state_since_us != 0) ? (esp_timer_get_time() - s_state_since_us) : 0;
+    if (age_us < (int64_t)WIFI_CONNECT_RESYNC_GRACE_MS * 1000) {
+      s_resync_pending = true;
+      return;
+    }
+    s_resync_pending = false;
     WIFI_DIAG_INC(resync_offline);
     wifi_on_disconnected(0, true);
   }
@@ -749,14 +786,35 @@ esp_err_t wifi_init(const char *ssid, const char *password,
              esp_err_to_name(err));
     goto fail_sync;
   }
-  /* ⚠️ IDF 官方说明：esp_netif_create_default_wifi_sta() 内部用 assert 检查
-     错误（失败会 abort），此处判 NULL 仅作防御，无法拦截其内部 abort。 */
-  s_sta_netif = esp_netif_create_default_wifi_sta();
-  if (s_sta_netif == NULL) {
-    err = ESP_FAIL;
-    ESP_LOGE(TAG, "创建默认 WiFi STA netif 失败");
+  /* 逐级手工创建默认 STA netif（2026-12-30 第四次审计 P2）：
+     esp_netif_create_default_wifi_sta() 内部 assert(netif) + ESP_ERROR_CHECK，
+     失败会 abort，无法实现真正无崩溃降级。这里用官方公开的等价低层 API
+     逐步检查返回值：esp_netif_new(ESP_NETIF_DEFAULT_WIFI_STA())
+     → esp_netif_attach_wifi_station() → esp_wifi_set_default_wifi_sta_handlers()。
+     全部成功后才赋给 s_sta_netif；失败路径自行销毁，不留下半成品。 */
+  esp_netif_config_t sta_netif_cfg = ESP_NETIF_DEFAULT_WIFI_STA();
+  esp_netif_t *sta_netif = esp_netif_new(&sta_netif_cfg);
+  if (sta_netif == NULL) {
+    err = ESP_ERR_NO_MEM;
+    ESP_LOGE(TAG, "esp_netif_new(STA) 失败");
     goto fail_sync;
   }
+  err = esp_netif_attach_wifi_station(sta_netif);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_netif_attach_wifi_station 失败(%s)",
+             esp_err_to_name(err));
+    esp_netif_destroy(sta_netif);
+    goto fail_sync;
+  }
+  err = esp_wifi_set_default_wifi_sta_handlers();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_set_default_wifi_sta_handlers 失败(%s)",
+             esp_err_to_name(err));
+    (void)esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
+    esp_netif_destroy(sta_netif);
+    goto fail_sync;
+  }
+  s_sta_netif = sta_netif;
   if (hostname != NULL) {
     err = esp_netif_set_hostname(s_sta_netif, hostname);
     if (err != ESP_OK) {
@@ -858,6 +916,11 @@ fail_sync:
 void wifi_wait_connected(void) { wifi_wait_connected_timeout(0); }
 
 bool wifi_wait_connected_timeout(uint32_t timeout_ms) {
+  /* 未初始化或初始化失败已降级时 s_wifi_event_group 为 NULL（错误被清理）：
+     直接返回 false，不能把空句柄交给 xEventGroupWaitBits（会断言/崩溃）。 */
+  if (s_wifi_event_group == NULL) {
+    return false;
+  }
   TickType_t ticks =
       (timeout_ms == 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
   EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT,
@@ -1035,6 +1098,8 @@ void wifi_reconnect_tick(void) {
   portEXIT_CRITICAL(&s_mux);
   if (overflow) {
     WIFI_DIAG_INC(resync_events);
+  }
+  if (overflow || s_resync_pending) {
     wifi_resync_from_driver();
   }
 
@@ -1327,6 +1392,105 @@ static void wifi_cmd_drill_task(void *arg) {
              (unsigned)(d.resync_online - d0.resync_online),
              (int)s_drill_drop_evt);
     if (edrop != ESP_OK || !recovered) {
+      pass = false;
+    }
+  }
+
+  /* ── 阶段 4b：真正填满事件队列（xQueueSend 失败路径）+ 溢出标记 + 队列恢复 ── */
+  if (!drill_wait_connected(15000)) {
+    ESP_LOGE(TAG, "【CMD压测】阶段4b 前置未连接");
+    pass = false;
+  } else {
+    const wifi_cmd_diag_t dq0 = wifi_diag_snapshot();
+    const UBaseType_t old_prio = uxTaskPriorityGet(NULL);
+    /* 临时提高到高于 wifi_task(4)，保证填充期间不被所有者 tick 抽干（仅微秒级） */
+    vTaskPrioritySet(NULL, 5);
+    wifi_msg_t dummy = {0};
+    dummy.kind = (uint8_t)0xFF; /* 所有者 default 分支直接忽略的占位事件 */
+    int pushed = 0;
+    while (uxQueueMessagesWaiting(s_evt_queue) <
+               (UBaseType_t)WIFI_EVT_QUEUE_LEN &&
+           pushed < 64) {
+      wifi_evt_post(&dummy);
+      pushed++;
+    }
+    const bool filled = (uxQueueMessagesWaiting(s_evt_queue) ==
+                         (UBaseType_t)WIFI_EVT_QUEUE_LEN);
+    bool overflow_flag = false;
+    if (filled) {
+      wifi_evt_post(&dummy); /* 第 17 条：真实 xQueueSend 失败 → 置标记 + 报错 */
+      portENTER_CRITICAL(&s_mux);
+      overflow_flag = s_evt_overflow;
+      portEXIT_CRITICAL(&s_mux);
+    }
+    vTaskPrioritySet(NULL, old_prio);
+    bool drained = false;
+    for (int i = 0; i < 50; ++i) { /* 5s */
+      const wifi_cmd_diag_t dn = wifi_diag_snapshot();
+      if (uxQueueMessagesWaiting(s_evt_queue) == 0 &&
+          dn.resync_events > dq0.resync_events) {
+        drained = true;
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    bool usable_again = false;
+    if (drained) {
+      wifi_evt_post(&dummy); /* 重同步后队列应恢复可用：再投一条应成功入队 */
+      const bool enqueued_again = (uxQueueMessagesWaiting(s_evt_queue) >= 1);
+      vTaskDelay(pdMS_TO_TICKS(700)); /* 等下一个 tick 排空 */
+      usable_again = enqueued_again &&
+                     (uxQueueMessagesWaiting(s_evt_queue) == 0) &&
+                     wifi_is_connected();
+    }
+    d = wifi_diag_snapshot();
+    ESP_LOGI(TAG,
+             "【CMD压测】阶段4b 填满事件队列：filled=%d pushed=%d overflow_flag=%d drained_resync=%d usable_again=%d resync_events=%u q_left=%u drop_evt_left=%d",
+             (int)filled, pushed, (int)overflow_flag, (int)drained,
+             (int)usable_again, (unsigned)(d.resync_events - dq0.resync_events),
+             (unsigned)uxQueueMessagesWaiting(s_evt_queue),
+             (int)s_drill_drop_evt);
+    if (!filled || !overflow_flag || !drained || !usable_again) {
+      pass = false;
+    }
+  }
+
+  /* ── 阶段 4c：CONNECTING 中 DISCONNECTED 事件丢失 → 宽限期后快速退避重连 ── */
+  if (!drill_wait_connected(15000)) {
+    ESP_LOGE(TAG, "【CMD压测】阶段4c 前置未连接");
+    pass = false;
+  } else {
+    bool sd = false, sr = false;
+    const esp_err_t ed = wifi_disconnect_ex(&sd);
+    vTaskDelay(pdMS_TO_TICKS(800));
+    const int64_t tc0 = esp_timer_get_time();
+    const uint32_t gen_before = wifi_get_connect_generation();
+    const esp_err_t er = wifi_reconnect_ex(&sr);
+    const wifi_state_t st_after = wifi_get_state(); /* 期望 CONNECTING */
+    const wifi_cmd_diag_t dc0 = wifi_diag_snapshot();
+    s_drill_drop_evt = 1; /* 丢弃接下来的 DISCONNECTED 事件 */
+    const esp_err_t eabort = esp_wifi_disconnect(); /* 打断本次连接尝试 */
+    bool recovered = false;
+    for (int i = 0; i < 120; ++i) { /* 最长 12s，远小于 45s 看门狗 */
+      const wifi_cmd_diag_t dn = wifi_diag_snapshot();
+      if (dn.resync_offline > dc0.resync_offline && wifi_is_connected() &&
+          wifi_get_connect_generation() != gen_before) {
+        recovered = true;
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    const uint32_t ms = drill_elapsed_ms(tc0);
+    d = wifi_diag_snapshot();
+    ESP_LOGI(TAG,
+             "【CMD压测】阶段4c CONNECTING丢DISCONNECTED：disc=%s(%d) reconn=%s(%d) state_after=%s abort=%s recovered=%d elapsed_ms=%u resync_offline=%u drop_evt_left=%d state=%s",
+             esp_err_to_name(ed), (int)sd, esp_err_to_name(er), (int)sr,
+             wifi_state_name(st_after), esp_err_to_name(eabort), (int)recovered,
+             (unsigned)ms,
+             (unsigned)(d.resync_offline - dc0.resync_offline),
+             (int)s_drill_drop_evt, wifi_state_name(wifi_get_state()));
+    if (ed != ESP_OK || !sd || er != ESP_OK || !sr ||
+        st_after != WIFI_STATE_CONNECTING || eabort != ESP_OK || !recovered) {
       pass = false;
     }
   }
