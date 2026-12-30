@@ -422,7 +422,11 @@ def capture(args, info: dict) -> tuple[dict, int]:
         "command_line": " ".join(sys.argv),
         "python": sys.version.split()[0],
         "pyserial": info["pyserial"],
-        "formal": not args.allow_short,
+        "formal": (not args.allow_short) and (not args.attach_running),
+        "attach_running": args.attach_running,
+        "boot_evidence": ("运行中挂接（未重启设备，无 ELF SHA / 引导完成启动边界；"
+                          "冻结判据严格模式将判 FAIL，属真实约束而非工具缺陷）"
+                          if args.attach_running else "冷启动 ELF SHA 绑定"),
         "duration_hours": args.duration_hours,
         "tail_margin_sec": args.tail_margin_sec,
         "expect_sha": args.expect_sha,
@@ -473,7 +477,8 @@ def capture(args, info: dict) -> tuple[dict, int]:
                     stop_reason = f"stop_file: {args.stop_file}"
                     rc = 5
                     break
-                if t_start is None and (now - t_open) >= args.boot_timeout_sec:
+                if (not args.attach_running and t_start is None
+                        and (now - t_open) >= args.boot_timeout_sec):
                     stop_reason = (f"冷启动身份等待超时 {args.boot_timeout_sec}s："
                                    "未见到合法 ELF file SHA256 启动行"
                                    "（采集起点晚于引导或串口无输出，不进入长稳计时）")
@@ -563,11 +568,17 @@ def capture(args, info: dict) -> tuple[dict, int]:
                             print(f"[事件] t={now - t_open:.0f}s {events} "
                                   f"{text.strip()[:160]}", flush=True)
                     f.flush()
-                    if obs.ready and t_start is None:
+                    attach_ready = args.attach_running and obs.diag_ts_last is not None
+                    if (obs.ready or attach_ready) and t_start is None:
                         t_start = now
-                        print(f"[起算] 冷启动身份已绑定 {obs.observed_sha}，"
-                              f"目标稳态时长 {args.duration_hours} h + 尾余量 {args.tail_margin_sec} s",
-                              flush=True)
+                        if attach_ready and not obs.sha_bound:
+                            print(f"[起算] 运行中挂接（不重启设备）：首条 DIAG t={obs.diag_ts_last} ms，"
+                                  f"目标时长 {args.duration_hours} h + 尾余量 {args.tail_margin_sec} s；"
+                                  "⚠️ 无冷启动边界证据，严格判据将如实判 FAIL", flush=True)
+                        else:
+                            print(f"[起算] 冷启动身份已绑定 {obs.observed_sha}，"
+                                  f"目标稳态时长 {args.duration_hours} h + 尾余量 {args.tail_margin_sec} s",
+                                  flush=True)
                     if rc in (3, 6):
                         break
                     if (now - last_fsync) >= 60:
@@ -761,6 +772,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="瞬时 USB 串口读错误时按 MAC 复核重开句柄的上限（默认 500，0=禁止）")
     ap.add_argument("--reopen-wait-sec", type=float, default=10.0,
                     help="USB 瞬断后等待设备重新枚举的秒数（默认 10）")
+    ap.add_argument("--attach-running", action="store_true",
+                    help="挂接当前已连续运行的设备直接采 24 h（不重启、不等待冷启动 ELF SHA；"
+                         "缺启动边界证据，冻结判据严格模式将如实判 FAIL，不得视为正式验收通过）")
     ap.add_argument("--require-rst-record", action="store_true",
                     help="额外要求采集到 `rst:0x…` 启动横幅（本机 USB 控制台窗口通常采不到，默认关）")
     ap.add_argument("--stop-on-restart", dest="stop_on_restart", action="store_true", default=True,
@@ -798,6 +812,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.allow_short and args.duration_hours >= 24:
         print("错误：--allow-short 仅用于 <24 h 的短测烟测", file=sys.stderr)
+        return 2
+    if args.attach_running and args.require_rst_record:
+        print("错误：--attach-running 不重启设备，不能同时要求 --require-rst-record",
+              file=sys.stderr)
         return 2
     if (args.tail_margin_sec < 0 or args.boot_timeout_sec <= 0
             or args.report_interval_min <= 0 or args.max_serial_reopens < 0
