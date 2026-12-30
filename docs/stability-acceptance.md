@@ -23,6 +23,8 @@
 ## 2. 固件身份判据
 
 - 身份只认 `app_init` 打印的 **ELF file SHA256**（与本地 `build/esp32S3_TFT2.8_project.elf` 一致）；
+  设备侧仅打印截断前缀（本机实测 `b1d8bcfda...`，9 位 Hex + `...`），故身份校验精度以
+  日志实际给出的位数为准，`--expect-sha` 给完整 64 位会因无法完整核对而判不符；
   日志里的 `App version: c1ade21-dirty` 是因为该固件在提交 `d3d6644` 前于工作区构建（内容与 `d3d6644` 一致）。
 - 每次测试记录：提交号、ELF SHA256、测试时长、完整串口日志文件名。
 
@@ -79,26 +81,37 @@
 结果写入本报告或在 `docs/` 新增记录；长稳使用 `tools/soak_check.py` 自动判据，串口采集脚本可参考
 `.workbuddy/tmp/soak_capture.py` / `.workbuddy/tmp/parse_soak.py`（本机采集产物，不入库）。
 
-**soak_check.py 判读约定（2026-12-30 第十一次审计冻结）**：
+**soak_check.py 判读约定（2026-12-30 第十二次审计收口）**：
 `--expect-sha`（固件身份前缀）为**严格验收模式必填项**——缺失即 FAIL；去 `0x` 后须为 8–64 位
-十六进制（`--expect-sha 0x` 空前缀、短前缀、非法字符均判用法错误 RC=2），日志中未见
-`ELF file SHA256` 行同样 FAIL。**单一连续启动周期**：严格模式要求日志仅 1 条 ELF SHA 启动记录、
-仅 1 条 `rst:0x…`、稳态 DIAG 时间戳严格单调递增；多次启动拼接或时间倒退一律 FAIL，不得以
-累计跨度充当 24 h 连续运行。复位原因按 IDF v6.1 ESP32-S3 ROM `RESET_REASON` 显式正常/异常表
-分类（含 `INTRUSION_RESET` / `RTCWDT_BROWN_OUT_RESET` / `GLITCH_RTC_RESET` /
+十六进制（`--expect-sha 0x` 空前缀、短前缀、非法字符均判用法错误 RC=2），日志中未见合法的
+`ELF file SHA256` 行同样 FAIL。**日志侧身份行格式白名单**：设备 `app_init` 按 ESP-IDF
+`esp_app_desc.c:147` 打印的是截断前缀，本机实测合法形态为「9 位 Hex + `...`」（如
+`b1d8bcfda...`），另兼容 IDF v6.1 源码的「15 位 Hex + `...`」与完整 64 位 Hex；8/41/63/65 位
+等畸形行判身份数据异常 FAIL，不得把被截断/撕裂的半截 SHA 当有效身份（也因此 `--expect-sha`
+实际可核对位数不得超过日志给出的位数）。**单一连续启动周期**：严格模式要求日志仅 1 条合法
+ELF SHA 启动记录、稳态 DIAG 时间戳严格单调递增；`rst:0x…` 至多 1 条，**0 条不判失败但必须
+显式留痕**——`main/ringlog.h` §复位窗口已实测 USB-serial-JTAG 复位后约 300 ms 控制台未就绪，
+启动横幅在采集侧不可见（如 `log_stability_run2.txt` 实测 0 条）；出现 `rst:0x…` 但缺
+`(REASON)` 原因名的畸形行判 FAIL；多次启动拼接或时间倒退一律 FAIL，不得以累计跨度充当 24 h
+连续运行。复位原因按 IDF v6.1 ESP32-S3 ROM `RESET_REASON` 显式正常/异常表分类（含
+`INTRUSION_RESET` / `RTCWDT_BROWN_OUT_RESET` / `GLITCH_RTC_RESET` /
 `POWER_GLITCH_RESET` / `EFUSE_RESET` 等），未列名原因严格模式亦 FAIL。
-**最低有效时长**默认 24 h（稳态采样跨度，`--min-duration-hours` 须为有限非负数，负数/NaN/Inf
-判 RC=2；0 = 显式关闭时长判据的「短测模式」，报告显著标注且 RC=4，**不得视为正式验收通过**）——
+**最低有效时长**默认 24 h（稳态采样跨度，`--min-duration-hours` 须为 0..87600 的有限数，
+负数/NaN/Inf/超大判 RC=2；正数向上取整到毫秒；仅当 `稳态跨度 < 要求` 才判 FAIL）；
+0 = 显式关闭时长判据的「短测模式」，报告显著标注且 RC=4，**不得视为正式验收通过**——
 8 分钟日志严格模式判「验收时长不足」是预期行为。严格模式还要求「引导完成」标记存在，否则稳态
 基线无法界定即 FAIL。diag 节奏、堆/栈趋势基线均自「引导完成」后首条 DIAG 起算（栈另把启动期
 峰值单独留痕，不混入稳态判据）。W 级按**白名单**判：启动期固有 W（authmode 提示及其串口撕裂
 伪影、TWDT 订阅前喂狗、esp_pthread condattr）与 LORA 探针 ARQ 预期告警（重传/未确认/回退广播）
 豁免，**白名单外 W 判失败**；LORA 真故障（帧写出失败/UART 异常/自检 FAIL）不在白名单。LORA
 ARQ 白名单告警另做持续异常统计（重传/未确认/回退广播/最长连续行数），超过阈值时在报告中给
-出显著「LoRa 探针链路持续异常」结论，但不阻塞整机验收。上游网络组件 E 按**错误组件分层**
-核对最后一次错误之后的恢复证据（Wi-Fi 层须重获 IP；MQTT/TLS/transport 层须 Broker 重连或
-`DIAG: mqtt 连接=1`；不得跨层顶替或借用更早成功）。四路必查心跳源在**首条、末条及每条有效
-采样行**字段均须完整且计数全部增长。退出码：
+出显著「LoRa 探针链路持续异常」结论，但不阻塞整机验收。上游网络组件 E 按**错误组件分四组**
+核对最后一次错误之后的**对应层**恢复证据：`wifi`（wifi/esp_netif/lwip，IP 层）须重获 IP；
+`mqtt`（mqtt_client/esp-tls/transport*）须 Broker 重连或 `DIAG: mqtt 连接=1`；
+`sntp`（sntp/esp_sntp）须见 `TIME: 时间同步成功`，MQTT 重连不得顶替；
+`http`（esp_http_client）本项目无 HTTP 成功埋点，一旦出现 E 级即判「未验证」FAIL。
+不得借用更早成功或跨层顶替。四路必查心跳源在**首条、末条及每条有效采样行**字段均须完整且
+计数全部增长。退出码：
 0=严格正式验收通过、1=判据不通过、2=用法/文件错误、
 **3=legacy 趋势参考（非验收通过）**、**4=短测通过（时长判据已关闭，非 24 h 正式验收）**。
 

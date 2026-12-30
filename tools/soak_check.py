@@ -60,11 +60,11 @@
 ==============
 | 判据                     | 阈值                                   | 依据 |
 |--------------------------|----------------------------------------|------|
-| 固件身份                 | **严格模式必须提供** `--expect-sha`；去 `0x` 后须为 8–64 位十六进制（拒绝空前缀）；日志 ELF SHA 前缀匹配 | stability-acceptance §2/§6 |
-| 单一连续启动周期         | 严格模式：仅 1 条 `ELF file SHA256` 启动记录、仅 1 条 `rst:0x…`、稳态 DIAG 时间戳严格单调递增 | stability-acceptance §5 |
-| 有效时长                 | 稳态采样跨度 >= `--min-duration-hours`（默认 24 h，须有限且 >=0；0=短测模式，非正式验收；负数/NaN/Inf＝用法错误） | stability-acceptance §5 P1 |
+| 固件身份                 | **严格模式必须提供** `--expect-sha`；去 `0x` 后须为 8–64 位十六进制（拒绝空前缀）；日志 `ELF file SHA256` 行须为合法格式（设备侧 `<9 或 15 位 Hex>...` 截断前缀，或完整 64 位 Hex），且与期望前缀匹配 | stability-acceptance §2/§6 |
+| 单一连续启动周期         | 严格模式：仅 1 条 `ELF file SHA256` 启动记录、`rst:0x…` 至多 1 条（0 条为 USB 控制台就绪窗口的已知采集边界，须显式留痕且不得出现缺原因的畸形行）、稳态 DIAG 时间戳严格单调递增 | stability-acceptance §5 / ringlog.h §复位窗口 |
+| 有效时长                 | 稳态采样跨度 >= `--min-duration-hours`（默认 24 h，须有限且 0 <= h <= 87600；0=短测模式，非正式验收；负数/NaN/Inf/超大＝用法错误；正数向上取整到毫秒） | stability-acceptance §5 P1 |
 | 引导完成标记             | 严格模式必须存在「引导完成」行（否则稳态基线无法界定，判失败） | stability-acceptance §6 |
-| E 级日志                 | 项目自身 TAG == 0；上游网络组件 E 按**组件类**分别要求最后一次错误之后出现对应层恢复证据（Wi-Fi 层 / MQTT 层），不得借用更早成功或跨层顶替 | robustness §P0-1 第 1 条 |
+| E 级日志                 | 项目自身 TAG == 0；上游网络组件 E 按**组件类**分别要求最后一次错误之后出现**对应层**恢复证据（IP / MQTT / SNTP / HTTP），不得借用更早成功或跨层顶替；无可靠恢复证据的组件判「未验证」即失败 | robustness §P0-1 第 1 条 |
 | W 级日志                 | 白名单（启动期固有 + LORA 探针 ARQ 预期）之外 == 0；不整 TAG 豁免；白名单内 LORA ARQ 持续异常单独统计并显著提示 | stability-acceptance §5 |
 | 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0；`rst:0xN (REASON)` 按 ESP32-S3 ROM 显式正常/异常原因表分类，未知原因在严格模式判失败 | 同上第 2 条 |
 | diag 行                | 严格模式：**引导完成后**采样 >= 2 且最大间隔 <= 3000 ms、末尾不得中断 > 3000 ms | stability-acceptance §6 |
@@ -130,7 +130,16 @@ INFLIGHT_MAX = 1            # MQTT 在飞条数上界
 # 有效时长 = 稳态（「引导完成」之后）首个有效采样到最后一个有效采样。
 # 自检/短测用 analyse(min_duration_ms=0) 显式关闭，CLI 用 --min-duration-hours 覆盖。
 MIN_DURATION_HOURS_DEFAULT = 24.0
+MAX_DURATION_HOURS = 87600.0  # 10 年上限：防 1e308 * 3_600_000 溢出为 inf
 SHA_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")  # 去 0x 后必须 8..64 位十六进制
+# 设备侧 `app_init` 的 ELF file SHA256 行**天生是截断前缀**（ESP-IDF
+# components/esp_app_format/esp_app_desc.c:147 打印 `%s...`）：本机实测为
+# 9 位 Hex + `...`（如 `b1d8bcfda...`），IDF v6.1 源码 buf[17] 对应 15 位 Hex + `...`。
+# 完整 64 位只会出现在 panic 打印或构建/镜像工具输出里。
+# 🔴 第十二次审计 P2-1：不能要求设备启动行恰好 64 位（那会让所有真实日志失效），
+#    但必须校验**格式合法性**，拒绝 41/63/65 位、无省略号的短截断等畸形行。
+SHA_LINE_RE = re.compile(r"ELF file SHA256:\s*([0-9a-fA-F]+)(\.\.\.)?\s*$")
+SHA_TRUNC_HEX_LENS = frozenset({9, 15})  # 本机实测 9 位；IDF v6.1 buf[17] 为 15 位
 REQ_HB_FIELDS = ("hb_sensor_attitude", "hb_env_aht20",
                  "hb_env_bmp280", "hb_wifi_link")
 # LORA 探针 ARQ 白名单告警的持续异常阈值（第十一次审计 P3-2）：
@@ -162,6 +171,9 @@ W_WHITELIST_PATTERNS = [
 #   · 未列名：严格模式判失败（避免新原因名静默漏报）。
 # ⚠️ 长跑期间**任何第二次启动**都独立判失败（P2-3），不靠复位原因判断是否重启。
 RST_REASON_RE = re.compile(r"rst:0x([0-9a-fA-F]+)\s*\(\s*([A-Za-z_0-9]+)\s*\)")
+# 第十二次审计 P2-2：缺括号原因名的 `rst:0xN` 同样是一次启动边界证据，
+# 必须被捕获为「格式不完整」，不得因为不匹配 RST_REASON_RE 而静默漏过。
+RST_BARE_RE = re.compile(r"rst:0[xX][0-9a-fA-F]+\b")
 RST_NORMAL_REASONS = frozenset({
     "NO_MEAN", "POWERON_RESET", "RTC_SW_SYS_RESET", "DEEPSLEEP_RESET",
     "RTC_SW_CPU_RESET", "USB_UART_CHIP_RESET", "USB_JTAG_CHIP_RESET",
@@ -217,10 +229,18 @@ NETWORK_TAGS = {"mqtt_client", "wifi", "esp_netif", "esp-tls",
                 "transport_base", "transport", "esp_transport"}
 # 恢复证据必须**按错误组件分层匹配**（第十一次审计 P2-5）：
 # Wi-Fi 重获 IP 不能证明 MQTT Broker 已恢复；MQTT 重连也不能替代 Wi-Fi 链路证据。
-NET_WIFI_TAGS = {"wifi", "esp_netif"}
+# 第十二次审计 P2-3：按「恢复证据类型」而非宽松的 generic 分组：
+#   · ip   (wifi / esp_netif / lwip) —— lwIP 是最底层 IP 栈，重获 IP 即 IP 路径恢复；
+#   · mqtt (mqtt_client / esp-tls / transport*) —— Broker 重连或 DIAG 连接=1；
+#   · sntp (sntp / esp_sntp) —— 必须见 `TIME: 时间同步成功`，MQTT 重连不能顶替；
+#   · http (esp_http_client) —— 本项目无 HTTP 成功埋点 ⇒ 无可靠恢复证据，
+#     一旦出现该组 E 级即判「未验证」失败，绝不借用 MQTT 重连。
+NET_WIFI_TAGS = {"wifi", "esp_netif", "lwip"}
 NET_MQTT_TAGS = {"mqtt_client", "esp-tls", "transport_base",
-                 "transport", "esp_transport", "esp_http_client"}
-NET_GENERIC_TAGS = {"lwip", "sntp", "esp_sntp"}  # 任一层恢复均可
+                 "transport", "esp_transport"}
+NET_SNTP_TAGS = {"sntp", "esp_sntp"}
+NET_HTTP_TAGS = {"esp_http_client"}
+NET_GROUP_ORDER = ("wifi", "mqtt", "sntp", "http")
 
 
 @dataclass
@@ -321,8 +341,11 @@ class Report:
     lora_abnormal: str = ""           # 非空 = 报告中显著的 LoRa 链路异常结论
     rst_abnormal: list[str] = field(default_factory=list)  # 异常复位原因行
     rst_unknown: list[str] = field(default_factory=list)   # 未归类复位原因行
-    boot_records: list[str] = field(default_factory=list)  # ELF SHA 启动记录
-    rst_records: list[str] = field(default_factory=list)   # rst:0x… 启动记录
+    boot_records: list[str] = field(default_factory=list)  # ELF SHA 启动记录（合法格式）
+    sha_malformed: list[str] = field(default_factory=list)  # 格式非法的 ELF SHA 行
+    sha_formats: list[str] = field(default_factory=list)    # 合法身份行格式说明
+    rst_records: list[str] = field(default_factory=list)   # 完整 rst:0xN (REASON) 记录
+    rst_malformed: list[str] = field(default_factory=list)  # 缺原因名的 rst:0xN 行
     diag_non_monotonic: list[tuple[int, int]] = field(default_factory=list)
     net_group_e_count: dict[str, int] = field(default_factory=dict)
     net_group_recovered: dict[str, int] = field(default_factory=dict)
@@ -362,20 +385,32 @@ def _normalize_sha_prefix(raw: object) -> str:
 
 
 def _parse_duration_hours(raw: str) -> float:
-    """校验 --min-duration-hours：有限非负数；0 仅表示显式关闭时长判据。
+    """校验 --min-duration-hours：有限非负数且 <= MAX_DURATION_HOURS；0=短测模式。
 
-    第十一次审计 P2-2：负数可绕过 `if min_duration_ms > 0`；
-    nan/inf 转 int 会抛未捕获异常。
+    第十一次审计 P2-2：负数可绕过 `if min_duration_ms > 0`；nan/inf 转 int 会抛异常。
+    第十二次审计 P3：`1e308` 虽是有限浮点数，乘 3_600_000 后溢出为 inf ⇒ 显式上限。
     """
     try:
         v = float(raw)
     except (TypeError, ValueError) as e:
         raise argparse.ArgumentTypeError(
-            f"--min-duration-hours 非法：{raw!r}（须为有限非负数）") from e
-    if not math.isfinite(v) or v < 0:
+            f"--min-duration-hours 非法：{raw!r}（须为有限非负数，<= {MAX_DURATION_HOURS:g} h）"
+        ) from e
+    if not math.isfinite(v) or v < 0 or v > MAX_DURATION_HOURS:
         raise argparse.ArgumentTypeError(
-            f"--min-duration-hours 非法：{raw!r}（须为有限非负数；0=短测模式）")
+            f"--min-duration-hours 非法：{raw!r}（须为 0..{MAX_DURATION_HOURS:g} h 的有限数；"
+            "0=短测模式）")
     return v
+
+
+def _hours_to_ms(hours: float) -> int:
+    """小时 → 毫秒；正数向上取整，避免 1e-10 h 这种极小正数被截成 0 误入短测模式。"""
+    if hours == 0:
+        return 0
+    ms = hours * 3_600_000.0
+    if not math.isfinite(ms):
+        raise ValueError(f"--min-duration-hours 超出可表示范围：{hours!r}")
+    return max(1, math.ceil(ms))
 
 
 def _net_group_of(tag: str | None) -> str | None:
@@ -383,9 +418,32 @@ def _net_group_of(tag: str | None) -> str | None:
         return "wifi"
     if tag in NET_MQTT_TAGS:
         return "mqtt"
-    if tag in NET_GENERIC_TAGS:
-        return "generic"
+    if tag in NET_SNTP_TAGS:
+        return "sntp"
+    if tag in NET_HTTP_TAGS:
+        return "http"
     return None
+
+
+def _sha_of_boot_line(line: str) -> tuple[str, str] | None:
+    """解析设备启动行的 ELF file SHA256 声明，返回 `(hex前缀, 格式说明)`。
+
+    只接受三种合法形态（严格模式外也用于记数）：
+      · `<9 位 Hex>...`（本机 ESP32-S3 实测）
+      · `<15 位 Hex>...`（IDF v6.1 esp_app_desc.c buf[17]）
+      · `<64 位 Hex>`（完整 SHA，panic 或构建工具输出）
+    其余（8/41/63/65 位、无省略号的短截断、尾部杂字符）返回原始 hex + "非法格式"
+    由调用方判失败，防止串口撕裂/伪造的半截身份被当成有效固件。
+    """
+    m = SHA_LINE_RE.search(line)
+    if not m:
+        return None
+    hx, dots = m.group(1), bool(m.group(2))
+    if dots and len(hx) in SHA_TRUNC_HEX_LENS:
+        return hx, f"设备侧截断前缀 {len(hx)} 位 Hex + '...'"
+    if not dots and len(hx) == 64:
+        return hx, "完整 64 位 Hex"
+    return hx, "非法格式"
 
 
 def analyse(path: pathlib.Path, expect_sha: str | None,
@@ -425,17 +483,32 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         r.failures.append(
             "缺少「引导完成」标记（严格验收要求稳态基线自引导完成起算，不得退回全量样本）")
 
-    # ── 1. 固件身份 + 单一连续启动周期（第十一次审计 P2-1 / P2-3）──────────────
+    # ── 1. 固件身份 + 单一连续启动周期（第十一/十二次审计 P2-1 / P2-2 / P2-3）────
     for l in lines:
-        m = re.search(r"ELF file SHA256:\s*([0-9a-fA-F]+)", l)
-        if m:
-            r.boot_records.append(m.group(1))
-            if not r.fw_sha:
-                r.fw_sha = m.group(1)
+        sha = _sha_of_boot_line(l)
+        if sha is not None:
+            hx, fmt = sha
+            if fmt == "非法格式":
+                r.sha_malformed.append(l.strip()[:160])
+            else:
+                r.boot_records.append(hx)
+                r.sha_formats.append(fmt)
+                if not r.fw_sha:
+                    r.fw_sha = hx
         if RST_REASON_RE.search(l):
             r.rst_records.append(l.strip()[:160])
+        elif RST_BARE_RE.search(l):
+            r.rst_malformed.append(l.strip()[:160])
+    if r.sha_malformed:
+        msg = (f"`ELF file SHA256` 行格式非法 {len(r.sha_malformed)} 条"
+               f"（设备侧合法形态为 9 或 15 位 Hex + '...'，或完整 64 位 Hex）："
+               f"{r.sha_malformed[:2]}")
+        if strict:
+            r.failures.append(msg + "（身份数据被截断/破坏，不得判 PASS）")
+        else:
+            r.notes.append(msg)
     if not r.fw_sha:
-        msg = "日志中未见 `ELF file SHA256`（采集起点晚于引导打印？）"
+        msg = "日志中未见合法的 `ELF file SHA256`（采集起点晚于引导打印？）"
         if strict:
             r.failures.append("日志中未见 `ELF file SHA256`（严格验收要求可追溯固件身份）")
         else:
@@ -454,10 +527,23 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.failures.append(
                 f"日志含 {len(r.boot_records)} 条 `ELF file SHA256` 启动记录"
                 "（多次启动拼接 ⇒ 非单次连续长跑，不得以累计跨度量 24 h）")
+        if r.rst_malformed:
+            r.failures.append(
+                f"复位记录格式不完整 {len(r.rst_malformed)} 条"
+                f"（有 `rst:0x…` 但缺少 `(REASON)` 原因名）：{r.rst_malformed[:2]}")
         if len(r.rst_records) > 1:
             r.failures.append(
                 f"日志含 {len(r.rst_records)} 条 `rst:0x…` 启动记录"
                 "（长跑期间发生复位/重启 ⇒ 非单次连续长跑）")
+        elif not r.rst_records and not r.rst_malformed:
+            # 🔴 不因 0 条 rst 判失败：main/ringlog.h:17-20 已实测 USB-serial-JTAG
+            # 复位后约 300 ms 控制台未就绪，启动横幅 `rst:0x...` 在采集侧不可见
+            # （真实证据：log_stability_run2.txt 无 rst 行）。但必须显式留痕，
+            # 启动边界完整性改由「1 条 ELF SHA + 引导完成 + DIAG 单调性」保证。
+            r.notes.append(
+                "ℹ️ 未采集到 `rst:0x…` 启动横幅：USB-serial-JTAG 复位后约 300 ms "
+                "控制台未就绪（ringlog.h §复位窗口已实测），属已知采集边界；"
+                "启动边界由唯一 ELF SHA +「引导完成」+ DIAG 单调性共同保证")
 
     # ── 2. E / W 级（E 按 TAG 分层 + 按组件类匹配恢复证据；W 白名单 + LORA 持续统计）─
     r.mqtt_connects = sum(1 for l in lines if "MQTT: 已连上 broker" in l)
@@ -518,9 +604,11 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             lora_arq_streak = 0
         r.last_ts_ms = max(r.last_ts_ms, t)
 
-    # 分层恢复证据事件（独立小扫描，与 E/W 循环解耦）
+    # 分层恢复证据事件（独立小扫描，与 E/W 循环解耦；第十二次审计 P2-3 细分四组）
+    # 🔴 MQTT 重连不得顶替 SNTP 同步成功，也不得顶替 HTTP 请求成功。
     wifi_recover_events: list[int] = []
     mqtt_recover_events: list[int] = []
+    sntp_recover_events: list[int] = []
     for l in lines:
         s = l.strip()
         tm = re.search(r"\((\d+)\)", s)
@@ -534,6 +622,8 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         elif (m := re.search(r"DIAG: mqtt: (.+)$", s)) and \
                 _kv_ints(m.group(1)).get("连接", 0) == 1:
             mqtt_recover_events.append(t)
+        if "TIME: 时间同步成功" in s:
+            sntp_recover_events.append(t)
 
     if r.e_own > 0:
         r.failures.append(f"项目自身 TAG 的 E 级日志 {r.e_own} 条（判据 = 0）")
@@ -542,12 +632,12 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             f"未经白名单的 W 级告警 {r.w_unknown_n} 条（判据 = 0；"
             f"固有/探针预期告警已列入 W_WHITELIST_PATTERNS）")
     group_evidence = {
-        "wifi": (wifi_recover_events, "`已连接，IP`（Wi-Fi 层重获 IP）"),
+        "wifi": (wifi_recover_events, "`已连接，IP`（IP 层重获 IP，含 lwIP 路径）"),
         "mqtt": (mqtt_recover_events, "`MQTT: 已连上 broker` / `DIAG: mqtt 连接=1`"),
-        "generic": (wifi_recover_events + mqtt_recover_events,
-                    "Wi-Fi 重获 IP 或 MQTT 重连"),
+        "sntp": (sntp_recover_events, "`TIME: 时间同步成功`（NTP 明确同步成功）"),
+        "http": ([], "无可靠 HTTP 成功证据（本项目未启用 esp_http_client，判未验证）"),
     }
-    for grp in ("wifi", "mqtt", "generic"):
+    for grp in NET_GROUP_ORDER:
         last_err = last_net_err_ts_by_group.get(grp, 0)
         if not last_err:
             continue
@@ -563,7 +653,7 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.failures.append(
                 f"上游网络组件 [{grp}] E 级 {r.net_group_e_count[grp]} 条，但最后一次"
                 f"错误 t={last_err} ms 之后**无任何恢复证据**"
-                f"（需要 {need}）⇒ 该层未恢复")
+                f"（需要 {need}）⇒ 该层未恢复/未验证")
     lora_total = r.w_lora_retrans + r.w_lora_unacked + r.w_lora_fallback
     if (lora_total >= LORA_ARQ_WARN_LIMIT or
             r.w_lora_streak_max >= LORA_ARQ_STREAK_LIMIT or
@@ -644,7 +734,9 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
                 f"{r.last_ts_ms - r.diag_last_ts_ms} ms（>{GAP_FAIL_MS} ms）"
             )
         # 最低有效时长（第十次审计 P2-2：采样数 ≥2 不等于跑够验收时长）
-        if min_duration_ms > 0:
+        # 🔴 第十二次审计自检发现的假阴性：此前只要 min_duration_ms > 0 就无条件
+        #    报「时长不足」，从未比较 r.steady_duration_ms ⇒ 真跑满 24 h 也永远 PASS 不了。
+        if min_duration_ms > 0 and r.steady_duration_ms < min_duration_ms:
             msg = (f"有效时长 {r.steady_duration_ms / 3600000:.2f} h "
                    f"（稳态 {ts[0]}→{ts[-1]} ms）< 要求 {min_duration_ms / 3600000:.1f} h")
             if strict:
@@ -968,8 +1060,13 @@ def render(r: Report, expect_sha: str | None) -> str:
     if r.steady_duration_ms:
         A(f"有效时长  : {r.steady_duration_ms / 3600000:.2f} h"
           f"（稳态采样跨度；验收要求见 --min-duration-hours）")
-    A(f"启动记录  : ELF SHA {len(r.boot_records)} 条 / rst:0x… {len(r.rst_records)} 条"
-      f"   {'✅ 单一启动周期' if len(r.boot_records) <= 1 and len(r.rst_records) <= 1 and not r.diag_non_monotonic else '❌ 非单一连续运行'}")
+    A(f"启动记录  : ELF SHA {len(r.boot_records)} 条"
+      f"{f'（格式非法 {len(r.sha_malformed)} 条）' if r.sha_malformed else ''}"
+      f" / rst:0x… {len(r.rst_records)} 条"
+      f"{f'（格式不完整 {len(r.rst_malformed)} 条）' if r.rst_malformed else ''}"
+      f"   {'✅ 单一启动周期' if len(r.boot_records) == 1 and len(r.rst_records) <= 1 and not r.rst_malformed and not r.sha_malformed and not r.diag_non_monotonic else '❌ 启动边界异常/非单一连续运行'}")
+    if r.sha_formats:
+        A(f"身份行格式: {' / '.join(r.sha_formats)}")
     A("")
 
     # 固件身份与模式
@@ -1156,7 +1253,7 @@ SELFTEST_FAULT_KEYS = [
 
 SELFTEST_LOG = """\
 I (400) boot: rst:0x1 (POWERON_RESET) 正常上电，不得判异常复位
-I (900) app_init: ELF file SHA256: deadbeefbadc0ffee0000
+I (900) app_init: ELF file SHA256: deadbeef0...
 I (1500) DIAG: 栈余量[wifi:100B] | 堆 int=50K(块10K) psram=6000K(块5000K/块数9) | 历史最低 int=90000B 块=9000B
 I (1570) wifi:Password length matches WPA2 standards, authmode threshold changes from OPEN to WPA2
 I (1710) TWDT: 超时=5 s, idle监控 CPU0=1 CPU1=1, panic=1
@@ -1251,9 +1348,29 @@ def selftest() -> int:
     ok &= dur_ok
     print(f"   {'✅' if dur_ok else '❌'} 最低有效时长：短日志（27 s）要求 1 h ⇒ 判失败")
 
+    # 正向对照：稳态时长满足要求时不得再报「时长不足」（防止检查器永远不绿灯）
+    rows = []
+    for i in range(3702):
+        t = 3000 + i * 1000
+        rows.append(
+            f"I ({t}) DIAG: 栈余量[wifi:2000B sensor:5000B usb:2000B app_main:2200B] "
+            f"| 堆 int=88K(块31K) psram=7352K(块7296K/块数3) "
+            f"| 历史最低 int=76539B 块=31744B\n"
+            f"I ({t}) HEARTBEAT: 心跳计数: hb_sensor_attitude={200 + i * 20} "
+            f"hb_env_aht20={10 + i // 5} hb_env_bmp280={10 + i // 5} "
+            f"hb_wifi_link={3 + i // 10}\n")
+    long_clean = ("I (400) boot: rst:0x1 (POWERON_RESET) 正常上电\n"
+                  "I (900) app_init: ELF file SHA256: 710b9bb5a...\n"
+                  "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
+                  + "".join(rows))
+    rl = _analyse_text(long_clean, expect_sha="710b9bb5a", min_duration_ms=3_600_000)
+    dur_pass = not any("有效时长" in f for f in rl.failures)
+    ok &= dur_pass
+    print(f"   {'✅' if dur_pass else '❌'} 最低有效时长：1.03 h 日志要求 1 h ⇒ 不报时长不足")
+
     # 网络恢复时序：错误发生在**最后一次**连接成功之后 ⇒ 不得借用更早的成功记录
     net_log = (
-        "I (100) app_init: ELF file SHA256: 710b9bb5a\n"
+        "I (100) app_init: ELF file SHA256: 710b9bb5a...\n"
         "I (2000) MQTT: 已连上 broker\n"
         "I (3000) MQTT: 已连上 broker\n"
         "E (5000) mqtt_client: No PING_RESP, disconnected\n"
@@ -1310,7 +1427,7 @@ def selftest() -> int:
                 f"hb_env_aht20={aht} hb_env_bmp280={bmp} hb_wifi_link={wifi}\n")
 
     CLEAN = ("I (400) boot: rst:0x1 (POWERON_RESET) 正常上电\n"
-             "I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+             "I (900) app_init: ELF file SHA256: 710b9bb5a...\n"
              "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
              + clean_row(3000, 100, 10, 10, 3)
              + clean_row(4000, 120, 11, 11, 4))
@@ -1348,7 +1465,7 @@ def selftest() -> int:
     # 真实复位后设备 uptime 归零 ⇒ 第二段启动的时间戳会与第一段重叠/回退
     two_boots = (CLEAN +
                  "I (400) boot: rst:0x1 (POWERON_RESET) 第二次上电\n"
-                 "I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+                 "I (900) app_init: ELF file SHA256: 710b9bb5a...\n"
                  "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
                  + clean_row(3000, 100, 10, 10, 3)
                  + clean_row(4000, 120, 11, 11, 4))
@@ -1358,7 +1475,7 @@ def selftest() -> int:
                "DIAG 时间戳非严格单调递增" in "\n".join(rt.failures))
     ok &= boot_ok
     print(f"   {'✅' if boot_ok else '❌'} 两次启动拼接日志（ELF SHA + rst + 时间倒退）⇒ 验收失败")
-    rollback = ("I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+    rollback = ("I (900) app_init: ELF file SHA256: 710b9bb5a...\n"
                 "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
                 + clean_row(3000, 100, 10, 10, 3)
                 + clean_row(2500, 120, 11, 11, 4))
@@ -1371,7 +1488,7 @@ def selftest() -> int:
     for reason in ("INTRUSION_RESET", "RTCWDT_BROWN_OUT_RESET",
                    "GLITCH_RTC_RESET", "POWER_GLITCH_RESET", "EFUSE_RESET"):
         rl = _analyse_text(
-            f"I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+            f"I (900) app_init: ELF file SHA256: 710b9bb5a...\n"
             f"I (1000) boot: rst:0x14 ({reason}) 异常复位\n",
             expect_sha="710b9bb5a", min_duration_ms=0)
         hit = any("异常复位原因" in f for f in rl.failures)
@@ -1429,6 +1546,89 @@ def selftest() -> int:
     ok &= lora_ok
     print(f"   {'✅' if lora_ok else '❌'} LORA ARQ 持续告警 ⇒ 显著提示且不阻塞整机验收")
 
+    # ══ 第十二次审计新增判据核对（P2-1 / P2-2 / P2-3 / P3）════════════════════
+    print()
+    print("第十二次审计新增判据核对:")
+
+    # P2-1：设备侧合法截断 SHA（9/15 位 + '...'）与完整 64 位通过；畸形长度失败
+    for label, sha_line, expect in (
+        ("设备侧 9 位+...", "710b9bb5a...", "710b9bb5a"),
+        ("IDF v6.1 15 位+...", "710b9bb5a123456...", "710b9bb5a"),
+        ("完整 64 位 Hex", "710b9bb5a" + "0" * 55, "710b9bb5a"),
+    ):
+        rs = _analyse_text(CLEAN.replace("710b9bb5a...", sha_line),
+                           expect_sha=expect, min_duration_ms=0)
+        good = not any("ELF file SHA256" in f or "固件身份" in f for f in rs.failures)
+        ok &= good
+        print(f"   {'✅' if good else '❌'} ELF SHA {label} ⇒ 身份合法")
+    for n in (8, 41, 63, 65):
+        bad_sha = "a" * n
+        rs = _analyse_text(CLEAN.replace("710b9bb5a...", bad_sha),
+                           expect_sha="a" * 8, min_duration_ms=0)
+        bad_ok = any("`ELF file SHA256` 行格式非法" in f for f in rs.failures)
+        ok &= bad_ok
+        print(f"   {'✅' if bad_ok else '❌'} ELF SHA {n} 位无省略号 ⇒ 判格式非法")
+    rs = _analyse_text(CLEAN, expect_sha="710b9bb5a" + "0" * 55, min_duration_ms=0)
+    long_ok = any("固件身份不符" in f for f in rs.failures)
+    ok &= long_ok
+    print(f"   {'✅' if long_ok else '❌'} 期望 64 位但日志仅 9 位截断 ⇒ 身份不符，不放行")
+
+    # P2-2：0 条 rst 为已知采集边界（留痕不失败）；缺原因名 / 多条 rst 判失败
+    no_rst = CLEAN.replace("I (400) boot: rst:0x1 (POWERON_RESET) 正常上电\n", "")
+    rn0 = _analyse_text(no_rst, expect_sha="710b9bb5a", min_duration_ms=0)
+    rst0_ok = (not rn0.failures and
+               any("未采集到 `rst:0x…` 启动横幅" in n for n in rn0.notes))
+    ok &= rst0_ok
+    print(f"   {'✅' if rst0_ok else '❌'} 0 条 rst:0x… ⇒ 显式留痕且不误判失败（USB 采集窗口）")
+    bare_rst = CLEAN.replace("rst:0x1 (POWERON_RESET)", "rst:0x1")
+    rbm = _analyse_text(bare_rst, expect_sha="710b9bb5a", min_duration_ms=0)
+    bare_ok = any("复位记录格式不完整" in f for f in rbm.failures)
+    ok &= bare_ok
+    print(f"   {'✅' if bare_ok else '❌'} 裸 `rst:0x1`（缺原因名）⇒ 验收失败")
+    two_rst = CLEAN + "I (500) boot: rst:0x1 (POWERON_RESET) 第二次启动\n"
+    r2 = _analyse_text(two_rst, expect_sha="710b9bb5a", min_duration_ms=0)
+    twice_ok = any("2 条 `rst:0x…` 启动记录" in f for f in r2.failures)
+    ok &= twice_ok
+    print(f"   {'✅' if twice_ok else '❌'} 2 条 `rst:0x…` ⇒ 验收失败")
+
+    # P2-3：SNTP / HTTP 不得被 MQTT 重连顶替；SNTP 须见 TIME 同步成功
+    sntp_err = "E (5000) sntp: SNTP request failed\n"
+    rs_bad = _analyse_text(CLEAN + sntp_err + "I (6000) MQTT: 已连上 broker\n",
+                           expect_sha="710b9bb5a", min_duration_ms=0)
+    sntp_bad = any("[sntp]" in f and "无任何恢复证据" in f for f in rs_bad.failures)
+    ok &= sntp_bad
+    print(f"   {'✅' if sntp_bad else '❌'} SNTP E 后仅 MQTT 重连 ⇒ 不判 SNTP 恢复")
+    rs_good = _analyse_text(CLEAN + sntp_err + "I (6000) TIME: 时间同步成功: 2026-12-30 16:55:10\n",
+                            expect_sha="710b9bb5a", min_duration_ms=0)
+    sntp_good = not any("[sntp]" in f for f in rs_good.failures)
+    ok &= sntp_good
+    print(f"   {'✅' if sntp_good else '❌'} SNTP E 后 `TIME: 时间同步成功` ⇒ 判 NTP 恢复")
+    http_err = "E (5000) esp_http_client: connection failed\n"
+    rh_bad = _analyse_text(CLEAN + http_err + "I (6000) MQTT: 已连上 broker\n",
+                           expect_sha="710b9bb5a", min_duration_ms=0)
+    http_bad = any("[http]" in f and "未验证" in f for f in rh_bad.failures)
+    ok &= http_bad
+    print(f"   {'✅' if http_bad else '❌'} HTTP E 后仅 MQTT 重连 ⇒ 判未验证/失败")
+    lwip_ok = _analyse_text(CLEAN + "E (5000) lwip: dhcp failed\n"
+                            + "I (6000) wifi_manager: 已连接，IP: 192.168.1.5\n",
+                            expect_sha="710b9bb5a", min_duration_ms=0)
+    ip_good = not any("[wifi]" in f for f in lwip_ok.failures)
+    ok &= ip_good
+    print(f"   {'✅' if ip_good else '❌'} lwIP E 后重获 IP ⇒ 判 IP 层恢复")
+
+    # P3：1e308 溢出 / 极小正数被截成 0
+    dur_bound = (_hours_to_ms(1e-10) >= 1 and _hours_to_ms(0) == 0)
+    ok &= dur_bound
+    print(f"   {'✅' if dur_bound else '❌'} 1e-10 h 向上取整为 1 ms（不误入短测模式）")
+    for bad in ("1e308", "1e9"):
+        try:
+            _parse_duration_hours(bad)
+            dur_huge = False
+        except argparse.ArgumentTypeError:
+            dur_huge = True
+        ok &= dur_huge
+        print(f"   {'✅' if dur_huge else '❌'} --min-duration-hours {bad} ⇒ 用法错误")
+
     # CLI 端到端参数校验（退出码 2，无未捕获异常堆栈）
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
                                      encoding="utf-8", newline="\n") as fh:
@@ -1438,7 +1638,8 @@ def selftest() -> int:
         for label, extra in (("--expect-sha 0x", ["--expect-sha", "0x"]),
                              ("--min-duration-hours -1", ["--min-duration-hours", "-1"]),
                              ("--min-duration-hours nan", ["--min-duration-hours", "nan"]),
-                             ("--min-duration-hours inf", ["--min-duration-hours", "inf"])):
+                             ("--min-duration-hours inf", ["--min-duration-hours", "inf"]),
+                             ("--min-duration-hours 1e308", ["--min-duration-hours", "1e308"])):
             p = subprocess.run(
                 [sys.executable, str(pathlib.Path(__file__)), "--log", str(cli_tmp)] + extra,
                 capture_output=True, text=True, check=False)
@@ -1503,9 +1704,9 @@ def main() -> int:
         r = analyse(path, args.expect_sha, args.exclude_mark,
                     args.expect_overwritten, args.expect_drain,
                     strict=not args.legacy,
-                    min_duration_ms=int(args.min_duration_hours * 3_600_000)
+                    min_duration_ms=_hours_to_ms(args.min_duration_hours)
                     if not args.legacy else 0)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, OverflowError) as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
 
