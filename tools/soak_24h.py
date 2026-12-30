@@ -23,7 +23,9 @@
 4. 🔴 **不静默拼接**：必须捕获到设备冷启动的 `ELF file SHA256` 行才起算时长（默认 60 s
    等待窗口）。采集中出现第二条合法 ELF SHA / 第二条 `rst:0x…` 启动记录 ⇒ 视为设备重启，
    默认立即停止并标异常（ `--no-stop-on-restart` 可继续采集供诊断，但判据必然 FAIL）。
-   串口断开**不自动重连**，避免把两次运行偷偷拼成一份「24 h」日志。
+   串口瞬断（USB 重枚举）允许**有界、全量留痕的同 MAC 复核重开**，不重置计时/观察器/
+   日志文件；重开后一旦见新 ELF SHA / 新 `rst:0x…` / DIAG 时间戳倒退仍立即停止，
+   绝不把两次运行偷偷拼成一份「24 h」日志。
 5. 🔴 **时长口径**：计时从首个合法 ELF SHA 行开始，再额外采集 `--tail-margin-sec`
    （默认 120 s），确保「引导完成」后的稳态设备时间戳跨度真正 >= `--duration-hours`
    （默认 24 h），而不是把引导耗时算进 24 h。最终以 `soak_check.py` 的稳态跨度为唯一判据。
@@ -117,7 +119,7 @@ MAX_PROGRESS = 300
 # Windows USB-serial-JTAG 长时读偶发 ClearCommError WinError 22（设备未重枚举、
 # 未重启）。允许有界次数复核 MAC 后重建串口句柄，不重置计时/观察器/日志文件；
 # 一旦出现新 ELF SHA / 新 rst / 设备时间戳倒退仍立即停（不静默拼接）。
-DEFAULT_MAX_SERIAL_REOPENS = 3
+DEFAULT_MAX_SERIAL_REOPENS = 500   # 24 h 内 USB 瞬断可多次恢复；每次均 MAC 复核 + 全量留痕
 
 
 # ── 纯函数（可离线自测）────────────────────────────────────────────────────────
@@ -360,6 +362,21 @@ def _open_serial_fast(port: str):
     return s
 
 
+def _reopen_with_retry(port: str, wait_sec: float = 10.0):
+    """USB 瞬断后设备可能需 1~2 s 重新枚举，短时有界重试打开（不跑外部探测）。"""
+    import serial
+    deadline = time.monotonic() + wait_sec
+    last_err = None
+    while True:
+        try:
+            return _open_serial_fast(port)
+        except Exception as e:
+            last_err = e
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{wait_sec:g}s 内未能重开 {port}：{last_err}") from e
+            time.sleep(0.15)
+
+
 def _open_verified_serial(info: dict):
     """按 MAC 唯一归属打开串口（只读，dtr/rts=False）；返回新的 serial.Serial 实例。"""
     probe = _run_port_probe(sys.executable)
@@ -494,8 +511,8 @@ def capture(args, info: dict) -> tuple[dict, int]:
                         except Exception:
                             pass
                         try:
-                            # 先抢回句柄（<50 ms），保住冷启动 ELF SHA 行
-                            ser = _open_serial_fast(info["port"])
+                            # 先抢回句柄（含 <=10s 重枚举等待），保住冷启动 ELF SHA 行
+                            ser = _reopen_with_retry(info["port"], args.reopen_wait_sec)
                         except Exception as e2:
                             stop_reason = f"serial_reopen_failed: {e2}（原错误：{e}）"
                             rc = 5
@@ -741,7 +758,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-free-mb", type=float, default=512.0,
                     help="磁盘剩余空间下限 MB（默认 512）")
     ap.add_argument("--max-serial-reopens", type=int, default=DEFAULT_MAX_SERIAL_REOPENS,
-                    help="瞬时 USB 串口读错误时按 MAC 复核重开句柄的上限（默认 3，0=禁止）")
+                    help="瞬时 USB 串口读错误时按 MAC 复核重开句柄的上限（默认 500，0=禁止）")
+    ap.add_argument("--reopen-wait-sec", type=float, default=10.0,
+                    help="USB 瞬断后等待设备重新枚举的秒数（默认 10）")
     ap.add_argument("--require-rst-record", action="store_true",
                     help="额外要求采集到 `rst:0x…` 启动横幅（本机 USB 控制台窗口通常采不到，默认关）")
     ap.add_argument("--stop-on-restart", dest="stop_on_restart", action="store_true", default=True,
@@ -781,8 +800,9 @@ def main(argv: list[str] | None = None) -> int:
         print("错误：--allow-short 仅用于 <24 h 的短测烟测", file=sys.stderr)
         return 2
     if (args.tail_margin_sec < 0 or args.boot_timeout_sec <= 0
-            or args.report_interval_min <= 0 or args.max_serial_reopens < 0):
-        print("错误：尾余量/重开次数须 >=0，启动等待与进度间隔须 >0", file=sys.stderr)
+            or args.report_interval_min <= 0 or args.max_serial_reopens < 0
+            or args.reopen_wait_sec <= 0):
+        print("错误：尾余量/重开次数须 >=0，启动等待/进度间隔/重开等待须 >0", file=sys.stderr)
         return 2
     args.out = args.out.resolve()
     args.meta = (args.meta or pathlib.Path(str(args.out) + ".meta.json")).resolve()
