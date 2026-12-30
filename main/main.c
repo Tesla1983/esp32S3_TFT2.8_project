@@ -320,9 +320,15 @@ static void lvgl_benchmark_init(void) {
 
 #endif /* APP_RUN_LVGL_BENCHMARK */
 
-/* 【阶段 2】time_sync_wait_feeding() 的喂狗回调：适配成无参形式。
-   放在文件作用域是因为 time_sync 模块不应依赖 twdt 模块（保持分层）。 */
-static void wifi_twdt_feed_cb(void) { twdt_feed("wifi"); }
+/* 【阶段 2】time_sync 分片等待的回调（只由 wifi_task 传入）：
+   喂狗之外顺便驱动一次 Wi-Fi 状态机。wifi_task 同时是 Wi-Fi 状态所有者，
+   等待 NTP 的 3~5s 期间若不 tick，队列里的 DISCONNECTED / GOT_IP / 外部命令
+   都得不到处理（TWDT 正常 ≠ 状态机在推进，2026-12-30 审计 P2-2）。
+   回调在调用者任务（wifi_task）上下文执行，不引入新任务/新锁。 */
+static void wifi_twdt_feed_cb(void) {
+  twdt_feed("wifi");
+  wifi_reconnect_tick();
+}
 
 /* 【锚点 A3】WiFi 连接 + NTP 授时（与 IMU 环节并行，占引导进度另一半 50%）。
    调试断点：debug/bp_boot_flow.gdb（本函数连接判定 + wifi.c 事件分支）。 */
@@ -330,38 +336,48 @@ static void wifi_task(void *pvParameters) {
   ESP_LOGI(TAG, "WiFi task started on core %d", xPortGetCoreID());
 
   boot_flow_report(BOOT_PART_WIFI, 10, "正在初始化 WiFi");
+  esp_err_t wifi_ret;
 #if WIFI_RECONNECT_DRILL == 2
   /* 【P1-5 演练模式 2】故意的错误 SSID。驱动会持续回 NO_AP_FOUND(201)，
      于是"连续失败次数"一路增长，退避走满 500→1000→…→30000 ms 并触发
      日志节流。正常配网时这些分支根本走不到，只能这样验证。 */
   ESP_LOGW(TAG, "【P1-5 演练】改用不存在的 SSID 启动：no_such_ap_p15");
-  wifi_init("no_such_ap_p15", password, NULL);
+  wifi_ret = wifi_init("no_such_ap_p15", password, NULL);
 #else
-  wifi_init(ssid, password, NULL);
+  wifi_ret = wifi_init(ssid, password, NULL);
 #endif
 
-  /* ── 连接中（上限 10s）──
-     这里不用 wifi_wait_connected_timeout()：改成 100ms 轮询，连接过程中
-     也能把引导进度从 40% 慢慢抬到 70%，避免进度条在“正在连”阶段完全停住。
-
-     ⚠️【阶段 2】本任务已订阅 TWDT（超时 5s）。这个循环总长 10s，
-        所以**必须**在每次迭代喂狗，否则连接慢的时候（例如需要重试
-        DHCP）会直接误报。100ms 粒度相对 5s 有 50 倍余量。 */
-  boot_flow_report(BOOT_PART_WIFI, 40, "正在连接 WiFi");
   bool wifi_ok = false;
-  for (int i = 0; i < 100; i++) { /* 100 × 100ms = 10s，与原超时一致 */
-    if (wifi_is_connected()) {
-      wifi_ok = true;
-      break;
+  if (wifi_ret == ESP_OK) {
+    /* ── 连接中（上限 10s）──
+       这里不用 wifi_wait_connected_timeout()：改成 100ms 轮询，连接过程中
+       也能把引导进度从 40% 慢慢抬到 70%，避免进度条在“正在连”阶段完全停住。
+
+       ⚠️【阶段 2】本任务已订阅 TWDT（超时 5s）。这个循环总长 10s，
+          所以**必须**在每次迭代喂狗，否则连接慢的时候（例如需要重试
+          DHCP）会直接误报。100ms 粒度相对 5s 有 50 倍余量。 */
+    boot_flow_report(BOOT_PART_WIFI, 40, "正在连接 WiFi");
+    for (int i = 0; i < 100; i++) { /* 100 × 100ms = 10s，与原超时一致 */
+      if (wifi_is_connected()) {
+        wifi_ok = true;
+        break;
+      }
+      boot_flow_report(BOOT_PART_WIFI, (uint8_t)(40 + (i * 30) / 100), NULL);
+      twdt_feed("wifi"); /* 本阶段唯一会长时间等待的循环：每 100ms 喂一次 */
+      /* 【P1-5】重连状态机时钟（引导期分支）：wifi.c 自己不再在断开事件里
+         无条件重连，改由这里驱动。引导期也驱动的好处是"首次连接就失败"
+         （例如路由器比板子晚起来）时能在这 10s 内按退避重试，而不必等到
+         保活循环才开始重连。 */
+      wifi_reconnect_tick();
+      vTaskDelay(pdMS_TO_TICKS(100));
     }
-    boot_flow_report(BOOT_PART_WIFI, (uint8_t)(40 + (i * 30) / 100), NULL);
-    twdt_feed("wifi"); /* 本阶段唯一会长时间等待的循环：每 100ms 喂一次 */
-    /* 【P1-5】重连状态机时钟（引导期分支）：wifi.c 自己不再在断开事件里
-       无条件重连，改由这里驱动。引导期也驱动的好处是"首次连接就失败"
-       （例如路由器比板子晚起来）时能在这 10s 内按退避重试，而不必等到
-       保活循环才开始重连。 */
-    wifi_reconnect_tick();
-    vTaskDelay(pdMS_TO_TICKS(100));
+  } else {
+    /* 初始化失败：明确降级为"无网络"，不进入连接等待/授时；传感器、
+       显示、日志等其余功能照常运行（2026-12-30 审计 P2-3）。 */
+    ESP_LOGE(TAG, "WiFi 初始化失败(%s)：进入无网络降级，其余功能继续",
+             esp_err_to_name(wifi_ret));
+    errlog_add('E', TAG, "WiFi 初始化失败(%s)：无网络降级",
+               esp_err_to_name(wifi_ret));
   }
 
   if (wifi_ok) {
@@ -405,10 +421,14 @@ static void wifi_task(void *pvParameters) {
       boot_flow_report(BOOT_PART_WIFI, 100, "时间已就绪");
       boot_flow_log_line("时间沿用上次校准值", true);
     }
-  } else {
+  } else if (wifi_ret == ESP_OK) {
     printf("WiFi连接失败（超时），程序继续运行\n");
     boot_flow_report(BOOT_PART_WIFI, 100, "WiFi 连接超时");
     boot_flow_log_line("WiFi连接失败！", false);
+  } else {
+    printf("WiFi初始化失败，进入无网络降级运行\n");
+    boot_flow_report(BOOT_PART_WIFI, 100, "WiFi 初始化失败");
+    boot_flow_log_line("WiFi初始化失败！", false);
   }
 
   /* WiFi 连接后任务只做保活（断线重连由 wifi.c 事件处理器自动完成）；

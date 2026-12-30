@@ -2,6 +2,9 @@
 
 > 本文档记录**已在本机实测验证通过**的 JTAG 调试流程。
 > 验证日期：2026-09-19，硬件：ESP32-S3R16N8，ESP-IDF v6.0.3。
+> **2026-12-30 更新**：当前工具链已升级为 **ESP-IDF v6.1**（`E:\esp\.espressif\v6.1\esp-idf`，
+> Python venv `C:\Espressif\tools\python\v6.1\venv`）；本文的环境变量与路径已同步更新，
+> 下方 2026-09-19 的实测记录保留为历史验证。
 >
 > ⚠️ 与常见教程的差异：本链路**不需要** `openocd-20260703` / `gdb 17.1`。
 > 实测 `openocd v0.12.0-esp32-20260304` + `gdb 16.3_20250913` 完全可用，
@@ -43,60 +46,55 @@ pyserial 打开 COM3 ⇒ 触发 DTR/RTS ⇒ 芯片复位 rst:0x15 (USB_UART_CHIP
 
 ### 2.1 必需环境变量
 
-`export.ps1` 在本机不可靠，直接手工设置：
+`export.ps1` 在本机不可靠，直接手工设置（与 `.workbuddy/run_idf.py` 的常量一致）：
 
 ```powershell
-$env:IDF_PATH            = "E:\esp\.espressif\v6.0.3\esp-idf"
-$env:IDF_TOOLS_PATH      = "C:\Espressif"
-$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.0.1\venv"
-$env:ESP_IDF_VERSION     = "6.0.3"
+$env:IDF_PATH            = "E:\esp\.espressif\v6.1\esp-idf"
+$env:IDF_TOOLS_PATH      = "C:\Espressif\tools"
+$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.1\venv"
+$env:ESP_IDF_VERSION     = "6.1"
 
 # ★ 必须以反斜杠结尾！原因见 2.2
 $env:ESP_ROM_ELF_DIR     = "C:\Espressif\tools\esp-rom-elfs\20241011\"
 ```
 
-#### ⚠️ 辨析：`v6.0.1` 与 `v6.0.3` 是两套无关的版本号
+#### ⚠️ 辨析：IDF 本体与 Python 工具包是两套独立的版本号
 
-注意上面 `IDF_PATH` 是 **6.0.3**，而 `IDF_PYTHON_ENV_PATH` 是 **6.0.1** ——
-**这不是笔误，也不能"对齐"成 6.0.3。**
+当前工具链（2026-12-30）：**IDF 本体 `v6.1`** + **Python 环境 `v6.1\venv`**（两者恰好同号，但仍是两套独立编号）。
 
 | | 版本号 | 含义 | 位置 |
 |---|---|---|---|
-| **IDF 本体** | `v6.0.3` | ESP-IDF 框架版本 | `E:\esp\.espressif\v6.0.3\esp-idf` |
-| **Python 工具包** | `v6.0.1` | Espressif 独立发布的 python 环境版本 | `C:\Espressif\tools\python\v6.0.1\` |
+| **IDF 本体** | `v6.1` | ESP-IDF 框架版本 | `E:\esp\.espressif\v6.1\esp-idf` |
+| **Python 工具包** | `v6.1` | Espressif 独立发布的 python 环境版本 | `C:\Espressif\tools\python\v6.1\` |
 
-**两套编号由 Espressif 分别发布，互不同步。** IDF 从 6.0.1 升到 6.0.3 时，
-python 工具包可能仍停留在 6.0.1 —— 这是正常现象，不代表环境装坏了。
-
-**`v6.0.3` 这个 python 目录根本不存在**：
+**两套编号由 Espressif 分别发布，互不同步**（2026-09 时曾出现 IDF `v6.0.3` + Python `v6.0.1` 的组合，就是例子）。
+本机 `C:\Espressif\tools\python\` 现有目录：
 
 ```
 C:\Espressif\tools\python\
-├── v6.0      ← 存在（Python 3.11.7）
-└── v6.0.1    ← 存在（Python 3.11.7）★ 当前在用
+├── v6.0      ← 旧版（Python 3.11.7）
+├── v6.0.1    ← 旧 IDF 6.0.3 时代在用
+└── v6.1      ← 存在（当前 IDF 6.1 配套，★ 当前在用）
 ```
 
-若误写成 `...\python\v6.0.3\venv`，会立刻报：
+若路径写错（如写成不存在的版本目录），会立刻报：
 
 ```
 python_env\... doesn't exist
 ```
 
 > 这与本机另一个已知现象同源：`C:\Espressif\python_env\` 也不存在，
-> 所以**不能直接调 `idf.py`**，必须显式指定 venv 的 python.exe。
+> 所以**不能直接调 `idf.py`**，必须显式指定 venv 的 python.exe（或走 `.workbuddy/run_idf.py`）。
 
-**不要擅自改用 `v6.0`**（虽然它也存在且依赖齐全）：
+**不要擅自改用旧 venv（`v6.0` / `v6.0.1`）**：
 
-- 当前 `v6.0.1` 已全链路验证通过（build / flash / gdb 均基于它），
-  且构建系统已将其钉死在 `build/CMakeCache.txt`：
+- 当前 `v6.1` 与 IDF 6.1 配套并已通过 build / flash 验证，
+  构建系统已将其钉死在 `build/CMakeCache.txt`：
   ```
-  _Python3_EXECUTABLE:INTERNAL=C:/Espressif/tools/python/v6.0.1/venv/Scripts/python.exe
+  _Python3_EXECUTABLE:INTERNAL=C:/Espressif/tools/python/v6.1/venv/Scripts/python.exe
   ```
 - 换 venv 会触发 CMake 重新配置，属**无收益的变量引入**，
   违反本项目"不破坏已验证稳定性"的约束。
-- 补充观察：`v6.0` 的 `site-packages` 条目数（409）约为 `v6.0.1`（197）的两倍，
-  可能混入其他来源的包，反而不如 `v6.0.1` 明确。
-  两者 base 解释器均来自 PlatformIO（见 `pyvenv.cfg` 的 `home` 字段）。
 
 **别靠猜版本号，直接让文件系统回答：**
 
@@ -105,11 +103,11 @@ python_env\... doesn't exist
 Get-ChildItem C:\Espressif\tools\python -Directory
 
 # 确认某个版本可用（venv 下应有 Scripts\python.exe）
-Test-Path C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe
+Test-Path C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe
 ```
 
-> 📌 同类陷阱：ESP-IDF **工具链**装在 `C:\Espressif`（由 `IDF_TOOLS_PATH` 指定），
-> 而 `E:\esp\.espressif\` 下只有 `v6.0.3\esp-idf` 源码、**没有 tools**。
+> 📌 同类陷阱：ESP-IDF **工具链**装在 `C:\Espressif\tools`（由 `IDF_TOOLS_PATH` 指定），
+> 而 `E:\esp\.espressif\` 下只有 `v6.1\esp-idf` 源码、**没有 tools**。
 > 所以查找 openocd / gdb / esp-rom-elfs 时必须搜 `C:\Espressif`，
 > 只搜 `E:\esp` 会误判成"未安装"。详见 §2.4。
 
@@ -191,14 +189,14 @@ $env:PATH = "C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-
 | └ 脚本目录 | `...\openocd-esp32\share\openocd\scripts\` |
 | GDB | `C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-gdb\bin` |
 | ROM ELF | `C:\Espressif\tools\esp-rom-elfs\20241011\` |
-| Python | `C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe` |
+| Python | `C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe` |
 
 > 📌 **注意两处易混点**：
-> 1. **工具链根目录**：ESP-IDF 工具装在 **`C:\Espressif`**，
->    而 `E:\esp\.espressif\` 下只有 `v6.0.3\esp-idf`（IDF 源码）、**没有 tools** ——
+> 1. **工具链根目录**：ESP-IDF 工具装在 **`C:\Espressif\tools`**，
+>    而 `E:\esp\.espressif\` 下只有 `v6.1\esp-idf`（IDF 源码）、**没有 tools** ——
 >    查找 openocd / gdb / esp-rom-elfs 时必须搜 `C:\Espressif`。
-> 2. **Python 版本号**：`v6.0.1` 是 python 工具包的版本，**与 IDF 的 `v6.0.3` 无关**，
->    不可对齐。详见 §2.1 的辨析。
+> 2. **Python 版本号**：`v6.1` 是 python 工具包的版本，与 IDF 本体版本是两套独立编号
+>    （当前恰好同为 v6.1），不可互相推断。详见 §2.1 的辨析。
 
 ---
 
@@ -228,7 +226,7 @@ Info : Listening on port 3333 for gdb connections
 > **注释**：`-s <dir>` 指定脚本搜索路径，`-f board/esp32s3-builtin.cfg` 用相对路径引用板级配置。
 > 双核（`cpu0`/`cpu1`）都会被识别，`tap0`/`tap1` 分别对应。
 
-可选 —— 用 `idf.py` 代管（`OPENOCD_COMMANDS` 在 IDF 6.0 下已不生效，建议直接用上面的原生命令）：
+可选 —— 用 `idf.py` 代管（`OPENOCD_COMMANDS` 在 IDF 6.x 下已不生效，建议直接用上面的原生命令）：
 
 ```powershell
 & $py "$env:IDF_PATH\tools\idf.py" -p COM3 openocd
@@ -313,7 +311,7 @@ quit
 调用：
 
 ```powershell
-$py = "C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe"
+$py = "C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe"
 & $py "$env:IDF_PATH\tools\idf.py" -p COM3 gdb --batch --gdbinit _gdb_test.gdb
 ```
 
@@ -418,7 +416,7 @@ bt                                # 栈回溯
 |---|---|---|
 | `add-symbol-file ... No such file or directory`，路径粘连成 `esp_romesp32s3...` | `ESP_ROM_ELF_DIR` 缺尾斜杠 / 指向了 `components/esp_rom` | 见 §2.2，改值后**必须** `reconfigure` |
 | `FileNotFoundError: [WinError 2]` | GDB 不在 `PATH` | 见 §2.3 |
-| `python_env\... doesn't exist` | `IDF_PYTHON_ENV_PATH` 指错（如写成不存在的 `v6.0.3`） | 见 §2.1 辨析；实际版本为 `v6.0.1` |
+| `python_env\... doesn't exist` | `IDF_PYTHON_ENV_PATH` 指错（如指向不存在/已过期的版本目录） | 见 §2.1 辨析；当前为 `C:\Espressif\tools\python\v6.1\venv` |
 | `auto_probe failed` | 首次连接偶发 | 重试一次即可（本机实测未遇到） |
 | 调试中途复位、GDB 断线 | 有进程打开了 COM3 | 关闭串口工具/`_monitor.py`，见 §1 铁律 |
 | `Error: The specified debug interface was not found` | `MI_02` 驱动被改 | 恢复为 WinUSB（本机原生即是，不需 Zadig） |
@@ -556,15 +554,15 @@ Agent 会话非管理员，RC=5 被拒）。**禁用/重置 USB 集线器、删�
   -f board/esp32s3-builtin.cfg
 
 # ── 终端 2：GDB ──
-$env:IDF_PATH            = "E:\esp\.espressif\v6.0.3\esp-idf"
-$env:IDF_TOOLS_PATH      = "C:\Espressif"
-$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.0.1\venv"   # 6.0.1 ≠ 6.0.3，见 §2.1
-$env:ESP_IDF_VERSION     = "6.0.3"
+$env:IDF_PATH            = "E:\esp\.espressif\v6.1\esp-idf"
+$env:IDF_TOOLS_PATH      = "C:\Espressif\tools"
+$env:IDF_PYTHON_ENV_PATH = "C:\Espressif\tools\python\v6.1\venv"   # 与 IDF 版本为两套独立编号，见 §2.1
+$env:ESP_IDF_VERSION     = "6.1"
 $env:ESP_ROM_ELF_DIR     = "C:\Espressif\tools\esp-rom-elfs\20241011\"
 $env:PATH = "C:\Espressif\tools\xtensa-esp-elf-gdb\16.3_20250913\xtensa-esp-elf-gdb\bin;" + `
            "C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin;" + $env:PATH
 
-& "C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe" `
+& "C:\Espressif\tools\python\v6.1\venv\Scripts\python.exe" `
   "$env:IDF_PATH\tools\idf.py" -p COM3 gdb --gdbinit _gdb_test.gdb
 ```
 

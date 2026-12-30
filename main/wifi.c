@@ -66,18 +66,27 @@ typedef enum {
 } wifi_msg_kind_t;
 
 typedef struct {
-  uint8_t kind;   /* wifi_msg_kind_t */
-  int32_t reason; /* STA_DISCONNECTED: 驱动 reason */
-  uint32_t ip;    /* GOT_IP: esp_ip4_addr_t.addr（网络字节序原值） */
+  uint8_t kind;    /* wifi_msg_kind_t */
+  int32_t reason;  /* STA_DISCONNECTED: 驱动 reason */
+  uint32_t ip;     /* GOT_IP: esp_ip4_addr_t.addr（网络字节序原值） */
+  uint32_t req_id; /* 命令请求编号（事件为 0）；回执按此编号匹配 */
 } wifi_msg_t;
 
-#define WIFI_MSG_QUEUE_LEN 16
+/* 命令执行回执：带 request_id，按编号匹配，避免"超时后命令仍在队列里、
+ * 下一个调用者收走上一个命令回执"的串单（2026-12-30 审计 P2-1）。 */
+typedef struct {
+  uint32_t req_id;
+  esp_err_t result;
+} wifi_cmd_reply_t;
 
-static QueueHandle_t s_msg_queue;       /* 事件回调与状态所有者之间的唯一通道 */
-static TaskHandle_t s_owner_task;       /* 状态所有者（首次调用 tick 的任务） */
-static SemaphoreHandle_t s_cmd_lock;    /* 串行化跨任务命令调用者 */
-static SemaphoreHandle_t s_cmd_done;    /* 所有者处理完命令后的回执 */
-static esp_err_t s_cmd_result;          /* 命令处理结果（所有者写，等待者读） */
+#define WIFI_MSG_QUEUE_LEN 16
+#define WIFI_REPLY_QUEUE_LEN 8
+
+static QueueHandle_t s_msg_queue;      /* 事件回调与状态所有者之间的唯一通道 */
+static QueueHandle_t s_reply_queue;    /* 命令执行回执队列（req_id + result） */
+static TaskHandle_t s_owner_task;      /* 状态所有者（首次调用 tick 的任务） */
+static SemaphoreHandle_t s_cmd_lock;   /* 串行化跨任务命令调用者 */
+static uint32_t s_cmd_seq;             /* 命令请求编号发号（s_cmd_lock 内递增） */
 
 /* s_pub 的临界区：所有者写（wifi_publish）、任意任务读（getter）。 */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -394,8 +403,23 @@ static esp_err_t wifi_owner_cmd(wifi_msg_kind_t kind) {
     return err;
   }
   if (kind == WIFI_MSG_CMD_RECONNECT) {
-    /* 恢复自动重连，清零退避，并**立刻**发起一次（不等退避到点） */
+    /* 恢复自动重连；按当前状态分派（2026-12-30 审计 P3-1）。
+       ESP-IDF：STA 已连接时直接 esp_wifi_connect() 不能可靠重连（应先
+       esp_wifi_disconnect()）；CONNECTING 中重复发起也可能返回错误。 */
     s_auto_reconnect = true;
+    if (s_state == WIFI_STATE_CONNECTING) {
+      /* 已在连接中：不重复发起，仅确保自动重连打开并清零失败计数 */
+      s_fail_streak = 0;
+      wifi_publish();
+      return ESP_OK;
+    }
+    if (s_state == WIFI_STATE_CONNECTED) {
+      /* 已连接：先断开，由 DISCONNECTED 事件走标准重连流程（500ms 退避） */
+      const esp_err_t err = esp_wifi_disconnect();
+      wifi_publish();
+      return err;
+    }
+    /* IDLE / BACKOFF：清零退避并立刻发起一次（不等退避到点） */
     s_fail_streak = 0;
     const esp_err_t err = wifi_do_connect();
     wifi_publish();
@@ -481,14 +505,16 @@ static void wifi_handle_msg(const wifi_msg_t *msg) {
   }
 
   case WIFI_MSG_CMD_DISCONNECT:
-    s_cmd_result = wifi_owner_cmd(WIFI_MSG_CMD_DISCONNECT);
-    (void)xSemaphoreGive(s_cmd_done);
+  case WIFI_MSG_CMD_RECONNECT: {
+    const esp_err_t err = wifi_owner_cmd((wifi_msg_kind_t)msg->kind);
+    const wifi_cmd_reply_t rep = {.req_id = msg->req_id, .result = err};
+    if (s_reply_queue == NULL ||
+        xQueueSend(s_reply_queue, &rep, 0) != pdTRUE) {
+      ESP_LOGW(TAG, "命令回执队列已满/未建，丢弃回执 req=%u",
+               (unsigned)msg->req_id);
+    }
     break;
-
-  case WIFI_MSG_CMD_RECONNECT:
-    s_cmd_result = wifi_owner_cmd(WIFI_MSG_CMD_RECONNECT);
-    (void)xSemaphoreGive(s_cmd_done);
-    break;
+  }
 
   default:
     break;
@@ -521,12 +547,29 @@ esp_err_t wifi_init(const char *ssid, const char *password,
 
   s_wifi_event_group = xEventGroupCreate();
   s_msg_queue = xQueueCreate(WIFI_MSG_QUEUE_LEN, sizeof(wifi_msg_t));
+  s_reply_queue = xQueueCreate(WIFI_REPLY_QUEUE_LEN, sizeof(wifi_cmd_reply_t));
   s_cmd_lock = xSemaphoreCreateMutex();
-  s_cmd_done = xSemaphoreCreateBinary();
   if (s_wifi_event_group == NULL || s_msg_queue == NULL ||
-      s_cmd_lock == NULL || s_cmd_done == NULL) {
-    ESP_LOGE(TAG, "WiFi 同步对象创建失败");
-    errlog_add('E', TAG, "WiFi 同步对象创建失败");
+      s_reply_queue == NULL || s_cmd_lock == NULL) {
+    /* 部分创建成功也要全部回收，避免返回后句柄泄漏（2026-12-30 审计 P2-3） */
+    if (s_wifi_event_group != NULL) {
+      vEventGroupDelete(s_wifi_event_group);
+      s_wifi_event_group = NULL;
+    }
+    if (s_msg_queue != NULL) {
+      vQueueDelete(s_msg_queue);
+      s_msg_queue = NULL;
+    }
+    if (s_reply_queue != NULL) {
+      vQueueDelete(s_reply_queue);
+      s_reply_queue = NULL;
+    }
+    if (s_cmd_lock != NULL) {
+      vSemaphoreDelete(s_cmd_lock);
+      s_cmd_lock = NULL;
+    }
+    ESP_LOGE(TAG, "WiFi 同步对象创建失败(内存不足)：进入无网络降级");
+    errlog_add('E', TAG, "WiFi 同步对象创建失败(内存不足)");
     return ESP_ERR_NO_MEM;
   }
   wifi_publish();
@@ -609,10 +652,15 @@ bool wifi_get_ip_str(char *out, size_t cap) {
 
 /** 把命令投递给状态所有者。
  *  · 所有者任务自己调用 ⇒ 直接执行并返回真实结果（无死锁风险）；
- *  · 其它任务调用 ⇒ 入队并等待回执（≤1s；所有者每 100/500ms tick 一次）。
- *    超时返回 ESP_ERR_TIMEOUT —— 命令仍留在队列里，所有者下次 tick 仍会执行。 */
+ *  · 其它任务调用 ⇒ 取命令锁、分配唯一 req_id、入队并等待回执（≤1s）。
+ *    只接受 req_id 匹配的回执；等待中收到的旧回执（此前超时命令的迟到
+ *    回执）直接丢弃。⇒ 不会串单。
+ *
+ *  ⚠️ 超时语义：ESP_ERR_TIMEOUT **只表示调用者 1s 内没等到自己那条命令的
+ *  回执**，不表示命令被取消 —— 消息仍在队列里，所有者下次处理到时仍会执行。
+ *  调用者若超时重试，必须把命令当作"可能已生效/稍后生效"的幂等操作对待。 */
 static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
-  if (s_msg_queue == NULL || s_cmd_lock == NULL || s_cmd_done == NULL) {
+  if (s_msg_queue == NULL || s_reply_queue == NULL || s_cmd_lock == NULL) {
     return ESP_ERR_INVALID_STATE;
   }
   if (s_owner_task != NULL && xTaskGetCurrentTaskHandle() == s_owner_task) {
@@ -621,18 +669,44 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
   if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
     return ESP_ERR_TIMEOUT;
   }
-  (void)xSemaphoreTake(s_cmd_done, 0); /* 清掉上一次可能残留的回执 */
-  const wifi_msg_t msg = {.kind = (uint8_t)kind, .reason = 0, .ip = 0};
+  /* 丢弃调用者超时后遗留的旧回执：此刻只有本任务会收命令回执（持锁） */
+  wifi_cmd_reply_t stale;
+  while (xQueueReceive(s_reply_queue, &stale, 0) == pdTRUE) {
+  }
+  const uint32_t req_id = ++s_cmd_seq;
+  const wifi_msg_t msg = {.kind = (uint8_t)kind,
+                          .reason = 0,
+                          .ip = 0,
+                          .req_id = req_id};
   esp_err_t out = ESP_ERR_TIMEOUT;
+  bool got_reply = false;
   if (xQueueSend(s_msg_queue, &msg, 0) == pdTRUE) {
-    if (xSemaphoreTake(s_cmd_done, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      out = s_cmd_result;
-    } else {
-      ESP_LOGW(TAG, "等待状态所有者处理命令超时（kind=%u）",
-               (unsigned)kind);
+    /* 等自己 req_id 的回执；总等待上限 1000ms */
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+    for (;;) {
+      const TickType_t now = xTaskGetTickCount();
+      const int32_t left = (int32_t)(deadline - now);
+      if (left <= 0) {
+        break;
+      }
+      wifi_cmd_reply_t rep;
+      if (xQueueReceive(s_reply_queue, &rep, (TickType_t)left) != pdTRUE) {
+        break;
+      }
+      if (rep.req_id == req_id) {
+        out = rep.result;
+        got_reply = true;
+        break;
+      }
+      /* 上一轮超时命令的迟到回执：丢弃，继续等自己那条 */
+    }
+    if (!got_reply) {
+      ESP_LOGW(TAG, "等待状态所有者处理命令超时（kind=%u req=%u；命令仍会执行）",
+               (unsigned)kind, (unsigned)req_id);
     }
   } else {
-    ESP_LOGE(TAG, "命令队列已满（kind=%u）", (unsigned)kind);
+    ESP_LOGE(TAG, "命令队列已满（kind=%u req=%u）", (unsigned)kind,
+             (unsigned)req_id);
   }
   xSemaphoreGive(s_cmd_lock);
   return out;
@@ -644,7 +718,8 @@ esp_err_t wifi_disconnect(void) {
 }
 
 esp_err_t wifi_reconnect(void) {
-  /* 恢复自动重连 + 清零退避 + 立刻发起一次 —— 投递给状态所有者执行 */
+  /* 恢复自动重连（按当前状态分派：IDLE/BACKOFF 立刻发起，CONNECTING 不重复，
+     CONNECTED 先断开走重连事件流程）—— 投递给状态所有者执行 */
   return wifi_post_cmd(WIFI_MSG_CMD_RECONNECT);
 }
 

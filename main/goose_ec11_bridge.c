@@ -121,7 +121,10 @@ void goose_ec11_start(void) {
        CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y（ESP-IDF 6.x 名称，旧名
        CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY 已废弃）已在 sdkconfig.defaults
        中显式固定，允许 xTaskCreateStatic 用 PSRAM 栈；TCB 只有 ~100 B，留在内部 RAM。
-       取不到 PSRAM 时**退回内部栈**（宁可有碎片也不能让 Goose 旁路起不来）。 */
+       取不到 PSRAM 时**退回内部栈**（宁可有碎片也不能让 Goose 旁路起不来）。
+       ⚠️ 限制（ESP-IDF 文档）：使用 PSRAM 栈的任务运行期间**不得进入会关闭
+       Flash Cache 的路径**（Flash 擦写、NVS 写入、OTA 等 —— 此时访问 PSRAM
+       会崩）。本任务只做 EC11 解码/队列/状态更新；禁止往这里加 NVS/Flash 操作。 */
     static StaticTask_t s_task_tcb;
     s_psram_stack = heap_caps_malloc(GOOSE_EC11_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (s_psram_stack != NULL) {

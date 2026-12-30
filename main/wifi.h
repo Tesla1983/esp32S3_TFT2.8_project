@@ -76,15 +76,21 @@ bool wifi_get_ip_str(char *out, size_t cap);
  *
  * 并发模型（2026-12-30）：命令投递给状态所有者（wifi_task）执行。
  * 所有者任务自己调用 ⇒ 直接执行并返回真实结果；其它任务调用 ⇒ 入队等待
- * 回执（最多 1s，超时返回 ESP_ERR_TIMEOUT，命令仍会在下一次 tick 生效）。
+ * 带 request_id 的回执（最多 1s）。
+ * ⚠️ 返回 ESP_ERR_TIMEOUT 只表示"1s 内未等到本条命令的回执"，**不代表命令
+ *    被取消**：消息仍在队列中，所有者下次 tick 仍会执行它。重试时请把命令
+ *    当作"可能已生效/稍后生效"的幂等操作对待。
  */
 esp_err_t wifi_disconnect(void);
 
 /**
  * @brief 主动重新连接（**并恢复自动重连**）
  *
- * P1-5 之后的语义：开启自动重连 + 清零退避 + **立刻**发起一次连接
- * （不等退避）。执行路径同 wifi_disconnect()（投递给状态所有者）。
+ * 按当前状态分派（2026-12-30 审计 P3-1）：
+ *   · IDLE / BACKOFF ：恢复自动重连、清零退避，立刻发起一次连接；
+ *   · CONNECTING     ：已在连接中，不重复调用 esp_wifi_connect()，返回 ESP_OK；
+ *   · CONNECTED      ：先 esp_wifi_disconnect()，由断开事件走标准重连流程。
+ * 执行路径同 wifi_disconnect()（投递给状态所有者，带 request_id 回执）。
  */
 esp_err_t wifi_reconnect(void);
 

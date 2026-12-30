@@ -788,6 +788,13 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 > 执行；其它任务入队等回执 ≤1 s）。对外只读经 `wifi_publish()` 在临界区发布的快照
 > （`s_pub`），新增 `wifi_get_ip_str()` 临界区拷贝 IP。
 >
+> **2026-12-30 二次审计收口**：命令回执改为带 `req_id` 的回执队列（`s_reply_queue`，
+> 只接受匹配自己的回执、迟到旧回执丢弃），超时仅表示"1s 内没收到回执"、命令不取消；
+> `time_sync` 分片等待的喂狗回调 `wifi_twdt_feed_cb()` 内同步调 `wifi_reconnect_tick()`，
+> NTP 等待期间事件/命令仍由所有者处理；`wifi_init()` 同步对象创建失败时回收已建对象
+> 并返回错误，`wifi_task` 据此进入无网络降级并记录引导日志；`wifi_reconnect()` 按状态分派
+> （IDLE/BACKOFF 立即发起、CONNECTING 不重复、CONNECTED 先断开走重连流程）。
+>
 > **两次故障注入实测**（`WIFI_RECONNECT_DRILL`，定义在 `main/wifi.h`）：
 >
 > *演练 1 = 开机 30 s 后强制断开一次*（`.workbuddy/log_p15_drill1.txt`，验证恢复路径）：
