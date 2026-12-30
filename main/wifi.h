@@ -29,6 +29,32 @@ extern "C" {
       本工程其余演练开关都在 main.c，仅因为它们的实现也全在 main.c。 */
 #define WIFI_RECONNECT_DRILL 0
 
+/* ══════════════════════════════════════════════════════════════════════════
+   跨任务命令回执压测开关（2026-12-30 二次审计 P2-1 验证用；测试注入）
+   ══════════════════════════════════════════════════════════════════════════
+
+   背景：wifi_disconnect()/wifi_reconnect() 的跨任务命令通道（入队 + req_id
+   回执匹配 + 超时后旧回执丢弃）在正式固件里没有非所有者调用方，板测从未
+   覆盖过这条路径。本开关打开时，wifi_init() 末尾起一个临时任务（非状态
+   所有者）自动执行以下压测并在串口打印 `WIFI_CMD_DRILL RESULT PASS/FAIL`：
+
+     阶段 1a：注入所有者延迟 1.2s，使跨任务 disconnect() 超过 1s 调用超时；
+              等迟到回执进入回执队列后调用 reconnect()，验证"入队前 drain"
+              丢弃旧回执（stale_drained ≥ 1），本次调用拿到自己的回执。
+     阶段 1b：再次注入延迟并立即发起两条命令，验证"等待本人回执"循环里
+              按 req_id 不匹配丢弃旧回执（stale_skipped ≥ 1），后一条命令
+              仍拿到自己的回执。
+     阶段 2 ：2 个并发任务各 60 次跨任务 disconnect()（锁竞争 + 回执匹配）。
+     阶段 3 ：3 轮跨任务 disconnect()→reconnect()，验证最终恢复 CONNECTED
+              且拿到 IP。
+     收尾   ：核对计数不变量 enqueued == replies_sent（replies_lost==0）、
+              replies_sent == matched + stale_drained + stale_skipped
+              （回执队列余量 0）。
+
+   0 = 关闭（正式固件必须为 0；关闭时压测代码整段不参与编译）；
+   1 = 打开。验收后必须改回 0、重编并烧录，确认最终固件不含压测路径。 */
+#define WIFI_CMD_DRILL 0
+
 /**
  * @brief 初始化 WiFi（STA模式）
  *

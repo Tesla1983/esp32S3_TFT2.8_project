@@ -80,7 +80,56 @@ typedef struct {
 } wifi_cmd_reply_t;
 
 #define WIFI_MSG_QUEUE_LEN 16
-#define WIFI_REPLY_QUEUE_LEN 8
+/* 回执队列与消息队列等长：最坏情况下 16 条命令同时在途（调用者已超时释放锁、
+ * 所有者一次性排空消息队列并逐条回执），队列短于消息队列就可能丢回执。 */
+#define WIFI_REPLY_QUEUE_LEN WIFI_MSG_QUEUE_LEN
+
+#if WIFI_CMD_DRILL == 1
+/* ── 跨任务命令回执压测（仅 WIFI_CMD_DRILL==1 时编译，见 wifi.h）── */
+#define WIFI_CMD_DRILL_OWNER_DELAY_MS 1200u /* > 调用者 1000ms 等待上限 */
+#define WIFI_CMD_DRILL_WORKERS 2
+#define WIFI_CMD_DRILL_ITERS 60
+#define WIFI_CMD_DRILL_CYCLES 3
+
+typedef struct {
+  uint32_t enqueued;       /* 非所有者调用成功入队的命令数 */
+  uint32_t matched;        /* 调用者拿到 req_id 匹配回执的次数 */
+  uint32_t reply_timeouts; /* 等待本人回执超时（1s）次数 */
+  uint32_t lock_timeouts;  /* 等待命令锁（1s）超时次数 */
+  uint32_t stale_drained;  /* 入队前 drain 丢弃的旧回执数 */
+  uint32_t stale_skipped;  /* 等待循环内按 req_id 不匹配丢弃的回执数 */
+  uint32_t send_fails;     /* 消息队列满导致入队失败次数 */
+  uint32_t replies_sent;   /* 所有者成功入回执队列的条数 */
+  uint32_t replies_lost;   /* 回执队列满/未建导致丢失条数 */
+  uint32_t slow_injected;  /* 所有者延迟注入次数 */
+} wifi_cmd_diag_t;
+
+static wifi_cmd_diag_t s_diag;
+static portMUX_TYPE s_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile int s_drill_slow_left;  /* 还剩几条命令需要注入所有者延迟 */
+static volatile uint32_t s_drill_workers_done;
+
+#define WIFI_DIAG_INC(field)                                                   \
+  do {                                                                         \
+    portENTER_CRITICAL(&s_diag_mux);                                           \
+    s_diag.field++;                                                            \
+    portEXIT_CRITICAL(&s_diag_mux);                                            \
+  } while (0)
+
+static wifi_cmd_diag_t wifi_diag_snapshot(void) {
+  wifi_cmd_diag_t out;
+  portENTER_CRITICAL(&s_diag_mux);
+  out = s_diag;
+  portEXIT_CRITICAL(&s_diag_mux);
+  return out;
+}
+#else
+#define WIFI_DIAG_INC(field) ((void)0)
+#endif
+
+#if WIFI_CMD_DRILL == 1
+static void wifi_cmd_drill_task(void *arg);
+#endif
 
 static QueueHandle_t s_msg_queue;      /* 事件回调与状态所有者之间的唯一通道 */
 static QueueHandle_t s_reply_queue;    /* 命令执行回执队列（req_id + result） */
@@ -506,12 +555,26 @@ static void wifi_handle_msg(const wifi_msg_t *msg) {
 
   case WIFI_MSG_CMD_DISCONNECT:
   case WIFI_MSG_CMD_RECONNECT: {
+#if WIFI_CMD_DRILL == 1
+    /* 压测注入：在所有者执行前故意延迟，让等待中的跨任务调用者超时 */
+    if (s_drill_slow_left > 0) {
+      s_drill_slow_left--;
+      WIFI_DIAG_INC(slow_injected);
+      ESP_LOGW(TAG, "【CMD压测】所有者延迟 %u ms 后执行命令（kind=%u req=%u）",
+               (unsigned)WIFI_CMD_DRILL_OWNER_DELAY_MS, (unsigned)msg->kind,
+               (unsigned)msg->req_id);
+      vTaskDelay(pdMS_TO_TICKS(WIFI_CMD_DRILL_OWNER_DELAY_MS));
+    }
+#endif
     const esp_err_t err = wifi_owner_cmd((wifi_msg_kind_t)msg->kind);
     const wifi_cmd_reply_t rep = {.req_id = msg->req_id, .result = err};
     if (s_reply_queue == NULL ||
         xQueueSend(s_reply_queue, &rep, 0) != pdTRUE) {
+      WIFI_DIAG_INC(replies_lost);
       ESP_LOGW(TAG, "命令回执队列已满/未建，丢弃回执 req=%u",
                (unsigned)msg->req_id);
+    } else {
+      WIFI_DIAG_INC(replies_sent);
     }
     break;
   }
@@ -609,6 +672,12 @@ esp_err_t wifi_init(const char *ssid, const char *password,
 
   ESP_ERROR_CHECK(esp_wifi_start());
 
+#if WIFI_CMD_DRILL == 1
+  if (xTaskCreatePinnedToCore(wifi_cmd_drill_task, "wifi_cmd_drill", 4096, NULL,
+                              2, NULL, 0) != pdPASS) {
+    ESP_LOGE(TAG, "【CMD压测】任务创建失败");
+  }
+#endif
   return ESP_OK;
 }
 
@@ -667,11 +736,13 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
     return wifi_owner_cmd(kind);
   }
   if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    WIFI_DIAG_INC(lock_timeouts);
     return ESP_ERR_TIMEOUT;
   }
   /* 丢弃调用者超时后遗留的旧回执：此刻只有本任务会收命令回执（持锁） */
   wifi_cmd_reply_t stale;
   while (xQueueReceive(s_reply_queue, &stale, 0) == pdTRUE) {
+    WIFI_DIAG_INC(stale_drained);
   }
   const uint32_t req_id = ++s_cmd_seq;
   const wifi_msg_t msg = {.kind = (uint8_t)kind,
@@ -681,6 +752,7 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
   esp_err_t out = ESP_ERR_TIMEOUT;
   bool got_reply = false;
   if (xQueueSend(s_msg_queue, &msg, 0) == pdTRUE) {
+    WIFI_DIAG_INC(enqueued);
     /* 等自己 req_id 的回执；总等待上限 1000ms */
     const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
     for (;;) {
@@ -696,15 +768,19 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
       if (rep.req_id == req_id) {
         out = rep.result;
         got_reply = true;
+        WIFI_DIAG_INC(matched);
         break;
       }
+      WIFI_DIAG_INC(stale_skipped);
       /* 上一轮超时命令的迟到回执：丢弃，继续等自己那条 */
     }
     if (!got_reply) {
+      WIFI_DIAG_INC(reply_timeouts);
       ESP_LOGW(TAG, "等待状态所有者处理命令超时（kind=%u req=%u；命令仍会执行）",
                (unsigned)kind, (unsigned)req_id);
     }
   } else {
+    WIFI_DIAG_INC(send_fails);
     ESP_LOGE(TAG, "命令队列已满（kind=%u req=%u）", (unsigned)kind,
              (unsigned)req_id);
   }
@@ -787,6 +863,205 @@ void wifi_reconnect_tick(void) {
   /* 3) 发布只读快照，供其它任务安全读取 */
   wifi_publish();
 }
+
+#if WIFI_CMD_DRILL == 1
+/* ══════════════════════════════════════════════════════════════════════════
+   跨任务命令回执压测（仅 WIFI_CMD_DRILL==1 编译；说明见 wifi.h）
+   本任务与 worker 都**不是**状态所有者（所有者是 wifi_task），所有调用都
+   走 wifi_post_cmd() 的入队→req_id 回执匹配路径。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+  int idx;
+  uint32_t ok;
+  uint32_t timeout;
+  uint32_t other;
+  uint32_t stack_hwm;
+} wifi_cmd_drill_worker_t;
+
+static uint32_t drill_elapsed_ms(int64_t t0) {
+  const int64_t d = (esp_timer_get_time() - t0) / 1000;
+  return (d <= 0) ? 0u : (uint32_t)d;
+}
+
+static bool drill_wait_connected(uint32_t timeout_ms) {
+  const int64_t t0 = esp_timer_get_time();
+  while (drill_elapsed_ms(t0) < timeout_ms) {
+    if (wifi_is_connected()) {
+      return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  return wifi_is_connected();
+}
+
+static void wifi_cmd_drill_worker(void *arg) {
+  wifi_cmd_drill_worker_t *w = (wifi_cmd_drill_worker_t *)arg;
+  for (uint32_t i = 0; i < WIFI_CMD_DRILL_ITERS; ++i) {
+    /* 小抖动：让两个 worker 的调用错开/重叠，制造锁竞争 */
+    if ((i % 3u) == 0u) {
+      vTaskDelay(pdMS_TO_TICKS(1u + (uint32_t)((w->idx * 7 + (int)i) % 19)));
+    }
+    const esp_err_t err = wifi_disconnect();
+    if (err == ESP_OK) {
+      w->ok++;
+    } else if (err == ESP_ERR_TIMEOUT) {
+      w->timeout++;
+    } else {
+      w->other++;
+      ESP_LOGE(TAG, "【CMD压测】worker%d iter=%u disconnect 返回 %s (%d)",
+               w->idx, (unsigned)i, esp_err_to_name(err), (int)err);
+    }
+  }
+  w->stack_hwm = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
+  portENTER_CRITICAL(&s_diag_mux);
+  s_drill_workers_done++;
+  portEXIT_CRITICAL(&s_diag_mux);
+  vTaskDelete(NULL);
+}
+
+static void wifi_cmd_drill_task(void *arg) {
+  (void)arg;
+  if (!drill_wait_connected(30000)) {
+    ESP_LOGE(TAG, "WIFI_CMD_DRILL RESULT FAIL：等待初始连接超时，压测未执行");
+    vTaskDelete(NULL);
+    return;
+  }
+  vTaskDelay(pdMS_TO_TICKS(2000));
+  ESP_LOGW(TAG, "【CMD压测】开始：当前状态=%s",
+           wifi_state_name(wifi_get_state()));
+  bool pass = true;
+
+  /* ── 阶段 1a：强制超时 + 入队前 drain 丢弃迟到回执 ── */
+  s_drill_slow_left = 1;
+  int64_t t0 = esp_timer_get_time();
+  const esp_err_t e1 = wifi_disconnect();
+  const uint32_t ms1 = drill_elapsed_ms(t0);
+  uint32_t waited = 0;
+  while (wifi_diag_snapshot().replies_sent < 1u && waited < 5000u) {
+    vTaskDelay(pdMS_TO_TICKS(50));
+    waited += 50u;
+  }
+  t0 = esp_timer_get_time();
+  const esp_err_t e2 = wifi_reconnect();
+  const uint32_t ms2 = drill_elapsed_ms(t0);
+  wifi_cmd_diag_t d = wifi_diag_snapshot();
+  ESP_LOGI(TAG,
+           "【CMD压测】阶段1a disconnect=%s(%ums) reconnect=%s(%ums) drained=%u sent=%u",
+           esp_err_to_name(e1), (unsigned)ms1, esp_err_to_name(e2),
+           (unsigned)ms2, (unsigned)d.stale_drained, (unsigned)d.replies_sent);
+  if (e1 != ESP_ERR_TIMEOUT || d.stale_drained < 1u || e2 != ESP_OK) {
+    pass = false;
+  }
+
+  /* ── 阶段 1b：等待本人回执期间按 req_id 丢弃迟到回执（skip 分支）── */
+  s_drill_slow_left = 1;
+  t0 = esp_timer_get_time();
+  const esp_err_t e3 = wifi_disconnect();
+  const uint32_t ms3 = drill_elapsed_ms(t0);
+  t0 = esp_timer_get_time();
+  const esp_err_t e4 = wifi_disconnect();
+  const uint32_t ms4 = drill_elapsed_ms(t0);
+  d = wifi_diag_snapshot();
+  ESP_LOGI(TAG,
+           "【CMD压测】阶段1b disconnect=%s(%ums) disconnect2=%s(%ums) skipped=%u drained=%u",
+           esp_err_to_name(e3), (unsigned)ms3, esp_err_to_name(e4),
+           (unsigned)ms4, (unsigned)d.stale_skipped, (unsigned)d.stale_drained);
+  if (e3 != ESP_ERR_TIMEOUT || d.stale_skipped < 1u || e4 != ESP_OK) {
+    pass = false;
+  }
+
+  /* ── 阶段 2：2 个并发任务各 60 次跨任务 disconnect（锁竞争 + 回执匹配）── */
+  wifi_cmd_drill_worker_t workers[WIFI_CMD_DRILL_WORKERS];
+  memset(workers, 0, sizeof(workers));
+  s_drill_workers_done = 0;
+  int created = 0;
+  for (int i = 0; i < WIFI_CMD_DRILL_WORKERS; ++i) {
+    workers[i].idx = i;
+    if (xTaskCreatePinnedToCore(wifi_cmd_drill_worker, "wifi_cmd_w", 3072,
+                                &workers[i], 3, NULL, 0) != pdPASS) {
+      ESP_LOGE(TAG, "【CMD压测】worker%d 创建失败", i);
+      pass = false;
+    } else {
+      created++;
+    }
+  }
+  if (created > 0) {
+    const int64_t wt0 = esp_timer_get_time();
+    while ((int)s_drill_workers_done < created &&
+           drill_elapsed_ms(wt0) < 180000u) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if ((int)s_drill_workers_done < created) {
+      ESP_LOGE(TAG, "【CMD压测】等待 worker 结束超时（done=%u/%d）",
+               (unsigned)s_drill_workers_done, created);
+      pass = false;
+    }
+  }
+  uint32_t w_ok = 0, w_to = 0, w_other = 0;
+  for (int i = 0; i < WIFI_CMD_DRILL_WORKERS; ++i) {
+    w_ok += workers[i].ok;
+    w_to += workers[i].timeout;
+    w_other += workers[i].other;
+  }
+  ESP_LOGI(TAG,
+           "【CMD压测】阶段2 并发 disconnect %d×%u：ok=%u timeout=%u other=%u "
+           "worker_hwm=[%u,%u]",
+           WIFI_CMD_DRILL_WORKERS, (unsigned)WIFI_CMD_DRILL_ITERS,
+           (unsigned)w_ok, (unsigned)w_to, (unsigned)w_other,
+           (unsigned)workers[0].stack_hwm, (unsigned)workers[1].stack_hwm);
+  if (w_other != 0u ||
+      (w_ok + w_to) !=
+          (uint32_t)(WIFI_CMD_DRILL_ITERS * created)) {
+    pass = false;
+  }
+
+  /* ── 阶段 3：3 轮跨任务 disconnect→reconnect，验证最终恢复连接与 IP ── */
+  for (int c = 0; c < WIFI_CMD_DRILL_CYCLES; ++c) {
+    const esp_err_t ed = wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(800)); /* 让所有者处理完 DISCONNECTED 事件、驱动停稳 */
+    const esp_err_t er = wifi_reconnect();
+    const bool got = drill_wait_connected(15000);
+    char ip[16] = {0};
+    const bool has_ip = wifi_get_ip_str(ip, sizeof(ip));
+    ESP_LOGI(TAG,
+             "【CMD压测】阶段3 轮%d disconnect=%s reconnect=%s connected=%d ip=%s",
+             c + 1, esp_err_to_name(ed), esp_err_to_name(er), (int)got,
+             has_ip ? ip : "-");
+    if (ed != ESP_OK || er != ESP_OK || !got || !has_ip) {
+      pass = false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+
+  /* ── 收尾：计数不变量核对（此时所有命令均已被所有者处理并回执）── */
+  vTaskDelay(pdMS_TO_TICKS(600));
+  d = wifi_diag_snapshot();
+  const uint32_t reply_q_left =
+      (s_reply_queue != NULL) ? (uint32_t)uxQueueMessagesWaiting(s_reply_queue)
+                              : 0u;
+  const uint32_t consumed = d.matched + d.stale_drained + d.stale_skipped;
+  if (d.replies_lost != 0u || d.send_fails != 0u ||
+      d.enqueued != d.replies_sent ||
+      d.replies_sent != consumed + reply_q_left || reply_q_left != 0u ||
+      d.slow_injected != 2u || d.reply_timeouts < 2u ||
+      d.stale_drained < 1u || d.stale_skipped < 1u || d.matched == 0u) {
+    pass = false;
+  }
+  ESP_LOGI(TAG,
+           "WIFI_CMD_DRILL RESULT %s | enqueued=%u sent=%u lost=%u matched=%u "
+           "reply_timeout=%u lock_timeout=%u stale_drained=%u stale_skipped=%u "
+           "send_fail=%u slow_injected=%u reply_q_left=%u drill_hwm=%u",
+           pass ? "PASS" : "FAIL", (unsigned)d.enqueued,
+           (unsigned)d.replies_sent, (unsigned)d.replies_lost,
+           (unsigned)d.matched, (unsigned)d.reply_timeouts,
+           (unsigned)d.lock_timeouts, (unsigned)d.stale_drained,
+           (unsigned)d.stale_skipped, (unsigned)d.send_fails,
+           (unsigned)d.slow_injected, (unsigned)reply_q_left,
+           (unsigned)uxTaskGetStackHighWaterMark(NULL));
+  vTaskDelete(NULL);
+}
+#endif /* WIFI_CMD_DRILL == 1 */
 
 /* ── 演练钩子（见 wifi.h；WIFI_RECONNECT_DRILL == 0 时为空实现）── */
 esp_err_t wifi_drill_force_drop(void) {

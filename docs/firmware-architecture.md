@@ -1643,7 +1643,7 @@ L3 = 三源心跳（产出仍新鲜）；内部证据一条 —— **折返检�
 
 | 文件 | 内容 |
 |---|---|
-| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，2026-12-30 起为单所有者 + 消息队列 + 临界区快照）、`WIFI_RECONNECT_DRILL` 开关 |
+| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，2026-12-30 起为单所有者 + 消息队列 + 临界区快照；跨任务命令走 `req_id` 回执队列，回执队列与消息队列等长 16）、`WIFI_RECONNECT_DRILL` / `WIFI_CMD_DRILL`（跨任务命令回执压测，默认 0，验收后必须关闭）开关 |
 | `main/main.c`（2340 行） | P1-4a/P1-4b 接线、`APP_HEALTH_DRILL`、P0-1 的 `APP_TWDT_STARVE_DRILL`、P0-2 的按键翻页与 WS2812 时序 |
 | `main/gui.h` / `gui.c` | P1-4b：`GUI_HEALTH_*` 位定义 + `gui_status_t.sensor_health` + 状态栏 `!` / 页面③短码（健康时零宽度） |
 | `main/WS2812_led.c` | P0-2：`LED_STRIP_MEMORY_BLOCK_WORDS` 1024→**0**（真实缺陷修复）+ 去掉 `ESP_ERROR_CHECK` 改降级返回 |
