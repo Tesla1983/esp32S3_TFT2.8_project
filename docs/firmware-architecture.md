@@ -1,14 +1,36 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.20**（2026-09-25：**③ 页机翼符号造型改「——W——」** —— 用户从 6 档渲染候选中选定 A2 档「深 W / 无缝 / 无端头」，**只动几何、配色一行未动**）｜ 上一版 v1.19 = 阶段 4.2 heap 碎片主动告警 ｜ 基线：ESP-IDF 6.0.3 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.21**（2026-12-30：**Wi-Fi 模块冻结前收口** —— 命令 API 统一 1 s 总预算与 `submitted`/错误码契约；NVS 不可用降级（不擦 NVS、`nvs_enable=false`、`WIFI_STORAGE_RAM`、去掉 `wifi_init` 的 `ESP_ERROR_CHECK`）；事件/命令队列分离 + 溢出重同步；压测任务生命周期修复）｜ 上一版 v1.20（2026-09-25：**③ 页机翼符号造型改「——W——」**，只动几何、配色一行未动）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 > **文档增补（2026-09-25）**：新增 **§十 UI 设计理念与配色规范（用户声明）** —— 无特别要求时一律走「绿光 CRT / LED 单色终端」风格（线条色 + 字色统一亮绿）。**本次无固件改动。**
 >
 > 🔴 **`docs/版本隔离禁令.md`（最高优先级）** —— 主版本与 2.0 **互不写入**（本线 = **主版本完整线**，
-> 分支 `workbuddy/master-4d2ac383`）；两边 md 文档**允许互读借鉴**。
+> 分支 `master`）；两边 md 文档**允许互读借鉴**。
 
-本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。
+本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。下文 v1.20 及更早的摘要均为历史记录；当前实现以正文标注「2026-12-30」/「现行」的段落为准。
+
+> **v1.21 变更摘要（2026-12-30 · Wi-Fi 模块收口，主版本 `master`）**
+> · **命令 API 契约（`main/wifi.c` `wifi_post_cmd` / `main/wifi.h`）**：`wifi_disconnect_ex()` /
+>   `wifi_reconnect_ex()`（原接口保留为 `_ex(NULL)` 包装）从入口共用 **1 s 总预算**（取锁 + 入队 +
+>   等回执合计 ≤1 s，不再是 1 s + 1 s）。返回值三态明确：`ESP_OK`/其它错误 = 已执行并得到驱动结果
+>   （`submitted=true`）；`ESP_ERR_TIMEOUT` = **已入队**但预算内未收回执、结果未知、命令仍会执行
+>   （`submitted=true`）；`WIFI_ERR_CMD_NOT_SUBMITTED`（锁超时/队列满）与 `ESP_ERR_INVALID_STATE`
+>   = **未提交、无副作用**（`submitted=false`）。
+> · **NVS 不可用降级（审计 P2-2）**：`wifi_init()` 对 `nvs_flash_init()` 任何非 `ESP_OK` 统一处理：
+>   **不擦 NVS**（保护 `gyrocal`）、`cfg.nvs_enable=false`、`WIFI_STORAGE_RAM`；去掉全部
+>   `ESP_ERROR_CHECK`，初始化步骤失败时反注册事件处理器 / `esp_wifi_deinit()` / 销毁 netif 与同步
+>   对象并返回错误，由 `wifi_task` 进入无网络降级（不再 abort 重启）。`WIFI_NVS_FAIL_DRILL` 0/1/2
+>   可注入 `NO_FREE_PAGES`/`ESP_FAIL` 两种失败，板上实测 WiFi 仍连接成功并拿到 IP。
+> · **事件/命令队列分离（审计 P3-1）**：`s_evt_queue`（驱动事件）与 `s_cmd_queue`（跨任务命令）
+>   分开，命令积压不再挤掉 `STA_DISCONNECTED/GOT_IP`；事件队列满置 `s_evt_overflow`，所有者 tick
+>   调 `wifi_resync_from_driver()` 按 `esp_wifi_sta_get_ap_info()` + `esp_netif_get_ip_info()` 重同步
+>   （断开则进退避重连、在线且有 IP 则恢复 CONNECTED）。
+> · **压测任务生命周期（审计 P3-2）**：`WIFI_CMD_DRILL` 的 worker 统计改为文件作用域静态存储，
+>   完成计数读写均在临界区；等待超时先置停止标志并等 worker 退出。压测新增阶段 4：注入丢弃
+>   DISCONNECTED 事件，验证溢出重同步恢复（实测 `resync_events=1 resync_offline=1 recovered=1`）。
+> · **文档收尾（审计 P3-3）**：本版本头/基线更新为 ESP-IDF 6.1；§R6 及 §3.5/§7.10 中旧的
+>   `nvs_flash_erase()` 示例已标明为历史记录，现行实现见对应「现行」注记。
 
 > **v1.20 变更摘要（2026-09-25 · ③ 页机翼符号造型「——W——」）**：用户从 6 档候选渲染件中
 > 选定**第 3 档 A2（深 W / 跨 ±15 / 谷深 11 / 无缝 / 无端头）**。本批**只动机翼几何，
@@ -206,7 +228,8 @@
 >   下次轮询要等 1 小时（`CONFIG_LWIP_SNTP_UPDATE_DELAY`）。新增 `time_sync_restart()` +
 >   `wifi_get_connect_generation()` 代次**边沿检测**（布尔值区分不了"一直连着"与"断了又连上"）。
 > · 🟡 **P2 `nvs_flash_erase()` 会抹掉陀螺温漂标定**（分区级擦除连 `gyrocal` 一起清，
->   而那份模型代码里没有备份）⇒ 改为**不擦** + 说明日志。代价不对称，理由见 §7.10。
+>   而那份模型代码里没有备份）⇒ 改为**不擦** + 说明日志（2026-12-30 起任何 NVS 错误均不擦，
+>   且 Wi-Fi 降级为 `nvs_enable=false` + `WIFI_STORAGE_RAM`）。
 > · ⚠️ **本批包含一次我自己引入的回归**：首版把 `time_sync_restart()` 放进"开机补授时"循环
 >   （每 10 s 一次），而它内部的 `sntp_stop()` 会 `sys_untimeout()` **打断 lwIP 的 15 s 重试节奏**
 >   ⇒ SNTP 成功从基线量级被推到 **30 991 ms**（`15941 + 15000 = 30941`，+50 ms 即成功）。
@@ -690,15 +713,22 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 > t≈4.5 s 的上电/引导期**（与 `gui.c:836` 的注释吻合），是一次的，不能算稳态竞争。
 > 判据已并入 `tools/soak_check.py` ⇒ **后续长跑每次都会自动带上这两条**。
 
-### R6 — 错误处理策略不统一，存在"静默降级"与"硬崩"两极（中 → ✅ 已闭环，2026-09-20 深夜）
+### R6 — 错误处理策略不统一，存在"静默降级"与"硬崩"两极（中 → ✅ 已闭环，2026-09-20 深夜；2026-12-30 Wi-Fi 部分二次收口）
 
-**证据**：
+> 🔄 **现行实现（2026-12-30 起，以本段为准）**：`wifi_init()` **不再调用 `nvs_flash_erase()`**，
+> 也不再使用 `ESP_ERROR_CHECK`。`nvs_flash_init()` 任何非 `ESP_OK` 结果统一降级：不擦 NVS（保护
+> `gyrocal` 标定）、`cfg.nvs_enable=false`、`WIFI_STORAGE_RAM`，仍尝试连接；`esp_netif_init` /
+> `esp_event_loop_create_default` / `esp_wifi_init` / 事件注册 / `set_mode` / `set_config` / `start`
+> 失败时清理已建资源并返回错误，由 `wifi_task` 进入无网络降级（不再 abort 重启）。
+> 下面 R6 正文是 **2026-09-20 时点的历史记录**，其中推荐 `nvs_flash_erase()` 的代码块**已过时，不要照抄**。
+
+**证据（2026-09-20 历史）**：
 - 硬崩派：`wifi.c:68-107` 连续 7 处 `ESP_ERROR_CHECK`（`nvs_flash_erase/init`、`esp_netif_init`、`esp_event_loop_create_default`、`esp_wifi_init`、`esp_wifi_set_mode/config/start`）。**任何一处失败直接 abort 重启**。
 - 静默派：`main.c:905` BMP280 `init_desc` 失败仅 `ESP_LOGW` + `return`（在引导页留一行红字）；`main.c:923` `bmp280_init` 失败 `goto after_bmp280`（`main.c:937` 标签）继续跑。
 
 **后果**：`wifi.c:74-107` 的 6 处 `ESP_ERROR_CHECK` 属"任一失败即 abort 重启"，在**稳定运行的设备上**这个策略其实可以接受（这些是启动期一次性初始化，失败本就无法继续）。**但需要注意**：它们运行在 `wifi_task` 内，abort 会重启整个系统——而 WiFi 初始化失败本可以降级为"无网络，其他功能照常"，代价不对等。
 
-> **关于 `nvs_flash_erase()` 的更正**：`wifi.c:64-70` 的正确写法是：
+> ⚠️ **历史记录（2026-09-20 时点的写法，已被 2026-12-30 取代，勿照抄）**：`wifi.c:64-70` 当时的写法是：
 > ```c
 > esp_err_t ret = nvs_flash_init();
 > if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -794,6 +824,17 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 > NTP 等待期间事件/命令仍由所有者处理；`wifi_init()` 同步对象创建失败时回收已建对象
 > 并返回错误，`wifi_task` 据此进入无网络降级并记录引导日志；`wifi_reconnect()` 按状态分派
 > （IDLE/BACKOFF 立即发起、CONNECTING 不重复、CONNECTED 先断开走重连流程）。
+>
+> **2026-12-30 三次收口（审计 P2-1 / P3-1）**：事件与命令队列分离（`s_evt_queue` 16 深 /
+> `s_cmd_queue` 16 深 / `s_reply_queue` 16 深），命令积压不再挤掉驱动事件；事件队列满置
+> `s_evt_overflow`，tick 调 `wifi_resync_from_driver()` 按驱动真实链路 + netif IP 重同步；
+> `wifi_disconnect_ex()` / `wifi_reconnect_ex()` 从入口共用 **1 s 总预算**（锁等待 + 回执等待），
+> 返回三态：已执行（真实结果）/ 已入队但结果未知（`ESP_ERR_TIMEOUT`，`submitted=true`）/
+> 未提交（`WIFI_ERR_CMD_NOT_SUBMITTED` 或 `ESP_ERR_INVALID_STATE`，`submitted=false`）。
+> `wifi_init()` 去掉全部 `ESP_ERROR_CHECK`：NVS 任何错误都不擦并改 RAM 存储（`nvs_enable=false` +
+> `WIFI_STORAGE_RAM`），其它步骤失败清理资源后返回错误由 `wifi_task` 降级。
+> 压测开关（默认 0，正式固件必须为 0）：`WIFI_CMD_DRILL`（跨任务命令/回执/溢出重同步，阶段 1–4）、
+> `WIFI_NVS_FAIL_DRILL`（1=`NO_FREE_PAGES`、2=`ESP_FAIL` 模拟 NVS 初始化失败）。
 >
 > **两次故障注入实测**（`WIFI_RECONNECT_DRILL`，定义在 `main/wifi.h`）：
 >
@@ -947,7 +988,7 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 │  imu_dev  env_dev  display_dev  led_dev  net_dev         │
 │  · 统一 esp_err_t + 错误分类  · 统一重试/退避策略         │
 ├─────────────────────────────────────────────────────────┤
-│ 平台层 ESP-IDF 6.0.3 ｜ 总线仲裁 ｜ 内存策略 ｜ 看门狗     │
+│ 平台层 ESP-IDF 6.1 ｜ 总线仲裁 ｜ 内存策略 ｜ 看门狗       │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -1108,7 +1149,9 @@ esp_task_wdt_reset();
 
 **必须修正的具体问题**：
 
-1. **`wifi.c:68` 的 `ESP_ERROR_CHECK(nvs_flash_erase())` 移除**。改为：
+1. ~~**`wifi.c:68` 的 `ESP_ERROR_CHECK(nvs_flash_erase())` 移除**。~~ **（历史方案，已过时）** 当时建议的改法见下方代码；
+   **现行方案（2026-12-30 起）**：任何 NVS 错误都不擦除，只记录日志并降级（`cfg.nvs_enable=false` +
+   `WIFI_STORAGE_RAM`），详见 §R6 顶部现行实现注。下方历史代码仅作留存：
    ```c
    esp_err_t r = nvs_flash_init();
    if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1252,6 +1295,7 @@ static volatile uint32_t s_snap_idx;
 | 2.5 修正 `wifi.c` 的 7 处 `ESP_ERROR_CHECK`（§3.5） | 是 | 经复核**保持现状即可**（见下） | ⏸️ 不实施 |
 
 > **2.5 的独立价值**：`wifi.c:68` 的 `ESP_ERROR_CHECK(nvs_flash_erase())` 与看门狗无关，**建议单独评估**。它的问题是"擦除失败即重启 + 擦除成功即丢凭据"，属明确的健壮性缺陷。不过实际看代码（`wifi.c:64-70`），它已经过条件判断——只在 `ESP_ERR_NVS_NO_FREE_PAGES` / `ESP_ERR_NVS_NEW_VERSION_FOUND` 时才擦，**是正确处理**。原 R6 中"危险操作"的措辞过重，此处更正：**保持现状即可**，仅建议补一行日志记录擦除原因。
+> 🔄 **2026-12-30 更新**：上述"保持现状"结论已作废 —— 现已改为**不擦 NVS**（保护 `gyrocal` 标定）+ NVS 不可用时降级为 RAM 存储，且 `wifi_init()` 去掉全部 `ESP_ERROR_CHECK`、失败返回错误由 `wifi_task` 降级（见 §R6 现行实现注）。
 
 #### 阶段 2 前置评估：看门狗到底需不需要动？（2026-09-19，依据 ESP-IDF v6.0.3 官方手册核对）
 
@@ -1643,7 +1687,7 @@ L3 = 三源心跳（产出仍新鲜）；内部证据一条 —— **折返检�
 
 | 文件 | 内容 |
 |---|---|
-| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，2026-12-30 起为单所有者 + 消息队列 + 临界区快照；跨任务命令走 `req_id` 回执队列，回执队列与消息队列等长 16）、`WIFI_RECONNECT_DRILL` / `WIFI_CMD_DRILL`（跨任务命令回执压测，默认 0，验收后必须关闭）开关 |
+| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，单所有者 + 临界区快照；事件队列与命令队列分离 16 深、溢出按驱动真实状态重同步；跨任务命令 `req_id` 回执队列 16 深、1 s 总预算、`submitted`/三态错误契约；NVS 不可用降级为 `nvs_enable=false` + `WIFI_STORAGE_RAM`、`wifi_init` 无 `ESP_ERROR_CHECK`）、`WIFI_RECONNECT_DRILL` / `WIFI_CMD_DRILL` / `WIFI_NVS_FAIL_DRILL`（默认 0，验收后必须关闭）开关 |
 | `main/main.c`（2340 行） | P1-4a/P1-4b 接线、`APP_HEALTH_DRILL`、P0-1 的 `APP_TWDT_STARVE_DRILL`、P0-2 的按键翻页与 WS2812 时序 |
 | `main/gui.h` / `gui.c` | P1-4b：`GUI_HEALTH_*` 位定义 + `gui_status_t.sensor_health` + 状态栏 `!` / 页面③短码（健康时零宽度） |
 | `main/WS2812_led.c` | P0-2：`LED_STRIP_MEMORY_BLOCK_WORDS` 1024→**0**（真实缺陷修复）+ 去掉 `ESP_ERROR_CHECK` 改降级返回 |
@@ -1909,6 +1953,9 @@ app bin 1 601 696 B → **1 601 712 B（+16 B）**；已编译 + 烧录 + 回归
 WiFi 凭据来自编译期常量（`main/password.h`）**不依赖 NVS** ⇒ "不擦"只让本次开机 NVS 不可用
 （`gyro_tempcal` 已有 `nvs_open` 失败容错，退化成"无历史模型"继续跑）；
 而"擦"会让几千次上电才攒出的一份标定**永久丢失**。已改为**不擦** + 记 E 级说明日志。
+2026-12-30 二次收口：NVS 初始化**任何**非 `ESP_OK` 结果都走同一降级（不擦 + `cfg.nvs_enable=false` +
+`WIFI_STORAGE_RAM`），`wifi_init()` 不再使用 `ESP_ERROR_CHECK`，初始化失败清理资源并返回错误由
+`wifi_task` 进入无网络降级。
 
 #### 🔴 回归复盘：我自己引入的回归（已修，沉淀为陷阱 95）
 

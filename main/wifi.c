@@ -8,6 +8,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
@@ -49,10 +50,12 @@ static esp_event_handler_instance_t ip_instance;
    结果是"其实已经拿到 IP 却进入退避、重复连接"。
 
    现在的规则：
-     · 事件回调只做一件事 —— 把事件塞进 s_msg_queue（xQueueSend 超时 0）；
+     · 事件回调只做一件事 —— 把事件塞进独立的事件队列 s_evt_queue
+       （xQueueSend 超时 0，满则置溢出标记由所有者重同步）；
      · 只有 wifi_task（通过 wifi_reconnect_tick）拥有并修改状态机变量；
      · wifi_disconnect()/wifi_reconnect() 变成投递给所有者的命令消息
-       （所有者任务自己调用时直接执行）；非所有者任务等待回执信号量；
+       （独立命令队列 s_cmd_queue，共用一个 1s 总预算；所有者任务自己调用
+       时直接执行）；非所有者按 req_id 从回执队列取结果；
      · 外部只读接口读 s_pub 快照（s_mux 临界区保护，写入只发生在所有者任务
        调 wifi_publish() 时），不会读到"半次状态转换"。
    ══════════════════════════════════════════════════════════════════════════ */
@@ -79,10 +82,17 @@ typedef struct {
   esp_err_t result;
 } wifi_cmd_reply_t;
 
-#define WIFI_MSG_QUEUE_LEN 16
-/* 回执队列与消息队列等长：最坏情况下 16 条命令同时在途（调用者已超时释放锁、
- * 所有者一次性排空消息队列并逐条回执），队列短于消息队列就可能丢回执。 */
-#define WIFI_REPLY_QUEUE_LEN WIFI_MSG_QUEUE_LEN
+/* 事件队列与命令队列分离（2026-12-30 审计 P3-1）：驱动事件（STA_START /
+ * DISCONNECTED / GOT_IP）独占 s_evt_queue，命令独占 s_cmd_queue，命令积压
+ * 不会挤掉驱动事件。事件队列满时置 s_evt_overflow，由所有者 tick 按驱动
+ * 真实状态重同步（wifi_resync_from_driver）。 */
+#define WIFI_EVT_QUEUE_LEN 16
+#define WIFI_CMD_QUEUE_LEN 16
+/* 回执队列与命令队列等长：最坏情况下 16 条命令同时在途（调用者已超时释放锁、
+ * 所有者一次性排空命令队列并逐条回执），队列短于命令队列就可能丢回执。 */
+#define WIFI_REPLY_QUEUE_LEN WIFI_CMD_QUEUE_LEN
+/* 命令接口总预算（2026-12-30 审计 P2-1）：锁等待 + 入队 + 回执等待合计。 */
+#define WIFI_CMD_TIMEOUT_MS 1000u
 
 #if WIFI_CMD_DRILL == 1
 /* ── 跨任务命令回执压测（仅 WIFI_CMD_DRILL==1 时编译，见 wifi.h）── */
@@ -102,12 +112,17 @@ typedef struct {
   uint32_t replies_sent;   /* 所有者成功入回执队列的条数 */
   uint32_t replies_lost;   /* 回执队列满/未建导致丢失条数 */
   uint32_t slow_injected;  /* 所有者延迟注入次数 */
+  uint32_t resync_events;  /* 事件队列溢出/丢事件触发重同步次数 */
+  uint32_t resync_online;  /* 重同步判定链路在线并恢复 CONNECTED 次数 */
+  uint32_t resync_offline; /* 重同步判定链路断开并进入重连/离线次数 */
 } wifi_cmd_diag_t;
 
 static wifi_cmd_diag_t s_diag;
 static portMUX_TYPE s_diag_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int s_drill_slow_left;  /* 还剩几条命令需要注入所有者延迟 */
 static volatile uint32_t s_drill_workers_done;
+static volatile int s_drill_drop_evt;   /* 压测：待丢弃的驱动事件条数 */
+static volatile bool s_drill_stop;      /* 压测：通知 worker 退出循环 */
 
 #define WIFI_DIAG_INC(field)                                                   \
   do {                                                                         \
@@ -131,11 +146,14 @@ static wifi_cmd_diag_t wifi_diag_snapshot(void) {
 static void wifi_cmd_drill_task(void *arg);
 #endif
 
-static QueueHandle_t s_msg_queue;      /* 事件回调与状态所有者之间的唯一通道 */
+static QueueHandle_t s_evt_queue;      /* 驱动事件队列（回调 → 所有者） */
+static QueueHandle_t s_cmd_queue;      /* 跨任务命令队列（非所有者 → 所有者） */
 static QueueHandle_t s_reply_queue;    /* 命令执行回执队列（req_id + result） */
 static TaskHandle_t s_owner_task;      /* 状态所有者（首次调用 tick 的任务） */
 static SemaphoreHandle_t s_cmd_lock;   /* 串行化跨任务命令调用者 */
 static uint32_t s_cmd_seq;             /* 命令请求编号发号（s_cmd_lock 内递增） */
+static esp_netif_t *s_sta_netif;       /* 重同步查询 IP 用；wifi_init 创建 */
+static volatile bool s_evt_overflow;   /* 事件队列溢出/丢事件标记（s_mux 保护） */
 
 /* s_pub 的临界区：所有者写（wifi_publish）、任意任务读（getter）。 */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -404,14 +422,32 @@ static esp_err_t wifi_do_connect(void) {
 
 /* ── 事件/命令入口：事件回调只投递，不碰状态机变量 ── */
 
-static void wifi_msg_post(const wifi_msg_t *msg) {
-  if (s_msg_queue == NULL) {
+static void wifi_evt_post(const wifi_msg_t *msg) {
+  if (s_evt_queue == NULL) {
     return;
   }
+#if WIFI_CMD_DRILL == 1
+  if (s_drill_drop_evt > 0) {
+    /* 压测注入：模拟事件队列满载丢弃这条事件（置同一溢出标记） */
+    s_drill_drop_evt--;
+    portENTER_CRITICAL(&s_mux);
+    s_evt_overflow = true;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGW(TAG, "【CMD压测】模拟事件队列满：丢弃事件 kind=%u",
+             (unsigned)msg->kind);
+    return;
+  }
+#endif
   /* 事件回调运行在 esp_event 默认事件循环任务（非 ISR），允许 xQueueSend；
-     超时给 0：回调里绝不能阻塞等待状态机，否则会把整个事件循环拖住。 */
-  if (xQueueSend(s_msg_queue, msg, 0) != pdTRUE) {
-    ESP_LOGE(TAG, "事件队列已满，丢弃消息 kind=%u", (unsigned)msg->kind);
+     超时给 0：回调里绝不能阻塞等待状态机，否则会把整个事件循环拖住。
+     事件队列与命令队列分离 ⇒ 命令积压不会挤掉驱动事件（审计 P3-1）。 */
+  if (xQueueSend(s_evt_queue, msg, 0) != pdTRUE) {
+    /* 溢出不能只打日志：置标记，由所有者 tick 按驱动真实状态重同步 */
+    portENTER_CRITICAL(&s_mux);
+    s_evt_overflow = true;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGE(TAG, "事件队列已满，丢弃事件 kind=%u（已置重同步标记）",
+             (unsigned)msg->kind);
   }
 }
 
@@ -434,7 +470,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
   } else {
     return;
   }
-  wifi_msg_post(&msg);
+  wifi_evt_post(&msg);
 }
 
 /* ── 状态所有者内部：执行命令（只允许所有者任务调用） ── */
@@ -477,6 +513,70 @@ static esp_err_t wifi_owner_cmd(wifi_msg_kind_t kind) {
   return ESP_ERR_INVALID_ARG;
 }
 
+/* ── 状态所有者内部：应用 GOT_IP / DISCONNECTED 语义（事件与重同步共用） ── */
+
+static void wifi_on_got_ip(uint32_t ip_addr) {
+  const esp_ip4_addr_t ip = {.addr = ip_addr};
+  snprintf(s_ip_string, sizeof(s_ip_string), IPSTR, IP2STR(&ip));
+  ESP_LOGI(TAG, "已连接，IP: %s（本次共发起 %u 次连接）", s_ip_string,
+           (unsigned)s_retry_total);
+
+  s_connected = true;
+  /* 成功 ⇒ 退避完全归零。
+     这一条是指数退避能长期工作的关键：否则每次短暂抖动都会把退避
+     推到上限，链路恢复后还要白等 30s 才重连。 */
+  s_fail_streak = 0;
+  s_retry_total = 0;
+  s_deadline_us = 0;
+  wifi_set_state(WIFI_STATE_CONNECTED);
+  s_connect_gen++; /* 连接代次 +1：外部据此判断"刚重新连上" */
+  xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+}
+
+static void wifi_on_disconnected(int reason, bool synthetic) {
+  if (!synthetic) {
+    s_last_reason = reason;
+    ESP_LOGW(TAG, "已断开：reason=%d（当时状态 %s）", reason,
+             wifi_state_name(s_state));
+  } else {
+    ESP_LOGW(TAG, "事件丢失重同步：判定链路已断（原状态 %s）",
+             wifi_state_name(s_state));
+  }
+
+  /* 【本批埋点】断开事件入错误档案 —— 长跑里最高频、也最该有据可查的
+     网络事件（本机实测 reason=201 NO_AP_FOUND 6 次、4
+     DISASSOC_DUE_TO_INACTIVITY 1 次）。
+
+     🔴 降频是必需的，不是优化：本事件按退避节奏（500 ms→30 s）发生，
+     若整夜连不上，8 h 可累计近千条 ≈160 KB，足以把 16 KB 环冲刷若干轮，
+     那等于"档案被自己的噪声清空"。
+     两个条件取并集，各自对应一种有价值的语义：
+       · reason **发生变化** ⇒ "故障性质变了"（比"又发生一次"信息量大得多）
+       · 每 64 次里程碑     ⇒ "同一种故障持续存在"的持续性证据
+     两者合起来把 8 h 最坏情况压到 ~20 条，远低于环的 109 条额度。
+     长程总量不必占环额度：RTC 黑匣子与引导结论行已经承担。 */
+  s_errlog_net_seen++;
+  if (reason != s_errlog_last_reason || (s_errlog_net_seen % 64u) == 0u) {
+    s_errlog_last_reason = reason;
+    errlog_add('W', TAG, "已断开第 %u 次：reason=%d（当时状态 %s）",
+               (unsigned)s_errlog_net_seen, reason, wifi_state_name(s_state));
+  }
+
+  s_connected = false;
+  /* 断开后旧 IP 已无意义：清空避免上层读到已失效地址 */
+  s_ip_string[0] = '\0';
+  xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+
+  if (!s_auto_reconnect) {
+    /* 用户 wifi_disconnect() 主动断开：不再拉起 */
+    s_deadline_us = 0;
+    wifi_set_state(WIFI_STATE_IDLE);
+    ESP_LOGI(TAG, "自动重连已关闭（主动断开），保持离线");
+    return;
+  }
+  wifi_schedule_retry();
+}
+
 /* ── 状态所有者内部：处理一条已入队的消息 ── */
 
 static void wifi_handle_msg(const wifi_msg_t *msg) {
@@ -488,70 +588,13 @@ static void wifi_handle_msg(const wifi_msg_t *msg) {
     wifi_do_connect(); /* 成功则置 CONNECTING，失败则置 BACKOFF */
     break;
 
-  case WIFI_MSG_STA_DISCONNECTED: {
-    const int reason = (int)msg->reason;
-    s_last_reason = reason;
-    ESP_LOGW(TAG, "已断开：reason=%d（当时状态 %s）", reason,
-             wifi_state_name(s_state));
-
-    /* 【本批埋点】断开事件入错误档案 —— 长跑里最高频、也最该有据可查的
-       网络事件（本机实测 reason=201 NO_AP_FOUND 6 次、4
-       DISASSOC_DUE_TO_INACTIVITY 1 次）。
-
-       🔴 降频是必需的，不是优化：本事件按退避节奏（500 ms→30 s）发生，
-       若整夜连不上，8 h 可累计近千条 ≈160 KB，足以把 16 KB 环冲刷若干轮，
-       那等于"档案被自己的噪声清空"。
-       两个条件取并集，各自对应一种有价值的语义：
-         · reason **发生变化** ⇒ "故障性质变了"（比"又发生一次"信息量大得多）
-         · 每 64 次里程碑     ⇒ "同一种故障持续存在"的持续性证据
-       两者合起来把 8 h 最坏情况压到 ~20 条，远低于环的 109 条额度。
-       长程总量不必占环额度：RTC 黑匣子与引导结论行已经承担。 */
-    s_errlog_net_seen++;
-    if (reason != s_errlog_last_reason || (s_errlog_net_seen % 64u) == 0u) {
-      s_errlog_last_reason = reason;
-      errlog_add('W', TAG, "已断开第 %u 次：reason=%d（当时状态 %s）",
-                 (unsigned)s_errlog_net_seen, reason, wifi_state_name(s_state));
-    }
-
-    s_connected = false;
-    /* 断开后旧 IP 已无意义。原实现保留旧值，上层若读它就会拿到一个
-       连不上的地址（本工程当前只有引导日志会读，故此处改动无行为影响，
-       但把"无效地址"留在缓存里是隐患）。 */
-    s_ip_string[0] = '\0';
-
-    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-
-    if (!s_auto_reconnect) {
-      /* 用户 wifi_disconnect() 主动断开：不再拉起 */
-      s_deadline_us = 0;
-      wifi_set_state(WIFI_STATE_IDLE);
-      ESP_LOGI(TAG, "自动重连已关闭（主动断开），保持离线");
-      break;
-    }
-    wifi_schedule_retry();
+  case WIFI_MSG_STA_DISCONNECTED:
+    wifi_on_disconnected((int)msg->reason, false);
     break;
-  }
 
-  case WIFI_MSG_GOT_IP: {
-    const esp_ip4_addr_t ip = {.addr = msg->ip};
-    snprintf(s_ip_string, sizeof(s_ip_string), IPSTR, IP2STR(&ip));
-    ESP_LOGI(TAG, "已连接，IP: %s（本次共发起 %u 次连接）", s_ip_string,
-             (unsigned)s_retry_total);
-
-    s_connected = true;
-
-    /* 成功 ⇒ 退避完全归零。
-       这一条是指数退避能长期工作的关键：否则每次短暂抖动都会把退避
-       推到上限，链路恢复后还要白等 30s 才重连。 */
-    s_fail_streak = 0;
-    s_retry_total = 0;
-    s_deadline_us = 0;
-    wifi_set_state(WIFI_STATE_CONNECTED);
-    s_connect_gen++; /* 连接代次 +1：外部据此判断"刚重新连上" */
-
-    xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+  case WIFI_MSG_GOT_IP:
+    wifi_on_got_ip(msg->ip);
     break;
-  }
 
   case WIFI_MSG_CMD_DISCONNECT:
   case WIFI_MSG_CMD_RECONNECT: {
@@ -584,80 +627,177 @@ static void wifi_handle_msg(const wifi_msg_t *msg) {
   }
 }
 
+/** 事件队列溢出/丢事件后的状态重同步（仅所有者 tick 调用，2026-12-30 审计 P3-1）。
+ *  以驱动真实链路状态 + netif 实际 IP 为准，修正可能因丢事件而失真的
+ *  s_connected / s_state / s_ip_string，并确保断线时重新进入退避重连。 */
+static void wifi_resync_from_driver(void) {
+  wifi_ap_record_t ap = {0};
+  const bool link_up = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+
+  bool has_ip = false;
+  uint32_t ip_addr = 0;
+  if (link_up && s_sta_netif != NULL) {
+    esp_netif_ip_info_t ip_info = {0};
+    if (esp_netif_get_ip_info(s_sta_netif, &ip_info) == ESP_OK &&
+        ip_info.ip.addr != 0) {
+      has_ip = true;
+      ip_addr = ip_info.ip.addr;
+    }
+  }
+
+  if (link_up && has_ip) {
+    if (!s_connected || s_state != WIFI_STATE_CONNECTED) {
+      WIFI_DIAG_INC(resync_online);
+      ESP_LOGW(TAG, "事件丢失重同步：链路在线且有 IP，恢复 CONNECTED");
+      wifi_on_got_ip(ip_addr);
+    }
+    return;
+  }
+
+  /* 链路已断，或自称已连接但 netif 无 IP：按断开处理，走标准退避重连 */
+  if (s_connected || s_state == WIFI_STATE_CONNECTED) {
+    WIFI_DIAG_INC(resync_offline);
+    wifi_on_disconnected(0, true);
+  }
+}
+
+static void wifi_sync_cleanup(void) {
+  if (s_wifi_event_group != NULL) {
+    vEventGroupDelete(s_wifi_event_group);
+    s_wifi_event_group = NULL;
+  }
+  if (s_evt_queue != NULL) {
+    vQueueDelete(s_evt_queue);
+    s_evt_queue = NULL;
+  }
+  if (s_cmd_queue != NULL) {
+    vQueueDelete(s_cmd_queue);
+    s_cmd_queue = NULL;
+  }
+  if (s_reply_queue != NULL) {
+    vQueueDelete(s_reply_queue);
+    s_reply_queue = NULL;
+  }
+  if (s_cmd_lock != NULL) {
+    vSemaphoreDelete(s_cmd_lock);
+    s_cmd_lock = NULL;
+  }
+}
+
 esp_err_t wifi_init(const char *ssid, const char *password,
                     const char *hostname) {
-  esp_err_t ret = nvs_flash_init();
+#if WIFI_NVS_FAIL_DRILL == 1
+  /* 演练：只替换返回值模拟 NVS 初始化失败，不触碰 NVS 分区内容 */
+  const esp_err_t ret = ESP_ERR_NVS_NO_FREE_PAGES;
+  ESP_LOGW(TAG, "【NVS 演练】模拟 nvs_flash_init 返回 %s", esp_err_to_name(ret));
+#elif WIFI_NVS_FAIL_DRILL == 2
+  const esp_err_t ret = ESP_FAIL;
+  ESP_LOGW(TAG, "【NVS 演练】模拟 nvs_flash_init 返回 %s", esp_err_to_name(ret));
+#else
+  const esp_err_t ret = nvs_flash_init();
+#endif
+  const bool nvs_ready = (ret == ESP_OK);
 
-  if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-      ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-    /* 🔴 此处**刻意不调 nvs_flash_erase()**。
-       nvs_flash_erase() 是**分区级**擦除，会连同本工程 NVS 里 `gyrocal`
+  if (!nvs_ready) {
+    /* 🔴 任何 NVS 初始化错误都**刻意不调 nvs_flash_erase()**。
+       nvs_flash_erase() 是分区级擦除，会连同本工程 NVS 里 `gyrocal`
        命名空间（components/gyro_tempcal 的陀螺温漂标定模型）一起抹掉 ——
        那份模型是现场实测攒出来的，代码里没有备份、擦掉无法恢复。
-       代价不对称：WiFi 凭据来自编译期常量（main/password.h），**不依赖 NVS**
-       ⇒ "不擦"的代价只是本次开机 NVS 不可用（gyro_tempcal 已有 nvs_open
-       失败容错，会退化成"无历史模型"继续跑）；而"擦"的代价是几千次上电
-       才攒出来的一份标定。触发条件（无空闲页 / 版本不匹配）罕见，后果不等价。 */
-    ESP_LOGE(TAG, "NVS 初始化失败(%s)：本工程不擦 NVS 分区（会丢 gyrocal 标定），"
-                  "本次运行 NVS 不可用",
+       WiFi 凭据来自编译期常量（main/password.h）且本模块显式使用
+       WIFI_STORAGE_RAM，不依赖 NVS ⇒ NVS 不可用时：
+         · WiFi 初始化参数 cfg.nvs_enable 置 false（驱动不访问 NVS）；
+         · 配置存 RAM（WIFI_STORAGE_RAM），不写 Flash；
+         · gyro_tempcal 已有 nvs_open 失败容错，退化为无历史模型继续跑。
+       （2026-12-30 审计 P2-2：原实现只对两种错误打日志、其它错误静默，
+         且仍用默认 nvs_enable=1 / FLASH 存储，NVS 坏时会撞上后续
+         ESP_ERROR_CHECK 重启。现在对所有非 ESP_OK 统一进入降级。） */
+    ESP_LOGE(TAG,
+             "NVS 初始化失败(%s)：不擦除 NVS 分区（会丢 gyrocal 标定），"
+             "本次运行 NVS 不可用；WiFi 改用 RAM 存储（nvs_enable=false）",
              esp_err_to_name(ret));
-    /* 【本批埋点】NVS 不可用是**会持续影响整段运行**的状态（陀螺温漂标定
-       退化为无历史模型），值得留档。本分支只在首次初始化时进入一次
-       （触发条件：无空闲页 / 版本不匹配），天然无高频问题，不需要降频。 */
-    errlog_add('E', TAG, "NVS 初始化失败(%s)：本次运行 NVS 不可用",
+    errlog_add('E', TAG,
+               "NVS 初始化失败(%s)：本次 NVS 不可用，WiFi 降级为 RAM 存储",
                esp_err_to_name(ret));
   }
 
   s_wifi_event_group = xEventGroupCreate();
-  s_msg_queue = xQueueCreate(WIFI_MSG_QUEUE_LEN, sizeof(wifi_msg_t));
+  s_evt_queue = xQueueCreate(WIFI_EVT_QUEUE_LEN, sizeof(wifi_msg_t));
+  s_cmd_queue = xQueueCreate(WIFI_CMD_QUEUE_LEN, sizeof(wifi_msg_t));
   s_reply_queue = xQueueCreate(WIFI_REPLY_QUEUE_LEN, sizeof(wifi_cmd_reply_t));
   s_cmd_lock = xSemaphoreCreateMutex();
-  if (s_wifi_event_group == NULL || s_msg_queue == NULL ||
-      s_reply_queue == NULL || s_cmd_lock == NULL) {
+  if (s_wifi_event_group == NULL || s_evt_queue == NULL ||
+      s_cmd_queue == NULL || s_reply_queue == NULL || s_cmd_lock == NULL) {
     /* 部分创建成功也要全部回收，避免返回后句柄泄漏（2026-12-30 审计 P2-3） */
-    if (s_wifi_event_group != NULL) {
-      vEventGroupDelete(s_wifi_event_group);
-      s_wifi_event_group = NULL;
-    }
-    if (s_msg_queue != NULL) {
-      vQueueDelete(s_msg_queue);
-      s_msg_queue = NULL;
-    }
-    if (s_reply_queue != NULL) {
-      vQueueDelete(s_reply_queue);
-      s_reply_queue = NULL;
-    }
-    if (s_cmd_lock != NULL) {
-      vSemaphoreDelete(s_cmd_lock);
-      s_cmd_lock = NULL;
-    }
+    wifi_sync_cleanup();
     ESP_LOGE(TAG, "WiFi 同步对象创建失败(内存不足)：进入无网络降级");
     errlog_add('E', TAG, "WiFi 同步对象创建失败(内存不足)");
     return ESP_ERR_NO_MEM;
   }
   wifi_publish();
 
-  ESP_ERROR_CHECK(esp_netif_init());
-
-  ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-  esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
-
+  /* 以下初始化不再用 ESP_ERROR_CHECK（2026-12-30 审计 P2-2）：
+     任一步失败都清理已建资源并返回错误，由 wifi_task 进入"无网络降级"，
+     而不是 abort 重启整个系统。 */
+  esp_err_t err = esp_netif_init();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_netif_init 失败(%s)", esp_err_to_name(err));
+    goto fail_sync;
+  }
+  err = esp_event_loop_create_default();
+  if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    ESP_LOGE(TAG, "esp_event_loop_create_default 失败(%s)",
+             esp_err_to_name(err));
+    goto fail_sync;
+  }
+  /* ⚠️ IDF 官方说明：esp_netif_create_default_wifi_sta() 内部用 assert 检查
+     错误（失败会 abort），此处判 NULL 仅作防御，无法拦截其内部 abort。 */
+  s_sta_netif = esp_netif_create_default_wifi_sta();
+  if (s_sta_netif == NULL) {
+    err = ESP_FAIL;
+    ESP_LOGE(TAG, "创建默认 WiFi STA netif 失败");
+    goto fail_sync;
+  }
   if (hostname != NULL) {
-    ESP_ERROR_CHECK(esp_netif_set_hostname(sta_netif, hostname));
-
-    ESP_LOGI(TAG, "Hostname: %s", hostname);
+    err = esp_netif_set_hostname(s_sta_netif, hostname);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "Hostname 设置失败(%s)，继续使用默认值",
+               esp_err_to_name(err));
+    } else {
+      ESP_LOGI(TAG, "Hostname: %s", hostname);
+    }
   }
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+  if (!nvs_ready) {
+    cfg.nvs_enable = false; /* NVS 不可用：禁止 WiFi 驱动访问 NVS */
+  }
+  err = esp_wifi_init(&cfg);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_init 失败(%s)", esp_err_to_name(err));
+    goto fail_netif;
+  }
+  /* 凭据来自编译期常量，不需要（也不应依赖）持久化 WiFi 配置：
+     显式使用 RAM 存储（IDF 默认 WIFI_STORAGE_FLASH 会访问 NVS）。 */
+  err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_set_storage(RAM) 失败(%s)", esp_err_to_name(err));
+    goto fail_wifi;
+  }
 
-  ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(
-      WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, &wifi_instance));
-
-  ESP_ERROR_CHECK(esp_event_handler_instance_register(
-      IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, &ip_instance));
+  wifi_instance = NULL;
+  ip_instance = NULL;
+  err = esp_event_handler_instance_register(
+      WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, &wifi_instance);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "注册 WIFI_EVENT 处理器失败(%s)", esp_err_to_name(err));
+    goto fail_wifi;
+  }
+  err = esp_event_handler_instance_register(
+      IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, &ip_instance);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "注册 IP_EVENT 处理器失败(%s)", esp_err_to_name(err));
+    goto fail_handlers;
+  }
 
   wifi_config_t wifi_config = {0};
 
@@ -666,11 +806,21 @@ esp_err_t wifi_init(const char *ssid, const char *password,
   strncpy((char *)wifi_config.sta.password, password,
           sizeof(wifi_config.sta.password));
 
-  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-
-  ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-
-  ESP_ERROR_CHECK(esp_wifi_start());
+  err = esp_wifi_set_mode(WIFI_MODE_STA);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_set_mode 失败(%s)", esp_err_to_name(err));
+    goto fail_handlers;
+  }
+  err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_set_config 失败(%s)", esp_err_to_name(err));
+    goto fail_handlers;
+  }
+  err = esp_wifi_start();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_wifi_start 失败(%s)", esp_err_to_name(err));
+    goto fail_handlers;
+  }
 
 #if WIFI_CMD_DRILL == 1
   if (xTaskCreatePinnedToCore(wifi_cmd_drill_task, "wifi_cmd_drill", 4096, NULL,
@@ -679,6 +829,30 @@ esp_err_t wifi_init(const char *ssid, const char *password,
   }
 #endif
   return ESP_OK;
+
+fail_handlers:
+  if (ip_instance != NULL) {
+    (void)esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                ip_instance);
+    ip_instance = NULL;
+  }
+  if (wifi_instance != NULL) {
+    (void)esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                wifi_instance);
+    wifi_instance = NULL;
+  }
+fail_wifi:
+  (void)esp_wifi_deinit();
+fail_netif:
+  if (s_sta_netif != NULL) {
+    esp_netif_destroy_default_wifi(s_sta_netif);
+    s_sta_netif = NULL;
+  }
+fail_sync:
+  wifi_sync_cleanup();
+  ESP_LOGE(TAG, "WiFi 初始化失败(%s)：进入无网络降级", esp_err_to_name(err));
+  errlog_add('E', TAG, "WiFi 初始化失败(%s)：无网络降级", esp_err_to_name(err));
+  return err;
 }
 
 void wifi_wait_connected(void) { wifi_wait_connected_timeout(0); }
@@ -719,25 +893,39 @@ bool wifi_get_ip_str(char *out, size_t cap) {
   return true;
 }
 
-/** 把命令投递给状态所有者。
- *  · 所有者任务自己调用 ⇒ 直接执行并返回真实结果（无死锁风险）；
- *  · 其它任务调用 ⇒ 取命令锁、分配唯一 req_id、入队并等待回执（≤1s）。
- *    只接受 req_id 匹配的回执；等待中收到的旧回执（此前超时命令的迟到
- *    回执）直接丢弃。⇒ 不会串单。
+/** 把命令投递给状态所有者（2026-12-30 审计 P2-1 修正后的契约）。
+ *  · 所有者任务自己调用 ⇒ 直接执行并返回真实结果（submitted=true）；
+ *  · 其它任务调用 ⇒ 从进入函数起共用**一个 1s 总预算**：取命令锁 → 丢弃
+ *    旧回执 → 分配唯一 req_id → 入命令队列 → 等待匹配回执。锁等待与回执
+ *    等待共用同一截止时刻，整个 API 最坏阻塞 ≤1s（不再是 1s+1s）。
+ *    只接受 req_id 匹配的回执；等待中收到的旧回执直接丢弃 ⇒ 不会串单。
  *
- *  ⚠️ 超时语义：ESP_ERR_TIMEOUT **只表示调用者 1s 内没等到自己那条命令的
- *  回执**，不表示命令被取消 —— 消息仍在队列里，所有者下次处理到时仍会执行。
- *  调用者若超时重试，必须把命令当作"可能已生效/稍后生效"的幂等操作对待。 */
-static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
-  if (s_msg_queue == NULL || s_reply_queue == NULL || s_cmd_lock == NULL) {
+ *  返回值 / submitted（可为 NULL）：
+ *    ESP_OK                    已经执行且成功，submitted=true
+ *    ESP_ERR_TIMEOUT           **已入队**但总预算内未收到本人回执：submitted=true，
+ *                              结果未知；命令仍在队列中，稍后仍会执行
+ *    WIFI_ERR_CMD_NOT_SUBMITTED 锁等待耗尽预算 / 命令队列满：submitted=false，
+ *                              命令未提交，无任何副作用
+ *    ESP_ERR_INVALID_STATE     未初始化/已降级：submitted=false
+ *    其它 esp_err              已执行且驱动返回该错误：submitted=true，结果已知 */
+static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind, bool *submitted) {
+  if (submitted != NULL) {
+    *submitted = false;
+  }
+  if (s_cmd_queue == NULL || s_reply_queue == NULL || s_cmd_lock == NULL) {
     return ESP_ERR_INVALID_STATE;
   }
   if (s_owner_task != NULL && xTaskGetCurrentTaskHandle() == s_owner_task) {
+    if (submitted != NULL) {
+      *submitted = true; /* 本任务同步执行，无队列环节 */
+    }
     return wifi_owner_cmd(kind);
   }
-  if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+  const TickType_t deadline =
+      xTaskGetTickCount() + pdMS_TO_TICKS(WIFI_CMD_TIMEOUT_MS);
+  if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(WIFI_CMD_TIMEOUT_MS)) != pdTRUE) {
     WIFI_DIAG_INC(lock_timeouts);
-    return ESP_ERR_TIMEOUT;
+    return WIFI_ERR_CMD_NOT_SUBMITTED;
   }
   /* 丢弃调用者超时后遗留的旧回执：此刻只有本任务会收命令回执（持锁） */
   wifi_cmd_reply_t stale;
@@ -749,12 +937,14 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
                           .reason = 0,
                           .ip = 0,
                           .req_id = req_id};
-  esp_err_t out = ESP_ERR_TIMEOUT;
-  bool got_reply = false;
-  if (xQueueSend(s_msg_queue, &msg, 0) == pdTRUE) {
+  esp_err_t out = WIFI_ERR_CMD_NOT_SUBMITTED;
+  if (xQueueSend(s_cmd_queue, &msg, 0) == pdTRUE) {
     WIFI_DIAG_INC(enqueued);
-    /* 等自己 req_id 的回执；总等待上限 1000ms */
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+    if (submitted != NULL) {
+      *submitted = true;
+    }
+    /* 等自己 req_id 的回执；与取锁共用同一个 deadline（总预算 ≤1s） */
+    bool got_reply = false;
     for (;;) {
       const TickType_t now = xTaskGetTickCount();
       const int32_t left = (int32_t)(deadline - now);
@@ -772,40 +962,47 @@ static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
         break;
       }
       WIFI_DIAG_INC(stale_skipped);
-      /* 上一轮超时命令的迟到回执：丢弃，继续等自己那条 */
+      /* 上一轮超时命令的迟到回执：req_id 不匹配，丢弃继续等自己那条 */
     }
     if (!got_reply) {
       WIFI_DIAG_INC(reply_timeouts);
-      ESP_LOGW(TAG, "等待状态所有者处理命令超时（kind=%u req=%u；命令仍会执行）",
+      out = ESP_ERR_TIMEOUT; /* 已入队但结果未知；命令稍后仍会执行 */
+      ESP_LOGW(TAG,
+               "等待状态所有者处理命令超时（kind=%u req=%u；已入队，命令仍会执行）",
                (unsigned)kind, (unsigned)req_id);
     }
   } else {
     WIFI_DIAG_INC(send_fails);
-    ESP_LOGE(TAG, "命令队列已满（kind=%u req=%u）", (unsigned)kind,
+    ESP_LOGE(TAG, "命令队列已满（kind=%u req=%u），命令未提交", (unsigned)kind,
              (unsigned)req_id);
   }
   xSemaphoreGive(s_cmd_lock);
   return out;
 }
 
-esp_err_t wifi_disconnect(void) {
+esp_err_t wifi_disconnect_ex(bool *submitted) {
   /* 主动断开（并关闭自动重连）—— 投递给状态所有者执行 */
-  return wifi_post_cmd(WIFI_MSG_CMD_DISCONNECT);
+  return wifi_post_cmd(WIFI_MSG_CMD_DISCONNECT, submitted);
 }
 
-esp_err_t wifi_reconnect(void) {
+esp_err_t wifi_disconnect(void) { return wifi_disconnect_ex(NULL); }
+
+esp_err_t wifi_reconnect_ex(bool *submitted) {
   /* 恢复自动重连（按当前状态分派：IDLE/BACKOFF 立刻发起，CONNECTING 不重复，
      CONNECTED 先断开走重连事件流程）—— 投递给状态所有者执行 */
-  return wifi_post_cmd(WIFI_MSG_CMD_RECONNECT);
+  return wifi_post_cmd(WIFI_MSG_CMD_RECONNECT, submitted);
 }
+
+esp_err_t wifi_reconnect(void) { return wifi_reconnect_ex(NULL); }
 
 /**
  * ── 状态机时钟 / 事件处理（单所有者） ──
  * 由 wifi_task 的 100ms（引导期）/ 500ms（稳态）循环驱动，见 wifi.h 的说明。
  * **首次调用者即状态所有者**；此后只有它（同一任务）可以调用本函数。
  *
- * 每次进入先排空消息队列（事件回调投递的 STA_START / DISCONNECTED / GOT_IP
- * 以及 wifi_disconnect()/wifi_reconnect() 的命令），再评估两个待决条件：
+ * 每次进入先排空事件队列（STA_START / DISCONNECTED / GOT_IP），再排空命令
+ * 队列（wifi_disconnect()/wifi_reconnect()）；若事件队列曾溢出/丢事件，按
+ * 驱动真实链路状态与 netif IP 重同步。随后评估两个待决条件：
  *   · BACKOFF 到点  ⇒ 发起连接
  *   · CONNECTING 超时 ⇒ 连接看门狗判失败（驱动层既没回 GOT_IP 也没回
  *     DISCONNECTED 的少数场景；不兜底则状态机永远停在 CONNECTING，
@@ -820,10 +1017,25 @@ void wifi_reconnect_tick(void) {
     return;
   }
 
-  /* 1) 排空队列：所有事件/命令都在这里、由所有者统一处理 */
+  /* 1) 排空队列：事件优先（驱动事实），命令随后；二者为独立队列
+        （2026-12-30 审计 P3-1：命令积压不会挤掉驱动事件） */
   wifi_msg_t msg;
-  while (s_msg_queue != NULL && xQueueReceive(s_msg_queue, &msg, 0) == pdTRUE) {
+  while (s_evt_queue != NULL && xQueueReceive(s_evt_queue, &msg, 0) == pdTRUE) {
     wifi_handle_msg(&msg);
+  }
+  while (s_cmd_queue != NULL && xQueueReceive(s_cmd_queue, &msg, 0) == pdTRUE) {
+    wifi_handle_msg(&msg);
+  }
+
+  /* 1b) 事件队列曾溢出/丢事件 ⇒ 按驱动真实链路 + netif IP 重同步状态 */
+  bool overflow = false;
+  portENTER_CRITICAL(&s_mux);
+  overflow = s_evt_overflow;
+  s_evt_overflow = false;
+  portEXIT_CRITICAL(&s_mux);
+  if (overflow) {
+    WIFI_DIAG_INC(resync_events);
+    wifi_resync_from_driver();
   }
 
   /* 2) 定时条件。主动断开态（!auto_reconnect）不触发重连，但仍要排空上面的
@@ -869,19 +1081,39 @@ void wifi_reconnect_tick(void) {
    跨任务命令回执压测（仅 WIFI_CMD_DRILL==1 编译；说明见 wifi.h）
    本任务与 worker 都**不是**状态所有者（所有者是 wifi_task），所有调用都
    走 wifi_post_cmd() 的入队→req_id 回执匹配路径。
+   2026-12-30 审计 P3-2：worker 统计结构放文件作用域静态存储（不随压测
+   任务栈销毁而悬空）；完成计数读写都在 s_diag_mux 临界区内；等待超时先置
+   停标志并等 worker 退出，再继续；压测任务退出时不留下仍指向其栈的指针。
    ══════════════════════════════════════════════════════════════════════════ */
 
 typedef struct {
   int idx;
   uint32_t ok;
   uint32_t timeout;
+  uint32_t not_submitted;
   uint32_t other;
+  uint32_t max_ms;
   uint32_t stack_hwm;
 } wifi_cmd_drill_worker_t;
+
+static wifi_cmd_drill_worker_t s_drill_workers[WIFI_CMD_DRILL_WORKERS];
 
 static uint32_t drill_elapsed_ms(int64_t t0) {
   const int64_t d = (esp_timer_get_time() - t0) / 1000;
   return (d <= 0) ? 0u : (uint32_t)d;
+}
+
+static uint32_t drill_workers_done_get(void) {
+  portENTER_CRITICAL(&s_diag_mux);
+  const uint32_t v = s_drill_workers_done;
+  portEXIT_CRITICAL(&s_diag_mux);
+  return v;
+}
+
+static void drill_workers_done_inc(void) {
+  portENTER_CRITICAL(&s_diag_mux);
+  s_drill_workers_done++;
+  portEXIT_CRITICAL(&s_diag_mux);
 }
 
 static bool drill_wait_connected(uint32_t timeout_ms) {
@@ -897,26 +1129,33 @@ static bool drill_wait_connected(uint32_t timeout_ms) {
 
 static void wifi_cmd_drill_worker(void *arg) {
   wifi_cmd_drill_worker_t *w = (wifi_cmd_drill_worker_t *)arg;
-  for (uint32_t i = 0; i < WIFI_CMD_DRILL_ITERS; ++i) {
+  for (uint32_t i = 0; i < WIFI_CMD_DRILL_ITERS && !s_drill_stop; ++i) {
     /* 小抖动：让两个 worker 的调用错开/重叠，制造锁竞争 */
     if ((i % 3u) == 0u) {
       vTaskDelay(pdMS_TO_TICKS(1u + (uint32_t)((w->idx * 7 + (int)i) % 19)));
     }
-    const esp_err_t err = wifi_disconnect();
-    if (err == ESP_OK) {
+    bool sub = false;
+    const int64_t t0 = esp_timer_get_time();
+    const esp_err_t err = wifi_disconnect_ex(&sub);
+    const uint32_t ms = drill_elapsed_ms(t0);
+    if (ms > w->max_ms) {
+      w->max_ms = ms;
+    }
+    if (err == ESP_OK && sub) {
       w->ok++;
-    } else if (err == ESP_ERR_TIMEOUT) {
+    } else if (err == ESP_ERR_TIMEOUT && sub) {
       w->timeout++;
+    } else if (err == WIFI_ERR_CMD_NOT_SUBMITTED && !sub) {
+      w->not_submitted++;
     } else {
       w->other++;
-      ESP_LOGE(TAG, "【CMD压测】worker%d iter=%u disconnect 返回 %s (%d)",
-               w->idx, (unsigned)i, esp_err_to_name(err), (int)err);
+      ESP_LOGE(TAG,
+               "【CMD压测】worker%d iter=%u disconnect 异常 err=%s(%d) sub=%d",
+               w->idx, (unsigned)i, esp_err_to_name(err), (int)err, (int)sub);
     }
   }
   w->stack_hwm = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
-  portENTER_CRITICAL(&s_diag_mux);
-  s_drill_workers_done++;
-  portEXIT_CRITICAL(&s_diag_mux);
+  drill_workers_done_inc();
   vTaskDelete(NULL);
 }
 
@@ -932,10 +1171,11 @@ static void wifi_cmd_drill_task(void *arg) {
            wifi_state_name(wifi_get_state()));
   bool pass = true;
 
-  /* ── 阶段 1a：强制超时 + 入队前 drain 丢弃迟到回执 ── */
+  /* ── 阶段 1a：强制超时（总预算 1s）+ 入队前 drain 丢弃迟到回执 ── */
   s_drill_slow_left = 1;
+  bool sub1 = false, sub2 = false;
   int64_t t0 = esp_timer_get_time();
-  const esp_err_t e1 = wifi_disconnect();
+  const esp_err_t e1 = wifi_disconnect_ex(&sub1);
   const uint32_t ms1 = drill_elapsed_ms(t0);
   uint32_t waited = 0;
   while (wifi_diag_snapshot().replies_sent < 1u && waited < 5000u) {
@@ -943,95 +1183,152 @@ static void wifi_cmd_drill_task(void *arg) {
     waited += 50u;
   }
   t0 = esp_timer_get_time();
-  const esp_err_t e2 = wifi_reconnect();
+  const esp_err_t e2 = wifi_reconnect_ex(&sub2);
   const uint32_t ms2 = drill_elapsed_ms(t0);
   wifi_cmd_diag_t d = wifi_diag_snapshot();
   ESP_LOGI(TAG,
-           "【CMD压测】阶段1a disconnect=%s(%ums) reconnect=%s(%ums) drained=%u sent=%u",
-           esp_err_to_name(e1), (unsigned)ms1, esp_err_to_name(e2),
-           (unsigned)ms2, (unsigned)d.stale_drained, (unsigned)d.replies_sent);
-  if (e1 != ESP_ERR_TIMEOUT || d.stale_drained < 1u || e2 != ESP_OK) {
+           "【CMD压测】阶段1a disconnect=%s(sub=%d,%ums) reconnect=%s(sub=%d,%ums) drained=%u sent=%u",
+           esp_err_to_name(e1), (int)sub1, (unsigned)ms1, esp_err_to_name(e2),
+           (int)sub2, (unsigned)ms2, (unsigned)d.stale_drained,
+           (unsigned)d.replies_sent);
+  if (e1 != ESP_ERR_TIMEOUT || !sub1 || ms1 > 1100u || e2 != ESP_OK || !sub2 ||
+      d.stale_drained < 1u) {
     pass = false;
   }
 
   /* ── 阶段 1b：等待本人回执期间按 req_id 丢弃迟到回执（skip 分支）── */
   s_drill_slow_left = 1;
+  bool sub3 = false, sub4 = false;
   t0 = esp_timer_get_time();
-  const esp_err_t e3 = wifi_disconnect();
+  const esp_err_t e3 = wifi_disconnect_ex(&sub3);
   const uint32_t ms3 = drill_elapsed_ms(t0);
   t0 = esp_timer_get_time();
-  const esp_err_t e4 = wifi_disconnect();
+  const esp_err_t e4 = wifi_disconnect_ex(&sub4);
   const uint32_t ms4 = drill_elapsed_ms(t0);
   d = wifi_diag_snapshot();
   ESP_LOGI(TAG,
-           "【CMD压测】阶段1b disconnect=%s(%ums) disconnect2=%s(%ums) skipped=%u drained=%u",
-           esp_err_to_name(e3), (unsigned)ms3, esp_err_to_name(e4),
-           (unsigned)ms4, (unsigned)d.stale_skipped, (unsigned)d.stale_drained);
-  if (e3 != ESP_ERR_TIMEOUT || d.stale_skipped < 1u || e4 != ESP_OK) {
+           "【CMD压测】阶段1b disconnect=%s(sub=%d,%ums) disconnect2=%s(sub=%d,%ums) skipped=%u drained=%u",
+           esp_err_to_name(e3), (int)sub3, (unsigned)ms3, esp_err_to_name(e4),
+           (int)sub4, (unsigned)ms4, (unsigned)d.stale_skipped,
+           (unsigned)d.stale_drained);
+  if (e3 != ESP_ERR_TIMEOUT || !sub3 || ms3 > 1100u || e4 != ESP_OK || !sub4 ||
+      d.stale_skipped < 1u) {
     pass = false;
   }
 
   /* ── 阶段 2：2 个并发任务各 60 次跨任务 disconnect（锁竞争 + 回执匹配）── */
-  wifi_cmd_drill_worker_t workers[WIFI_CMD_DRILL_WORKERS];
-  memset(workers, 0, sizeof(workers));
+  memset(s_drill_workers, 0, sizeof(s_drill_workers));
+  s_drill_stop = false;
+  portENTER_CRITICAL(&s_diag_mux);
   s_drill_workers_done = 0;
+  portEXIT_CRITICAL(&s_diag_mux);
   int created = 0;
   for (int i = 0; i < WIFI_CMD_DRILL_WORKERS; ++i) {
-    workers[i].idx = i;
+    s_drill_workers[i].idx = i;
     if (xTaskCreatePinnedToCore(wifi_cmd_drill_worker, "wifi_cmd_w", 3072,
-                                &workers[i], 3, NULL, 0) != pdPASS) {
+                                &s_drill_workers[i], 3, NULL, 0) != pdPASS) {
       ESP_LOGE(TAG, "【CMD压测】worker%d 创建失败", i);
       pass = false;
     } else {
       created++;
     }
   }
-  if (created > 0) {
-    const int64_t wt0 = esp_timer_get_time();
-    while ((int)s_drill_workers_done < created &&
-           drill_elapsed_ms(wt0) < 180000u) {
-      vTaskDelay(pdMS_TO_TICKS(100));
+  const int64_t wt0 = esp_timer_get_time();
+  const uint32_t wait_limit_ms = 180000u + (uint32_t)created * 1000u;
+  while (created > 0 && drill_workers_done_get() < (uint32_t)created &&
+         drill_elapsed_ms(wt0) < wait_limit_ms) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (created > 0 && drill_workers_done_get() < (uint32_t)created) {
+    ESP_LOGE(TAG, "【CMD压测】等待 worker 超时（done=%u/%d），通知停止并等待退出",
+             (unsigned)drill_workers_done_get(), created);
+    s_drill_stop = true;
+    const int64_t gt0 = esp_timer_get_time();
+    while (drill_workers_done_get() < (uint32_t)created &&
+           drill_elapsed_ms(gt0) < 5000u) {
+      vTaskDelay(pdMS_TO_TICKS(50));
     }
-    if ((int)s_drill_workers_done < created) {
-      ESP_LOGE(TAG, "【CMD压测】等待 worker 结束超时（done=%u/%d）",
-               (unsigned)s_drill_workers_done, created);
-      pass = false;
+    if (drill_workers_done_get() < (uint32_t)created) {
+      ESP_LOGE(TAG, "【CMD压测】worker 未在 5s 内退出（done=%u/%d）；统计为静态存储，任务退出不影响其内存安全",
+               (unsigned)drill_workers_done_get(), created);
+      created = 0; /* 不再读取可能仍在更新的计数 */
+    }
+    pass = false;
+  }
+  uint32_t w_ok = 0, w_to = 0, w_ns = 0, w_other = 0, w_max_ms = 0;
+  for (int i = 0; i < created; ++i) {
+    w_ok += s_drill_workers[i].ok;
+    w_to += s_drill_workers[i].timeout;
+    w_ns += s_drill_workers[i].not_submitted;
+    w_other += s_drill_workers[i].other;
+    if (s_drill_workers[i].max_ms > w_max_ms) {
+      w_max_ms = s_drill_workers[i].max_ms;
     }
   }
-  uint32_t w_ok = 0, w_to = 0, w_other = 0;
-  for (int i = 0; i < WIFI_CMD_DRILL_WORKERS; ++i) {
-    w_ok += workers[i].ok;
-    w_to += workers[i].timeout;
-    w_other += workers[i].other;
-  }
+  const uint32_t completed = w_ok + w_to + w_ns + w_other;
+  const uint32_t expected = (uint32_t)(WIFI_CMD_DRILL_ITERS * created);
   ESP_LOGI(TAG,
-           "【CMD压测】阶段2 并发 disconnect %d×%u：ok=%u timeout=%u other=%u "
-           "worker_hwm=[%u,%u]",
+           "【CMD压测】阶段2 并发 disconnect %d×%u：ok=%u reply_timeout=%u not_submitted=%u other=%u total=%u/%u max_call_ms=%u worker_hwm=[%u,%u]",
            WIFI_CMD_DRILL_WORKERS, (unsigned)WIFI_CMD_DRILL_ITERS,
-           (unsigned)w_ok, (unsigned)w_to, (unsigned)w_other,
-           (unsigned)workers[0].stack_hwm, (unsigned)workers[1].stack_hwm);
-  if (w_other != 0u ||
-      (w_ok + w_to) !=
-          (uint32_t)(WIFI_CMD_DRILL_ITERS * created)) {
+           (unsigned)w_ok, (unsigned)w_to, (unsigned)w_ns, (unsigned)w_other,
+           (unsigned)completed, (unsigned)expected, (unsigned)w_max_ms,
+           (unsigned)s_drill_workers[0].stack_hwm,
+           (unsigned)s_drill_workers[1].stack_hwm);
+  if (w_other != 0u || completed != expected || w_max_ms > 1100u) {
     pass = false;
   }
 
   /* ── 阶段 3：3 轮跨任务 disconnect→reconnect，验证最终恢复连接与 IP ── */
   for (int c = 0; c < WIFI_CMD_DRILL_CYCLES; ++c) {
-    const esp_err_t ed = wifi_disconnect();
+    bool sd = false, sr = false;
+    const esp_err_t ed = wifi_disconnect_ex(&sd);
     vTaskDelay(pdMS_TO_TICKS(800)); /* 让所有者处理完 DISCONNECTED 事件、驱动停稳 */
-    const esp_err_t er = wifi_reconnect();
+    const esp_err_t er = wifi_reconnect_ex(&sr);
     const bool got = drill_wait_connected(15000);
     char ip[16] = {0};
     const bool has_ip = wifi_get_ip_str(ip, sizeof(ip));
     ESP_LOGI(TAG,
-             "【CMD压测】阶段3 轮%d disconnect=%s reconnect=%s connected=%d ip=%s",
-             c + 1, esp_err_to_name(ed), esp_err_to_name(er), (int)got,
-             has_ip ? ip : "-");
-    if (ed != ESP_OK || er != ESP_OK || !got || !has_ip) {
+             "【CMD压测】阶段3 轮%d disconnect=%s(sub=%d) reconnect=%s(sub=%d) connected=%d ip=%s",
+             c + 1, esp_err_to_name(ed), (int)sd, esp_err_to_name(er), (int)sr,
+             (int)got, has_ip ? ip : "-");
+    if (ed != ESP_OK || !sd || er != ESP_OK || !sr || !got || !has_ip) {
       pass = false;
     }
     vTaskDelay(pdMS_TO_TICKS(300));
+  }
+
+  /* ── 阶段 4：模拟事件队列满丢弃 DISCONNECTED 事件 ⇒ 溢出重同步恢复 ── */
+  if (!drill_wait_connected(15000)) {
+    ESP_LOGE(TAG, "【CMD压测】阶段4 前置未连接");
+    pass = false;
+  } else {
+    const uint32_t gen_before = wifi_get_connect_generation();
+    const wifi_cmd_diag_t d0 = wifi_diag_snapshot();
+    s_drill_drop_evt = 1; /* 下一条驱动事件（DISCONNECTED）丢弃并置溢出标记 */
+    const esp_err_t edrop = esp_wifi_disconnect();
+    bool recovered = false;
+    for (int i = 0; i < 200; ++i) { /* 最长 20s */
+      const wifi_cmd_diag_t dn = wifi_diag_snapshot();
+      if (dn.resync_events > d0.resync_events &&
+          dn.resync_offline > d0.resync_offline &&
+          wifi_get_connect_generation() != gen_before &&
+          wifi_is_connected()) {
+        recovered = true;
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    d = wifi_diag_snapshot();
+    ESP_LOGI(TAG,
+             "【CMD压测】阶段4 丢DISCONNECTED事件：esp_wifi_disconnect=%s recovered=%d resync_events=%u resync_offline=%u resync_online=%u drop_evt_left=%d",
+             esp_err_to_name(edrop), (int)recovered,
+             (unsigned)(d.resync_events - d0.resync_events),
+             (unsigned)(d.resync_offline - d0.resync_offline),
+             (unsigned)(d.resync_online - d0.resync_online),
+             (int)s_drill_drop_evt);
+    if (edrop != ESP_OK || !recovered) {
+      pass = false;
+    }
   }
 
   /* ── 收尾：计数不变量核对（此时所有命令均已被所有者处理并回执）── */
@@ -1040,24 +1337,33 @@ static void wifi_cmd_drill_task(void *arg) {
   const uint32_t reply_q_left =
       (s_reply_queue != NULL) ? (uint32_t)uxQueueMessagesWaiting(s_reply_queue)
                               : 0u;
+  const uint32_t cmd_q_left =
+      (s_cmd_queue != NULL) ? (uint32_t)uxQueueMessagesWaiting(s_cmd_queue)
+                            : 0u;
   const uint32_t consumed = d.matched + d.stale_drained + d.stale_skipped;
   if (d.replies_lost != 0u || d.send_fails != 0u ||
       d.enqueued != d.replies_sent ||
       d.replies_sent != consumed + reply_q_left || reply_q_left != 0u ||
+      cmd_q_left != 0u || d.lock_timeouts != w_ns ||
       d.slow_injected != 2u || d.reply_timeouts < 2u ||
       d.stale_drained < 1u || d.stale_skipped < 1u || d.matched == 0u) {
     pass = false;
   }
   ESP_LOGI(TAG,
            "WIFI_CMD_DRILL RESULT %s | enqueued=%u sent=%u lost=%u matched=%u "
-           "reply_timeout=%u lock_timeout=%u stale_drained=%u stale_skipped=%u "
-           "send_fail=%u slow_injected=%u reply_q_left=%u drill_hwm=%u",
+           "reply_timeout=%u lock_timeout=%u worker_not_submitted=%u stale_drained=%u "
+           "stale_skipped=%u send_fail=%u slow_injected=%u reply_q_left=%u "
+           "cmd_q_left=%u resync_events=%u resync_offline=%u resync_online=%u "
+           "drill_hwm=%u",
            pass ? "PASS" : "FAIL", (unsigned)d.enqueued,
            (unsigned)d.replies_sent, (unsigned)d.replies_lost,
            (unsigned)d.matched, (unsigned)d.reply_timeouts,
-           (unsigned)d.lock_timeouts, (unsigned)d.stale_drained,
-           (unsigned)d.stale_skipped, (unsigned)d.send_fails,
-           (unsigned)d.slow_injected, (unsigned)reply_q_left,
+           (unsigned)d.lock_timeouts, (unsigned)w_ns,
+           (unsigned)d.stale_drained, (unsigned)d.stale_skipped,
+           (unsigned)d.send_fails, (unsigned)d.slow_injected,
+           (unsigned)reply_q_left, (unsigned)cmd_q_left,
+           (unsigned)d.resync_events, (unsigned)d.resync_offline,
+           (unsigned)d.resync_online,
            (unsigned)uxTaskGetStackHighWaterMark(NULL));
   vTaskDelete(NULL);
 }

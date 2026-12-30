@@ -55,6 +55,28 @@ extern "C" {
    1 = 打开。验收后必须改回 0、重编并烧录，确认最终固件不含压测路径。 */
 #define WIFI_CMD_DRILL 0
 
+/* ══════════════════════════════════════════════════════════════════════════
+   NVS 不可用降级演练开关（故障注入，默认 0 = 关闭；正式固件必须为 0）
+   ══════════════════════════════════════════════════════════════════════════
+   1 = wifi_init() 不调用真实 nvs_flash_init()，直接按 ESP_ERR_NVS_NO_FREE_PAGES
+       走"不擦 NVS"降级分支（验证：不擦分区 / cfg.nvs_enable=false /
+       WIFI_STORAGE_RAM / WiFi 仍能连接）；
+   2 = 按通用错误 ESP_FAIL 走同一降级分支。
+   仅替换返回值，不触碰 NVS 分区内容（不会丢 gyrocal 标定）。 */
+#define WIFI_NVS_FAIL_DRILL 0
+
+/* ── 命令接口错误码（2026-12-30 审计 P2-1）──
+ * 命令接口（wifi_disconnect()/wifi_reconnect() 及其 *_ex() 版本）返回语义：
+ *   ESP_OK                    已提交并执行成功（submitted=true）
+ *   ESP_ERR_TIMEOUT           **已入队**但 1s 总预算内未收到回执：结果未知，
+ *                             命令稍后仍会执行（submitted=true；幂等重试）
+ *   WIFI_ERR_CMD_NOT_SUBMITTED 未提交（锁等待耗尽 1s 预算 / 命令队列满），
+ *                             无副作用（submitted=false）
+ *   ESP_ERR_INVALID_STATE     模块未初始化/已降级，未提交（submitted=false）
+ *   其它 esp_err              已执行且驱动返回该错误，结果已知（submitted=true）
+ * 自定义码 0x8F01 不在 ESP-IDF 标准 esp_err_t 段内。 */
+#define WIFI_ERR_CMD_NOT_SUBMITTED 0x8F01
+
 /**
  * @brief 初始化 WiFi（STA模式）
  *
@@ -63,7 +85,10 @@ extern "C" {
  * @param hostname 设备网络主机名（DHCP 客户端列表中显示的名称）。
  *                 传 NULL 则使用 CONFIG_LWIP_LOCAL_HOSTNAME（默认 "espressif"）。
  *                 最长 32 字节。
- * @return ESP_OK 成功，否则失败
+ * @return ESP_OK 成功；失败返回 esp_err_t（不 abort，由调用方决定降级）。
+ *         NVS 初始化任何失败都不会擦除 NVS 分区：WiFi 改用
+ *         cfg.nvs_enable=false + WIFI_STORAGE_RAM，仍尝试连接；
+ *         其它初始化步骤失败会清理已建资源并返回错误。
  */
 esp_err_t wifi_init(const char *ssid,
                             const char *password,
@@ -102,12 +127,22 @@ bool wifi_get_ip_str(char *out, size_t cap);
  *
  * 并发模型（2026-12-30）：命令投递给状态所有者（wifi_task）执行。
  * 所有者任务自己调用 ⇒ 直接执行并返回真实结果；其它任务调用 ⇒ 入队等待
- * 带 request_id 的回执（最多 1s）。
- * ⚠️ 返回 ESP_ERR_TIMEOUT 只表示"1s 内未等到本条命令的回执"，**不代表命令
- *    被取消**：消息仍在队列中，所有者下次 tick 仍会执行它。重试时请把命令
- *    当作"可能已生效/稍后生效"的幂等操作对待。
+ * 带 request_id 的回执。**从函数入口起共用 1s 总预算**（锁等待 + 回执等待
+ * 合计 ≤1s，不再是 1s+1s）。
+ * 返回值语义见文件头 `WIFI_ERR_CMD_NOT_SUBMITTED` 注释：
+ *   · ESP_ERR_TIMEOUT（submitted=true）：命令**已入队**但 1s 内未等到回执，
+ *     结果未知、命令稍后仍会执行 → 重试按幂等操作对待；
+ *   · WIFI_ERR_CMD_NOT_SUBMITTED / ESP_ERR_INVALID_STATE（submitted=false）：
+ *     命令未提交，无任何副作用。
  */
 esp_err_t wifi_disconnect(void);
+
+/**
+ * @brief 同 wifi_disconnect()，并可取回命令是否已提交。
+ * @param[out] submitted 可传 NULL。true=已提交（已入队或所有者本任务已同步
+ *             执行/执行中）；false=未提交（无副作用）。
+ */
+esp_err_t wifi_disconnect_ex(bool *submitted);
 
 /**
  * @brief 主动重新连接（**并恢复自动重连**）
@@ -116,9 +151,15 @@ esp_err_t wifi_disconnect(void);
  *   · IDLE / BACKOFF ：恢复自动重连、清零退避，立刻发起一次连接；
  *   · CONNECTING     ：已在连接中，不重复调用 esp_wifi_connect()，返回 ESP_OK；
  *   · CONNECTED      ：先 esp_wifi_disconnect()，由断开事件走标准重连流程。
- * 执行路径同 wifi_disconnect()（投递给状态所有者，带 request_id 回执）。
+ * 执行路径同 wifi_disconnect()（投递给状态所有者，带 request_id 回执，
+ * 总预算 1s；返回值语义见 WIFI_ERR_CMD_NOT_SUBMITTED 注释）。
  */
 esp_err_t wifi_reconnect(void);
+
+/**
+ * @brief 同 wifi_reconnect()，并可取回命令是否已提交（submitted 可为 NULL）。
+ */
+esp_err_t wifi_reconnect_ex(bool *submitted);
 
 /**
  * @brief 获取RSSI
@@ -162,10 +203,11 @@ typedef enum {
  * 因此"状态机时钟停了"这件事必然被 L1 看门狗抓住，无需再加一层心跳。
  *
  * 并发模型（2026-12-30 起）：**首次调用本函数的任务成为唯一状态所有者**。
- * esp_event 回调只把事件（STA_START / DISCONNECTED / GOT_IP）投入消息队列，
- * 不直接修改任何状态机变量；本函数每次进入先排空队列、再由所有者评估
- * 退避/看门狗条件。⇒ 必须由同一个任务周期调用（本工程为 wifi_task），
- * 其它任务调用会被忽略并记警告。
+ * esp_event 回调只把事件（STA_START / DISCONNECTED / GOT_IP）投入独立的
+ * 事件队列（s_evt_queue），不直接修改任何状态机变量；跨任务命令走独立的
+ * 命令队列。本函数每次进入先排空事件队列、再排空命令队列；若事件队列曾
+ * 溢出/丢事件，按驱动真实链路状态与 netif IP 做一次重同步。⇒ 必须由同一
+ * 个任务周期调用（本工程为 wifi_task），其它任务调用会被忽略并记警告。
  *
  * 开销：若干标量比较 + 一次 `esp_timer_get_time()` + 队列非阻塞接收，无锁无堆。
  */
