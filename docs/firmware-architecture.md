@@ -1,6 +1,6 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.22**（2026-12-30：**Wi-Fi 冻结前尾项收口** —— 默认 STA netif 改低层 API 逐步判错（消除 `esp_netif_create_default_wifi_sta()` 内部 abort 例外）；`wifi_wait_connected_timeout()` 空句柄保护；回执队列 16→17（1 正在执行 + 16 排队）；事件重同步补 `CONNECTING` 丢事件宽限期处理；压测新增真实满队列（`xQueueSend` 失败路径）与 `CONNECTING` 丢事件阶段；共用工具链文档 TARGET 旧描述同步）｜ 上一版 v1.21（2026-12-30：命令 API 1 s 预算/`submitted` 契约、NVS 不可用 RAM 降级、事件/命令队列分离+溢出重同步）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.23**（2026-12-30：**Wi-Fi 冻结前最后收尾** —— STA netif 挂接失败分支补 `esp_wifi_clear_default_wifi_driver_and_handlers()` 回滚 IDF 内部登记；`CONNECTING` 重同步宽限期 2 s→10 s（实测正常关联 1.7~2.4 s、一次握手失败尝试约 6.5 s 后重试）；重同步补 `STA_START` 丢失（`IDLE`+自动重连）补发连接与压测阶段 4d）｜ 上一版 v1.22（默认 netif 低层创建、等待 API 判空、回执队列 17、真实满队列/4c 测试）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 > **文档增补（2026-09-25）**：新增 **§十 UI 设计理念与配色规范（用户声明）** —— 无特别要求时一律走「绿光 CRT / LED 单色终端」风格（线条色 + 字色统一亮绿）。**本次无固件改动。**
@@ -9,6 +9,28 @@
 > 分支 `master`）；两边 md 文档**允许互读借鉴**。
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。下文 v1.20 及更早的摘要均为历史记录；当前实现以正文标注「2026-12-30」/「现行」的段落为准。
+
+> **v1.23 变更摘要（2026-12-30 · 第五次审计 P2/P3 收尾）**
+> · **netif attach 失败回滚闭环**：IDF 的 `esp_netif_attach_wifi()` 在真正挂接前就已把 netif
+>   写入内部静态数组 `s_wifi_netifs[WIFI_IF_STA]`；`esp_netif_attach_wifi_station()` 失败时
+>   现在先调用 `esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif)` 撤回内部登记/驱动/
+>   默认处理器（检查返回值并记告警），再 `esp_netif_destroy()`。该清理对 `driver==NULL` 安全
+>   （内部 `esp_wifi_destroy_if_driver(NULL)` 仅 `free(NULL)`）。`set_default_wifi_sta_handlers`
+>   失败分支同样检查清理返回值。
+> · **CONNECTING 宽限期 2 s→10 s**：阶段 3 实测（本板）：正常断开→重连拿 IP `connect_ms`
+>   为 1.7 s / 2.4 s 级；且实测到一次 4-way 握手失败尝试约 **6.5 s** 后才由驱动报
+>   `reason=15`，随后退避重试成功。2 s 会在事件丢失时误杀仍在进行的慢握手；改为
+>   `WIFI_CONNECT_RESYNC_GRACE_MS=10000`，仍远小于 45 s 看门狗。
+> · **STA_START 丢失恢复**：`wifi_resync_from_driver()` 新增分支——链路未建立且
+>   `s_state==IDLE && s_auto_reconnect` 时补发连接（清零计数后 `wifi_do_connect()`），
+>   新增诊断计数 `resync_restart`；用户主动断开后的 IDLE（`auto_reconnect=false`）不受影响。
+> · **压测**：阶段 4c 因宽限期 10 s 需放宽等待（实测 elapsed 23.7 s，含一次握手失败重试，仍
+>   < 45 s 看门狗）；新增阶段 4d 模拟 STA_START 丢失（owner 注入 IDLE+auto_reconnect+溢出标记）
+>   验证 `resync_restart=1` 恢复连接。板测 `WIFI_CMD_DRILL=1` PASS：
+>   `enqueued=104 sent=104 matched=95 reply_timeout=9 lock_timeout=29
+>   worker_not_submitted=29 stale_drained=1 stale_skipped=8 resync_events=4
+>   resync_offline=2 resync_restart=1`，4b `filled=1 overflow_flag=1 drained_resync=1
+>   usable_again=1`，4c `recovered=1`，4d `recovered=1`；无 Guru/WDT/断言。
 
 > **v1.22 变更摘要（2026-12-30 · 第四次审计 P2/P3 收尾）**
 > · **默认 STA netif 无 abort 创建**：`wifi_init()` 不再调用内部含 `assert()+ESP_ERROR_CHECK`

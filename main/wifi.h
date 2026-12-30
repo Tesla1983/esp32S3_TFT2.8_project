@@ -46,7 +46,11 @@ extern "C" {
               仍拿到自己的回执。
      阶段 2 ：2 个并发任务各 60 次跨任务 disconnect()（锁竞争 + 回执匹配）。
      阶段 3 ：3 轮跨任务 disconnect()→reconnect()，验证最终恢复 CONNECTED
-              且拿到 IP。
+              且拿到 IP（并输出每轮 connect_ms 作为正常关联耗时实测）。
+     阶段 4 ：模拟丢失 DISCONNECTED 事件（CONNECTED 下）验证溢出重同步；
+              4b：真正填满事件队列触发 xQueueSend 失败路径并验证队列恢复；
+              4c：CONNECTING 中丢 DISCONNECTED 事件验证 10s 宽限期后重连；
+              4d：模拟 STA_START 丢失（IDLE+自动重连）验证重同步补发连接。
      收尾   ：核对计数不变量 enqueued == replies_sent（replies_lost==0）、
               replies_sent == matched + stale_drained + stale_skipped
               （回执队列余量 0）。

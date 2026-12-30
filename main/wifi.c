@@ -117,6 +117,7 @@ typedef struct {
   uint32_t resync_events;  /* 事件队列溢出/丢事件触发重同步次数 */
   uint32_t resync_online;  /* 重同步判定链路在线并恢复 CONNECTED 次数 */
   uint32_t resync_offline; /* 重同步判定链路断开并进入重连/离线次数 */
+  uint32_t resync_restart; /* 重同步发现 IDLE+自动重连并补发连接次数 */
 } wifi_cmd_diag_t;
 
 static wifi_cmd_diag_t s_diag;
@@ -125,6 +126,7 @@ static volatile int s_drill_slow_left;  /* 还剩几条命令需要注入所有�
 static volatile uint32_t s_drill_workers_done;
 static volatile int s_drill_drop_evt;   /* 压测：待丢弃的驱动事件条数 */
 static volatile bool s_drill_stop;      /* 压测：通知 worker 退出循环 */
+static volatile bool s_drill_sim_lost_start; /* 压测：模拟 STA_START 丢失 */
 
 #define WIFI_DIAG_INC(field)                                                   \
   do {                                                                         \
@@ -234,8 +236,10 @@ static wifi_pub_state_t s_pub;
 #define WIFI_RETRY_CAP_MS 30000u        /* 退避上限（此后恒定 30s 一次） */
 #define WIFI_CONNECT_WATCHDOG_MS 45000u /* CONNECTING 停留上限 */
 /* 事件丢失后重同步对 CONNECTING 的宽限期：避免把正常的关联/DHCP 等待误判为
- * 连接失败；超过该时长仍未关联成功则按失败进退避重连（远快于 45s 看门狗）。 */
-#define WIFI_CONNECT_RESYNC_GRACE_MS 2000u
+ * 连接失败。取值 10s 依据：本板实测正常"断开→重连拿 IP"约 1.5~2.5s（阶段 3
+ * connect_ms 日志），弱信号/AP 刚启动/信道拥挤时可明显超过 2s；10s 留足余量，
+ * 同时仍远小于 45s 连接看门狗（2026-12-30 第五次审计 P3）。 */
+#define WIFI_CONNECT_RESYNC_GRACE_MS 10000u
 #define WIFI_RETRY_LOG_VERBOSE_N 5u     /* 前 N 次逐条打 */
 #define WIFI_RETRY_LOG_EVERY 10u        /* 之后每 N 次打一条 */
 
@@ -695,6 +699,19 @@ static void wifi_resync_from_driver(void) {
     s_resync_pending = false;
     WIFI_DIAG_INC(resync_offline);
     wifi_on_disconnected(0, true);
+    return;
+  }
+
+  if (s_state == WIFI_STATE_IDLE && s_auto_reconnect) {
+    /* STA_START 等启动事件丢失：状态停在 IDLE（auto_reconnect 仍为开）且驱动
+       未关联 ⇒ 补发首次连接（与 STA_START 处理器等价：清零计数后 do_connect）。
+       若是用户 wifi_disconnect() 后的 IDLE，s_auto_reconnect=false 不会进入此分支
+       （2026-12-30 第五次审计 P3）。 */
+    WIFI_DIAG_INC(resync_restart);
+    ESP_LOGW(TAG, "事件丢失重同步：IDLE 且自动重连开启，补发连接");
+    s_fail_streak = 0;
+    s_retry_total = 0;
+    wifi_do_connect();
   }
 }
 
@@ -803,6 +820,17 @@ esp_err_t wifi_init(const char *ssid, const char *password,
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "esp_netif_attach_wifi_station 失败(%s)",
              esp_err_to_name(err));
+    /* 🔴 IDF 的 esp_netif_attach_wifi() 在真正挂接前就已把 netif 写入内部静态
+       数组 s_wifi_netifs[WIFI_IF_STA]，之后 create_and_attach 仍可能失败。
+       必须先调官方清理接口撤回内部登记/驱动/默认处理器，再销毁 netif，
+       否则留下指向已释放内存的悬空登记（2026-12-30 第五次审计 P2）。
+       该接口对 driver==NULL 是安全的（内部仅 esp_wifi_destroy_if_driver(NULL)）。 */
+    const esp_err_t clr =
+        esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
+    if (clr != ESP_OK) {
+      ESP_LOGW(TAG, "attach 失败后清理内部登记返回(%s)，继续销毁 netif",
+               esp_err_to_name(clr));
+    }
     esp_netif_destroy(sta_netif);
     goto fail_sync;
   }
@@ -810,7 +838,12 @@ esp_err_t wifi_init(const char *ssid, const char *password,
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "esp_wifi_set_default_wifi_sta_handlers 失败(%s)",
              esp_err_to_name(err));
-    (void)esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
+    const esp_err_t clr =
+        esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
+    if (clr != ESP_OK) {
+      ESP_LOGW(TAG, "处理器注册失败后清理返回(%s)，继续销毁 netif",
+               esp_err_to_name(clr));
+    }
     esp_netif_destroy(sta_netif);
     goto fail_sync;
   }
@@ -1080,6 +1113,23 @@ void wifi_reconnect_tick(void) {
     return;
   }
 
+#if WIFI_CMD_DRILL == 1
+  if (s_drill_sim_lost_start) {
+    /* 压测注入（仅所有者执行）：模拟 STA_START 事件丢失——状态停在 IDLE、
+       自动重连仍开、溢出标记置位（真实丢事件路径的等价前置状态）。 */
+    s_drill_sim_lost_start = false;
+    s_auto_reconnect = true;
+    s_fail_streak = 0;
+    s_retry_total = 0;
+    s_deadline_us = 0;
+    wifi_set_state(WIFI_STATE_IDLE);
+    portENTER_CRITICAL(&s_mux);
+    s_evt_overflow = true;
+    portEXIT_CRITICAL(&s_mux);
+    ESP_LOGW(TAG, "【CMD压测】模拟 STA_START 丢失：置 IDLE + auto_reconnect + 溢出标记");
+  }
+#endif
+
   /* 1) 排空队列：事件优先（驱动事实），命令随后；二者为独立队列
         （2026-12-30 审计 P3-1：命令积压不会挤掉驱动事件） */
   wifi_msg_t msg;
@@ -1348,14 +1398,16 @@ static void wifi_cmd_drill_task(void *arg) {
     bool sd = false, sr = false;
     const esp_err_t ed = wifi_disconnect_ex(&sd);
     vTaskDelay(pdMS_TO_TICKS(800)); /* 让所有者处理完 DISCONNECTED 事件、驱动停稳 */
+    const int64_t tconn0 = esp_timer_get_time();
     const esp_err_t er = wifi_reconnect_ex(&sr);
     const bool got = drill_wait_connected(15000);
+    const uint32_t connect_ms = drill_elapsed_ms(tconn0);
     char ip[16] = {0};
     const bool has_ip = wifi_get_ip_str(ip, sizeof(ip));
     ESP_LOGI(TAG,
-             "【CMD压测】阶段3 轮%d disconnect=%s(sub=%d) reconnect=%s(sub=%d) connected=%d ip=%s",
+             "【CMD压测】阶段3 轮%d disconnect=%s(sub=%d) reconnect=%s(sub=%d) connected=%d ip=%s connect_ms=%u",
              c + 1, esp_err_to_name(ed), (int)sd, esp_err_to_name(er), (int)sr,
-             (int)got, has_ip ? ip : "-");
+             (int)got, has_ip ? ip : "-", (unsigned)connect_ms);
     if (ed != ESP_OK || !sd || er != ESP_OK || !sr || !got || !has_ip) {
       pass = false;
     }
@@ -1471,7 +1523,7 @@ static void wifi_cmd_drill_task(void *arg) {
     s_drill_drop_evt = 1; /* 丢弃接下来的 DISCONNECTED 事件 */
     const esp_err_t eabort = esp_wifi_disconnect(); /* 打断本次连接尝试 */
     bool recovered = false;
-    for (int i = 0; i < 120; ++i) { /* 最长 12s，远小于 45s 看门狗 */
+    for (int i = 0; i < 300; ++i) { /* 最长 30s：宽限期 10s + 退避 + 重连，仍远小于 45s 看门狗 */
       const wifi_cmd_diag_t dn = wifi_diag_snapshot();
       if (dn.resync_offline > dc0.resync_offline && wifi_is_connected() &&
           wifi_get_connect_generation() != gen_before) {
@@ -1491,6 +1543,38 @@ static void wifi_cmd_drill_task(void *arg) {
              (int)s_drill_drop_evt, wifi_state_name(wifi_get_state()));
     if (ed != ESP_OK || !sd || er != ESP_OK || !sr ||
         st_after != WIFI_STATE_CONNECTING || eabort != ESP_OK || !recovered) {
+      pass = false;
+    }
+  }
+
+  /* ── 阶段 4d：模拟 STA_START 丢失（IDLE+自动重连）→ 重同步补发连接 ── */
+  if (!drill_wait_connected(15000)) {
+    ESP_LOGE(TAG, "【CMD压测】阶段4d 前置未连接");
+    pass = false;
+  } else {
+    bool sd = false;
+    const esp_err_t ed = wifi_disconnect_ex(&sd); /* → IDLE, auto_reconnect=false */
+    vTaskDelay(pdMS_TO_TICKS(800));
+    const uint32_t gen_before = wifi_get_connect_generation();
+    const wifi_cmd_diag_t dd0 = wifi_diag_snapshot();
+    s_drill_sim_lost_start = true; /* 下一 tick 由所有者模拟 STA_START 丢失 */
+    bool recovered = false;
+    for (int i = 0; i < 150; ++i) { /* 最长 15s */
+      const wifi_cmd_diag_t dn = wifi_diag_snapshot();
+      if (dn.resync_restart > dd0.resync_restart && wifi_is_connected() &&
+          wifi_get_connect_generation() != gen_before) {
+        recovered = true;
+        break;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    d = wifi_diag_snapshot();
+    ESP_LOGI(TAG,
+             "【CMD压测】阶段4d STA_START丢失：disc=%s(%d) recovered=%d resync_restart=%u state=%s",
+             esp_err_to_name(ed), (int)sd, (int)recovered,
+             (unsigned)(d.resync_restart - dd0.resync_restart),
+             wifi_state_name(wifi_get_state()));
+    if (ed != ESP_OK || !sd || !recovered) {
       pass = false;
     }
   }
@@ -1518,7 +1602,7 @@ static void wifi_cmd_drill_task(void *arg) {
            "reply_timeout=%u lock_timeout=%u worker_not_submitted=%u stale_drained=%u "
            "stale_skipped=%u send_fail=%u slow_injected=%u reply_q_left=%u "
            "cmd_q_left=%u resync_events=%u resync_offline=%u resync_online=%u "
-           "drill_hwm=%u",
+           "resync_restart=%u drill_hwm=%u",
            pass ? "PASS" : "FAIL", (unsigned)d.enqueued,
            (unsigned)d.replies_sent, (unsigned)d.replies_lost,
            (unsigned)d.matched, (unsigned)d.reply_timeouts,
@@ -1527,7 +1611,7 @@ static void wifi_cmd_drill_task(void *arg) {
            (unsigned)d.send_fails, (unsigned)d.slow_injected,
            (unsigned)reply_q_left, (unsigned)cmd_q_left,
            (unsigned)d.resync_events, (unsigned)d.resync_offline,
-           (unsigned)d.resync_online,
+           (unsigned)d.resync_online, (unsigned)d.resync_restart,
            (unsigned)uxTaskGetStackHighWaterMark(NULL));
   vTaskDelete(NULL);
 }
