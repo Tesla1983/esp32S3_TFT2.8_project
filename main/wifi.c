@@ -833,7 +833,12 @@ esp_err_t wifi_init(const char *ssid, const char *password,
       if (derr != ESP_OK) {
         ESP_LOGE(TAG, "【NETIF 演练】准备阶段 attach 失败(%s)",
                  esp_err_to_name(derr));
-        esp_netif_destroy(dnetif);
+        /* 与正式失败分支一致：attach 失败也可能已写 IDF 内部登记/驱动句柄，
+           必须走统一回滚函数（不能直接 esp_netif_destroy 绕过清理）。 */
+        const esp_err_t clr = wifi_netif_rollback(dnetif);
+        ESP_LOGW(TAG, "【NETIF 演练】准备阶段失败回滚：clr=%s",
+                 esp_err_to_name(clr));
+        netif_drill_ok = false;
       } else {
         const esp_err_t clr = wifi_netif_rollback(dnetif);
         ESP_LOGW(TAG,
