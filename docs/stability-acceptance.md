@@ -76,8 +76,15 @@
 | GUI / IMU / Wi-Fi 并行长时 | 与长稳合并或 ≥2 h | FIFO 溢出、LVGL 锁等待、任务节拍、TWDT | ⏳ |
 
 **日志与身份留存规范**：每次测试保存完整串口日志（含 `app_init ELF file SHA256` 行）与测试耗时；
-结果写入本报告或在 `docs/` 新增记录；长稳建议使用 `tools/soak_check.py` 自动判据，串口采集脚本可参考
+结果写入本报告或在 `docs/` 新增记录；长稳使用 `tools/soak_check.py` 自动判据，串口采集脚本可参考
 `.workbuddy/tmp/soak_capture.py` / `.workbuddy/tmp/parse_soak.py`（本机采集产物，不入库）。
+
+**soak_check.py 判读约定（2026-12-30 第九次审计对齐）**：
+`--expect-sha`（固件身份前缀）为**严格验收模式必填项**——缺失即 FAIL，日志中未见 `ELF file SHA256`
+行同样 FAIL（中段起采的日志不具备身份可追溯性，只能用 `--legacy` 宽松模式做趋势参考，不得判 PASS）。
+diag 节奏、堆/栈趋势的基线均自「引导完成」后的首条 DIAG 起算（排除引导期低水位假象）；
+LORA 探针告警计入专项豁免清单，其余 W/E 级判 0；任务栈下限按任务设定
+（wifi/usb/app_main 1536 B、sensor 4096 B）。判据改动必须同步本报告与 `tools/soak_check.py` 头表。
 
 ## 6. 通过判据（建议，与既有基线一致）
 

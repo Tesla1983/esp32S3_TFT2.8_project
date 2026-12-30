@@ -16,10 +16,11 @@
 
 用法
 ====
-    python tools/soak_check.py                                  # 默认 .workbuddy/log_soak8h.txt
-    python tools/soak_check.py --log .workbuddy/log_xxx.txt
-    python tools/soak_check.py --expect-sha 710b9bb5a          # 校验固件身份前缀
-    python tools/soak_check.py --json                           # 机器可读输出
+    # 默认 = 严格验收模式（2026-12-30 起）：必须给 --expect-sha；diag/堆/栈/心跳
+    # 数据必须存在且达到最低采样数；栈余量/内部堆最大块/PSRAM 最大块按验收报告判据。
+    python tools/soak_check.py --log .workbuddy/log_xxx.txt --expect-sha b1d8bcfd
+    python tools/soak_check.py --log .workbuddy/log_xxx.txt --expect-sha b1d8bcfd --json
+    python tools/soak_check.py --log .workbuddy/log_xxx.txt --legacy   # 历史宽松模式
     python tools/soak_check.py --selftest                       # 自检：故障注入，证明它会报错
 
     # 注入短测（批量「积累 → 上报 → 排空」，方案见 docs/errlog-burst-drill.md）
@@ -57,13 +58,15 @@
 ==============
 | 判据                     | 阈值                                   | 依据 |
 |--------------------------|----------------------------------------|------|
-| 固件身份                 | `ELF file SHA256` 前缀 == --expect-sha | 长跑期间固件必须冻结，见 robustness §七·五 |
-| E 级日志                 | == 0                                   | robustness §P0-1 第 1 条 |
+| 固件身份                 | **严格模式必须提供** `--expect-sha` 且日志 ELF SHA 前缀匹配（缺失＝失败） | stability-acceptance §2/§6 |
+| E 级日志                 | 项目自身 TAG == 0（上游网络组件 E 需有恢复证据） | robustness §P0-1 第 1 条 |
 | 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0 | 同上第 2 条 |
-| diag 行最大间隔          | <= 3000 ms                             | 主循环存活判据；>3000 ms 视为中断 |
-| 全任务栈余量             | >= 512 B                               | robustness §P0-1 第 3 条 |
-| 内部堆「历史最低」       | 不单调下降（本次末值 >= 首值）         | 内存泄漏 / 碎片化判据 |
-| PSRAM 最大空闲块         | 不单调下降                             | 同上 |
+| diag 行                | 严格模式：采样 >= 2 且最大间隔 <= 3000 ms、末尾不得中断 > 3000 ms | stability-acceptance §6 |
+| 任务栈余量（按任务）     | wifi>=1536 / sensor>=4096 / usb>=1536 / app_main>=1536 B；未列名任务 >=512 B；缺失＝失败（严格） | stability-acceptance §6 |
+| 内部堆最大空闲块         | >= 31K(31744 B) 且不下降；历史最低最大块不低于 31744 B | stability-acceptance §6 |
+| 内部堆「历史最低」       | 严格模式不得继续下探（末值 < 首值即失败） | stability-acceptance §6 |
+| PSRAM 最大空闲块         | >= 7200K 且相对引导完成后基线不下降（排除启动期分配瞬态） | stability-acceptance §6 |
+| 堆/栈/心跳采样数         | 严格模式各 >= 2 且心跳含 hb_sensor_attitude 等字段、计数有增长 | stability-acceptance §6 |
 | errlog 覆盖计数          | == 0（无记录被覆盖冲掉）；注入短测下加 `--expect-overwritten` 反转 | errlog 环容量契约 |
 | MQTT 在飞                | <= 1                                   | 三道阻塞阀设计上界 |
 | errlog 排空（仅注入短测）| `待上报` 末值 == 0（需 `--expect-drain`）| 「积累 → 上报 → 排空」闭环 |
@@ -92,9 +95,26 @@ from dataclasses import dataclass, field
 # ── 默认路径（相对仓库根）─────────────────────────────────────────────────────
 DEFAULT_LOG = ".workbuddy/log_soak8h.txt"
 
-# ── 阈值（改这里就是改判据；每项与 docs/robustness-assessment.md 对应）────────
+# ── 阈值（改这里就是改判据；每项与 docs/stability-acceptance.md §6 对应）──────
 GAP_FAIL_MS = 3000          # diag 行间隔超过它即判"主循环中断"
-STACK_FLOOR_B = 512         # 全任务栈余量下限
+# 按任务栈余量下限（2026-12-30 验收报告 §6；原统一 512 B 已收紧）
+STACK_FLOORS_B = {
+    "wifi": 1536,
+    "sensor": 4096,
+    "usb": 1536,
+    "app_main": 1536,
+}
+STACK_FLOOR_DEFAULT_B = 512  # 未列名任务（如历史 mqtt 任务）的兜底下限
+STACK_FLOOR_B = STACK_FLOOR_DEFAULT_B  # 兼容旧引用；实际按任务取 STACK_FLOORS_B
+# 内存绝对下限 / 趋势（§6）
+INT_HEAP_BLOCK_FLOOR_K = 31          # 内部堆最大空闲块 >= 31K (31744 B)
+INT_HEAP_HIST_BLOCK_FLOOR_B = 31744  # 历史最低最大块 >= 31744 B
+PSRAM_LARGEST_FLOOR_K = 7200         # PSRAM 最大空闲块 >= 7200K（基线实测 7296K）
+# 严格验收模式的最低观测样本数
+MIN_DIAG_SAMPLES = 2
+MIN_HEAP_SAMPLES = 2
+MIN_STACK_SAMPLES = 2
+MIN_HB_SAMPLES = 2
 INFLIGHT_MAX = 1            # MQTT 在飞条数上界
 
 # ── 崩溃类关键词 ──────────────────────────────────────────────────────────────
@@ -209,6 +229,20 @@ class Report:
     errlog_drill_rows: int = 0           # 其中含 --exclude-mark 标记的（= 注入行条数）
     excluded_lines: int = 0              # 因 --exclude-mark 被剔除的行数
 
+    # ── 验收模式与观测/判据字段（2026-12-30 严格验收）──────────────────────────
+    strict: bool = True
+    boot_ts_ms: int = 0            # 日志里「引导完成」行的绝对时间戳（ms）
+    diag_last_ts_ms: int = 0
+    heap_rows_n: int = 0
+    heap_int_block_first_k: int = 0   # 内部堆当前最大空闲块（K，引导后基线首值）
+    heap_int_block_last_k: int = 0
+    heap_int_block_min_ever_first_b: int = 0
+    heap_int_block_min_ever_last_b: int = 0
+    heap_int_block_min_k: int = 0     # 引导后各样本当前最大块的最小值（K）
+    psram_largest_min_k: int = 0      # 引导后各样本 PSRAM 最大块的最小值（K）
+    stack_rows_n: int = 0
+    hb_rows_n: int = 0
+
     boot_done_ms: int = 0
     failures: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -227,9 +261,11 @@ def _kv_ints(s: str) -> dict[str, int]:
 def analyse(path: pathlib.Path, expect_sha: str | None,
             exclude_marks: list[str] | None = None,
             expect_overwritten: bool = False,
-            expect_drain: bool = False) -> Report:
+            expect_drain: bool = False,
+            strict: bool = True) -> Report:
     lines, nbytes, nuls = _read_lines(path)
-    r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls)
+    r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls,
+               strict=strict)
 
     # ── 0. 标记过滤（注入短测用；统计必须在过滤前做）──────────────────────────
     # 注入行**刻意**带 `DRILL` 标记，`--exclude-mark` 把它们从 E/W 计数与崩溃
@@ -245,19 +281,35 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         r.excluded_lines = len(lines) - len(kept)
         lines = kept
 
+    # 引导完成行：绝对时间戳（堆趋势基线排除启动期瞬态）与引导耗时显示
+    for l in lines:
+        if (m := re.search(r"\((\d+)\).*引导完成[:：]\s*(\d+)\s*ms", l)):
+            r.boot_ts_ms = int(m.group(1))
+            r.boot_done_ms = int(m.group(2))
+            break
+
     # ── 1. 固件身份 ───────────────────────────────────────────────────────────
     for l in lines:
         m = re.search(r"ELF file SHA256:\s*([0-9a-fA-F]+)", l)
         if m and not r.fw_sha:
             r.fw_sha = m.group(1)
     if not r.fw_sha:
-        r.notes.append("日志中未见 `ELF file SHA256`（采集起点晚于引导打印？）")
-    if expect_sha is not None:
-        r.fw_sha_ok = bool(r.fw_sha) and r.fw_sha.lower().startswith(expect_sha.lower().lstrip("0x"))
+        msg = "日志中未见 `ELF file SHA256`（采集起点晚于引导打印？）"
+        if strict:
+            r.failures.append("日志中未见 `ELF file SHA256`（严格验收要求可追溯固件身份）")
+        else:
+            r.notes.append(msg)
+    if expect_sha is not None and str(expect_sha).strip():
+        pfx = str(expect_sha).strip().lower()
+        pfx = pfx[2:] if pfx.startswith("0x") else pfx
+        r.fw_sha_ok = bool(r.fw_sha) and r.fw_sha.lower().startswith(pfx)
         if not r.fw_sha_ok:
             r.failures.append(
                 f"固件身份不符：日志 {r.fw_sha or '(未找到)'} vs 期望前缀 {expect_sha}"
             )
+    elif strict:
+        r.fw_sha_ok = False
+        r.failures.append("严格验收模式必须提供 --expect-sha（固件身份未校验，不得判 PASS）")
 
     # ── 2. E / W 级（E 按 TAG 分层：项目自身 vs 上游网络组件）──────────────────
     r.mqtt_connects = sum(1 for l in lines if "MQTT: 已连上 broker" in l)
@@ -315,6 +367,7 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
     ts = [int(m.group(1)) for l in lines
           if (m := re.match(r"\s*I \((\d+)\) DIAG: 栈余量", l))]
     r.diag_n = len(ts)
+    r.diag_last_ts_ms = ts[-1] if ts else 0
     if len(ts) >= 2:
         d = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
         r.diag_span_ms = ts[-1] - ts[0]
@@ -327,62 +380,138 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.failures.append(
                 f"diag 行中断 {len(r.diag_gaps)} 处（>{GAP_FAIL_MS} ms），最大 {r.diag_max_ms} ms"
             )
+        if strict and r.last_ts_ms and r.diag_last_ts_ms and \
+                r.last_ts_ms - r.diag_last_ts_ms > GAP_FAIL_MS:
+            r.failures.append(
+                f"日志末尾 diag 中断：最后 diag 落后日志末尾 "
+                f"{r.last_ts_ms - r.diag_last_ts_ms} ms（>{GAP_FAIL_MS} ms）"
+            )
     else:
-        r.notes.append("diag 采样点不足 2 个 ⇒ 节奏判据未生效（长跑刚开始属正常）")
+        if strict:
+            r.failures.append(
+                f"diag 采样点不足：{len(ts)} < {MIN_DIAG_SAMPLES}（关键观测缺失）"
+            )
+        else:
+            r.notes.append("diag 采样点不足 2 个 ⇒ 节奏判据未生效（长跑刚开始属正常）")
 
     # ── 5. 堆 / PSRAM（碎片化与泄漏判据：看「历史最低」与「最大空闲块」）───────
     heap_re = re.compile(
         r"DIAG: 栈余量\[([^\]]*)\] \| 堆 int=(\d+)K\(块(\d+)K\) "
         r"psram=(\d+)K\(块(\d+)K/块数(\d+)\) \| 历史最低 int=(\d+)B 块=(\d+)B"
     )
-    heap_rows = []
+    heap_rows = []  # (ts, stack, intK, blkK, [psramK, psramBlkK, cnt, histIntB, histBlkB])
     for l in lines:
         if (m := heap_re.search(l)):
-            heap_rows.append(m.groups())
+            tm = re.search(r"\((\d+)\)", l)
+            heap_rows.append((int(tm.group(1)) if tm else 0,) + m.groups())
+    r.heap_rows_n = len(heap_rows)
     if heap_rows:
-        f, la = heap_rows[0], heap_rows[-1]
-        r.heap_int_first_k, r.heap_int_last_k = int(f[1]), int(la[1])
-        r.heap_int_min_ever_b, r.heap_int_min_ever_last_b = int(f[6]), int(la[6])
-        r.psram_first_k, r.psram_last_k = int(f[3]), int(la[3])
-        r.psram_largest_first_k, r.psram_largest_last_k = int(f[4]), int(la[4])
-        # 「历史最低」是固件侧维护的单调不增量：只要它在本段日志里继续下降，
-        # 就说明内部堆仍在下探新低 ⇒ 需要关注（不一定是泄漏，也可能是正常的
-        # 稳态收敛，但必须能解释）。
+        # 趋势基线从「引导完成」之后第一条 DIAG 起算，排除启动期 LVGL/任务初始化瞬态
+        base_rows = ([row for row in heap_rows if row[0] >= r.boot_ts_ms]
+                     if r.boot_ts_ms else heap_rows)
+        if not base_rows:
+            base_rows = heap_rows
+        f, la = base_rows[0], heap_rows[-1]
+        r.heap_int_first_k, r.heap_int_last_k = int(f[2]), int(la[2])
+        r.heap_int_block_first_k, r.heap_int_block_last_k = int(f[3]), int(la[3])
+        r.heap_int_min_ever_b, r.heap_int_min_ever_last_b = int(f[7]), int(la[7])
+        r.heap_int_block_min_ever_first_b = int(f[8])
+        r.heap_int_block_min_ever_last_b = int(la[8])
+        r.psram_first_k, r.psram_last_k = int(f[4]), int(la[4])
+        r.psram_largest_first_k, r.psram_largest_last_k = int(f[5]), int(la[5])
+        r.heap_int_block_min_k = min(int(row[3]) for row in base_rows)
+        r.psram_largest_min_k = min(int(row[5]) for row in base_rows)
+
+        # 内部堆「历史最低 int」在本段内继续下探：严格验收直接失败（§6）
         if r.heap_int_min_ever_last_b < r.heap_int_min_ever_b:
-            r.notes.append(
-                f"内部堆「历史最低」在本段内继续下探 {r.heap_int_min_ever_b} → "
-                f"{r.heap_int_min_ever_last_b} B（差 {r.heap_int_min_ever_b - r.heap_int_min_ever_last_b} B）"
-                "—— 需与首段对比判断是收敛过程还是泄漏"
+            msg = (f"内部堆「历史最低」在本段内继续下探 {r.heap_int_min_ever_b} → "
+                   f"{r.heap_int_min_ever_last_b} B（差 "
+                   f"{r.heap_int_min_ever_b - r.heap_int_min_ever_last_b} B）")
+            if strict:
+                r.failures.append(msg + "（严格验收：内存水位不得下探）")
+            else:
+                r.notes.append(msg + "—— 需与首段对比判断是收敛过程还是泄漏")
+        if r.heap_int_block_last_k < r.heap_int_block_first_k:
+            r.failures.append(
+                f"内部堆最大空闲块下降 {r.heap_int_block_first_k}K → "
+                f"{r.heap_int_block_last_k}K（碎片化判据）"
+            )
+        if r.heap_int_block_min_ever_last_b < r.heap_int_block_min_ever_first_b:
+            r.failures.append(
+                f"内部堆历史最低最大块下降 {r.heap_int_block_min_ever_first_b} B → "
+                f"{r.heap_int_block_min_ever_last_b} B"
+            )
+        if r.heap_int_block_min_k < INT_HEAP_BLOCK_FLOOR_K:
+            r.failures.append(
+                f"内部堆最大空闲块最低 {r.heap_int_block_min_k}K < "
+                f"{INT_HEAP_BLOCK_FLOOR_K}K 下限"
+            )
+        if r.heap_int_block_min_ever_last_b < INT_HEAP_HIST_BLOCK_FLOOR_B:
+            r.failures.append(
+                f"内部堆历史最低最大块 {r.heap_int_block_min_ever_last_b} B < "
+                f"{INT_HEAP_HIST_BLOCK_FLOOR_B} B 下限"
             )
         if r.psram_largest_last_k < r.psram_largest_first_k:
             r.failures.append(
-                f"PSRAM 最大空闲块下降 {r.psram_largest_first_k}K → {r.psram_largest_last_k}K（碎片化判据）"
+                f"PSRAM 最大空闲块下降 {r.psram_largest_first_k}K → "
+                f"{r.psram_largest_last_k}K（碎片化判据）"
+            )
+        if r.psram_largest_min_k < PSRAM_LARGEST_FLOOR_K:
+            r.failures.append(
+                f"PSRAM 最大空闲块最低 {r.psram_largest_min_k}K < "
+                f"{PSRAM_LARGEST_FLOOR_K}K 下限"
+            )
+        if strict and r.heap_rows_n < MIN_HEAP_SAMPLES:
+            r.failures.append(
+                f"堆/PSRAM 采样点不足：{r.heap_rows_n} < {MIN_HEAP_SAMPLES}（关键观测缺失）"
             )
     else:
-        r.notes.append("未解析到堆水位行 ⇒ 堆判据未生效")
+        if strict:
+            r.failures.append("未解析到堆水位行（严格验收要求堆/PSRAM 数据必须存在）")
+        else:
+            r.notes.append("未解析到堆水位行 ⇒ 堆判据未生效")
 
     # ── 6. 各任务栈水位 ───────────────────────────────────────────────────────
     stack_rows = re.findall(r"栈余量\[([^\]]*)\]", "\n".join(lines))
     parsed = [dict(re.findall(r"(\w+):(\d+)B", s)) for s in stack_rows]
     parsed = [p for p in parsed if p]
+    r.stack_rows_n = len(parsed)
     if parsed:
         for name in parsed[0]:
             vals = [int(p[name]) for p in parsed if name in p]
-            if len(vals) < 2:
+            if len(vals) < MIN_STACK_SAMPLES:
+                if strict:
+                    r.failures.append(
+                        f"任务 {name} 栈水位采样点不足：{len(vals)} < {MIN_STACK_SAMPLES}"
+                    )
                 continue
-            r.stacks[name] = {"first": vals[0], "last": vals[-1], "min": min(vals)}
-            if min(vals) < STACK_FLOOR_B:
+            floor = STACK_FLOORS_B.get(name, STACK_FLOOR_DEFAULT_B)
+            r.stacks[name] = {"first": vals[0], "last": vals[-1],
+                              "min": min(vals), "floor": floor}
+            if min(vals) < floor:
                 r.failures.append(
-                    f"任务 {name} 栈余量最低 {min(vals)} B < {STACK_FLOOR_B} B"
+                    f"任务 {name} 栈余量最低 {min(vals)} B < {floor} B"
                 )
+        if strict:
+            if r.stack_rows_n < MIN_STACK_SAMPLES:
+                r.failures.append(
+                    f"栈水位采样点不足：{r.stack_rows_n} < {MIN_STACK_SAMPLES}"
+                )
+            for name in STACK_FLOORS_B:
+                if name not in r.stacks:
+                    r.failures.append(f"缺少任务 {name} 的栈水位数据（严格验收必查）")
     else:
-        r.notes.append("未解析到栈水位行 ⇒ 栈判据未生效")
+        if strict:
+            r.failures.append("未解析到栈水位行（严格验收要求任务栈数据必须存在）")
+        else:
+            r.notes.append("未解析到栈水位行 ⇒ 栈判据未生效")
 
     # ── 7. 心跳计数 → 实际频率 ────────────────────────────────────────────────
     hb_rows = [(int(m.group(1)), m.group(2))
                for l in lines
                if (m := re.search(r"\((\d+)\) HEARTBEAT: 心跳计数: (.+)$", l.strip()))]
-    if len(hb_rows) >= 2:
+    r.hb_rows_n = len(hb_rows)
+    if len(hb_rows) >= MIN_HB_SAMPLES:
         t0, s0 = hb_rows[0]
         t1, s1 = hb_rows[-1]
         k0, k1 = _kv_ints(s0), _kv_ints(s1)
@@ -390,8 +519,20 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         dt = (t1 - t0) / 1000.0
         if dt > 0:
             r.hb_rates = {k: (k1[k] - k0[k]) / dt for k in k1 if k in k0}
+        if strict:
+            req_hb = ("hb_sensor_attitude", "hb_env_aht20", "hb_env_bmp280", "hb_wifi_link")
+            miss = [k for k in req_hb if k not in r.hb_first]
+            if miss:
+                r.failures.append(f"心跳计数缺少字段：{'/'.join(miss)}")
+            if r.hb_rates and r.hb_rates.get("hb_sensor_attitude", 0.0) <= 0.0:
+                r.failures.append("hb_sensor_attitude 计数无增长（心跳停滞/假活判据）")
     else:
-        r.notes.append("心跳行不足 2 条 ⇒ 频率判据未生效")
+        if strict:
+            r.failures.append(
+                f"心跳行不足 {MIN_HB_SAMPLES} 条（严格验收要求心跳数据必须存在）"
+            )
+        else:
+            r.notes.append("心跳行不足 2 条 ⇒ 频率判据未生效")
 
     # ── 7b. 并发观测量（【第四梯队 · R5】main.c 的 `└ 并发:` 行）──────────────
     # 行样本（v1.17 起）：
@@ -511,9 +652,12 @@ def render(r: Report, expect_sha: str | None) -> str:
     A("")
 
     # 固件身份
-    if expect_sha:
+    A(f"验收模式  : {'严格（默认：身份/观测缺项/阈值均判失败）' if r.strict else '历史宽松（--legacy）'}")
+    if expect_sha and str(expect_sha).strip():
         mark = "✅" if r.fw_sha_ok else "❌"
         A(f"{mark} 固件身份 : {r.fw_sha or '(未找到)'}  期望前缀 = {expect_sha}")
+    elif r.strict:
+        A(f"❌ 固件身份 : {r.fw_sha or '(未找到)'}  （严格验收模式未提供 --expect-sha）")
     else:
         A(f"ℹ️  固件身份 : {r.fw_sha or '(未找到)'}  （未给 --expect-sha，不判）")
     A("")
@@ -557,20 +701,26 @@ def render(r: Report, expect_sha: str | None) -> str:
     A("")
 
     # 堆
-    A("堆 / PSRAM:")
-    A(f"   内部堆 int  : 首 {r.heap_int_first_k}K → 末 {r.heap_int_last_k}K")
-    A(f"   历史最低 int: 首段 {r.heap_int_min_ever_b} B → 末段 {r.heap_int_min_ever_last_b} B")
-    A(f"   PSRAM       : 首 {r.psram_first_k}K → 末 {r.psram_last_k}K"
-      f"；最大空闲块 首 {r.psram_largest_first_k}K → 末 {r.psram_largest_last_k}K")
+    A("堆 / PSRAM（趋势基线自引导完成后首条 DIAG 起算）:")
+    A(f"   内部堆 int    : 首 {r.heap_int_first_k}K → 末 {r.heap_int_last_k}K")
+    A(f"   内部堆最大块  : 首 {r.heap_int_block_first_k}K → 末 {r.heap_int_block_last_k}K"
+      f"（引导后最低 {r.heap_int_block_min_k}K，下限 {INT_HEAP_BLOCK_FLOOR_K}K）")
+    A(f"   历史最低 int  : 首段 {r.heap_int_min_ever_b} B → 末段 {r.heap_int_min_ever_last_b} B")
+    A(f"   历史最低最大块: 首段 {r.heap_int_block_min_ever_first_b} B → 末段 "
+      f"{r.heap_int_block_min_ever_last_b} B")
+    A(f"   PSRAM         : 首 {r.psram_first_k}K → 末 {r.psram_last_k}K"
+      f"；最大空闲块 首 {r.psram_largest_first_k}K → 末 {r.psram_largest_last_k}K"
+      f"（引导后最低 {r.psram_largest_min_k}K，下限 {PSRAM_LARGEST_FLOOR_K}K）")
     A("")
 
     # 栈
     if r.stacks:
-        A(f"各任务栈余量（下限 {STACK_FLOOR_B} B）:")
+        A("各任务栈余量（按任务下限）:")
         for name, v in sorted(r.stacks.items()):
-            ok = "✅" if v["min"] >= STACK_FLOOR_B else "❌"
+            floor = v.get("floor", STACK_FLOOR_DEFAULT_B)
+            ok = "✅" if v["min"] >= floor else "❌"
             A(f"   {ok} {name:9s} 首 {v['first']:>6}B → 末 {v['last']:>6}B  最低 {v['min']:>6}B"
-              f"   {v['last'] - v['first']:+d}B")
+              f"  下限 {floor}B  {v['last'] - v['first']:+d}B")
     A("")
 
     # 心跳
@@ -718,6 +868,33 @@ def selftest() -> int:
     ok &= banner_only_ok
     print(f"   {'✅' if banner_only_ok else '❌'} 配置横幅未被额外计入（期望恰好 2 次，实际 {fp} 次）")
 
+    # 严格缺项检查：只有一行普通日志（无身份/diag/堆/栈/心跳、未给 --expect-sha）
+    # ⇒ 严格模式必须判失败（防止"缺数据仍全绿"）。
+    missing = "I (1000) MAIN: hello\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8", newline="\n") as fh2:
+        fh2.write(missing)
+        mtmp = pathlib.Path(fh2.name)
+    try:
+        rm = analyse(mtmp, expect_sha=None)
+    finally:
+        mtmp.unlink(missing_ok=True)
+    mj = "\n".join(rm.failures)
+    strict_keys = [
+        ("严格模式缺 --expect-sha", "严格验收模式必须提供 --expect-sha"),
+        ("严格模式缺 ELF SHA", "未见 `ELF file SHA256`"),
+        ("严格模式缺 diag", "diag 采样点不足"),
+        ("严格模式缺堆", "未解析到堆水位行"),
+        ("严格模式缺栈", "未解析到栈水位行"),
+        ("严格模式缺心跳", "心跳行不足"),
+    ]
+    print()
+    print("严格模式缺项核对（缺任何必要数据不得 PASS）:")
+    for name, key in strict_keys:
+        hit = key in mj
+        ok &= hit
+        print(f"   {'✅' if hit else '❌'} {name:20s} 关键字 {key!r}")
+
     print()
     print(f"判据不通过清单共 {len(r.failures)} 项:")
     for f in r.failures:
@@ -749,6 +926,9 @@ def main() -> int:
                          "（环被灌满正是要验证的路径）")
     ap.add_argument("--expect-drain", action="store_true",
                     help="注入短测场景：要求「errlog 待上报」末值为 0（排空判据）")
+    ap.add_argument("--legacy", action="store_true",
+                    help="历史宽松模式：不强制 --expect-sha、缺少关键观测仅提示"
+                         "（兼容旧短测日志；验收必须用默认严格模式）")
     args = ap.parse_args()
 
     if args.selftest:
@@ -760,7 +940,8 @@ def main() -> int:
         return 2
     try:
         r = analyse(path, args.expect_sha, args.exclude_mark,
-                    args.expect_overwritten, args.expect_drain)
+                    args.expect_overwritten, args.expect_drain,
+                    strict=not args.legacy)
     except OSError as e:
         print(f"错误：读取失败 {e}", file=sys.stderr)
         return 2
@@ -769,6 +950,8 @@ def main() -> int:
         payload = {
             "log": r.log, "total_bytes": r.total_bytes, "total_lines": r.total_lines,
             "last_ts_ms": r.last_ts_ms, "fw_sha": r.fw_sha,
+            "strict": r.strict, "fw_sha_ok": r.fw_sha_ok,
+            "boot_ts_ms": r.boot_ts_ms,
             "e_count": r.e_count, "w_count": r.w_count, "w_lines": r.w_lines,
             "crashes": r.crashes, "diag": {
                 "n": r.diag_n, "span_ms": r.diag_span_ms, "avg_ms": round(r.diag_avg_ms, 1),
@@ -776,14 +959,26 @@ def main() -> int:
                 "gaps": r.diag_gaps, "share_2x": round(r.diag_2x_share, 4),
             },
             "heap": {
+                "rows": r.heap_rows_n,
                 "int_first_k": r.heap_int_first_k, "int_last_k": r.heap_int_last_k,
+                "int_block_first_k": r.heap_int_block_first_k,
+                "int_block_last_k": r.heap_int_block_last_k,
+                "int_block_min_k": r.heap_int_block_min_k,
                 "int_min_ever_first_b": r.heap_int_min_ever_b,
                 "int_min_ever_last_b": r.heap_int_min_ever_last_b,
+                "int_block_min_ever_first_b": r.heap_int_block_min_ever_first_b,
+                "int_block_min_ever_last_b": r.heap_int_block_min_ever_last_b,
                 "psram_first_k": r.psram_first_k, "psram_last_k": r.psram_last_k,
                 "psram_largest_first_k": r.psram_largest_first_k,
                 "psram_largest_last_k": r.psram_largest_last_k,
+                "psram_largest_min_k": r.psram_largest_min_k,
+                "floors_k": {"int_block": INT_HEAP_BLOCK_FLOOR_K,
+                             "psram_largest": PSRAM_LARGEST_FLOOR_K},
             },
-            "stacks": r.stacks, "hb_rates": {k: round(v, 4) for k, v in r.hb_rates.items()},
+            "stacks": r.stacks, "stack_rows": r.stack_rows_n,
+            "stack_floors_b": STACK_FLOORS_B,
+            "hb_rows": r.hb_rows_n,
+            "hb_rates": {k: round(v, 4) for k, v in r.hb_rates.items()},
             "concurrency": {
                 "samples": r.conc_samples,
                 "loop_gap_plain_max_ms": r.conc_gap_plain_max_ms,
