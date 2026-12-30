@@ -339,13 +339,16 @@ def _run_port_probe(python_exe: str) -> dict:
     return json.loads(cp.stdout)
 
 
-def _open_verified_serial(info: dict):
-    """按 MAC 唯一归属打开串口（只读，dtr/rts=False）；返回新的 serial.Serial 实例。"""
+def _open_serial_fast(port: str):
+    """立即打开已知串口（只读，dtr/rts=False），不跑外部探测。
+
+    🔴 用于 RESET 瞬断后的快速重开：port_resolve --probe --json 需 ~2 s，
+    会错过 t≈914 ms 的 `ELF file SHA256` 启动行。先抢回句柄，MAC 复核在
+    重开之后补做（发现不符即停），既保住启动证据又不放宽身份红线。
+    """
     import serial
-    probe = _run_port_probe(sys.executable)
-    fresh = _port_from_probe(probe, info["port"], info["mac"])
     s = serial.Serial()
-    s.port = fresh["port"]
+    s.port = port
     s.baudrate = 115200
     s.bytesize = serial.EIGHTBITS
     s.parity = serial.PARITY_NONE
@@ -354,7 +357,14 @@ def _open_verified_serial(info: dict):
     s.dtr = False
     s.rts = False
     s.open()
-    return s, fresh
+    return s
+
+
+def _open_verified_serial(info: dict):
+    """按 MAC 唯一归属打开串口（只读，dtr/rts=False）；返回新的 serial.Serial 实例。"""
+    probe = _run_port_probe(sys.executable)
+    fresh = _port_from_probe(probe, info["port"], info["mac"])
+    return _open_serial_fast(fresh["port"]), fresh
 
 
 # ── 预检（不打开串口）──────────────────────────────────────────────────────────
@@ -484,17 +494,30 @@ def capture(args, info: dict) -> tuple[dict, int]:
                         except Exception:
                             pass
                         try:
-                            ser, info = _open_verified_serial(info)
+                            # 先抢回句柄（<50 ms），保住冷启动 ELF SHA 行
+                            ser = _open_serial_fast(info["port"])
                         except Exception as e2:
                             stop_reason = f"serial_reopen_failed: {e2}（原错误：{e}）"
                             rc = 5
                             break
                         rec = {"at": _iso_now(), "original_error": str(e),
-                               "reopened_port": info["port"], "mac": info["mac"]}
+                               "reopened_port": info["port"], "mac": info["mac"],
+                               "mac_recheck": None}
                         meta["serial_reopens"].append(rec)
-                        print(f"[恢复] 串口瞬时读错误，按 MAC 复核后重开句柄 "
-                              f"({len(meta['serial_reopens'])}/{args.max_serial_reopens})：{e}",
-                              flush=True)
+                        # 句柄已恢复，再补做 MAC 复核；不符则在下一轮循环顶部立即停
+                        try:
+                            fresh = _port_from_probe(_run_port_probe(sys.executable),
+                                                     info["port"], info["mac"])
+                            rec["mac_recheck"] = f"OK {fresh['mac']}@{fresh['port']}"
+                        except Exception as e3:
+                            rec["mac_recheck"] = f"FAIL {e3}"
+                            stop_reason = f"重开后 MAC 复核失败：{e3}（原错误：{e}）"
+                            rc = 5
+                        print(f"[恢复] 串口瞬时读错误，已快速重开句柄 "
+                              f"({len(meta['serial_reopens'])}/{args.max_serial_reopens})"
+                              f"，MAC复核={rec['mac_recheck']}：{e}", flush=True)
+                        if rc == 5:
+                            break
                         continue
                     stop_reason = (f"serial_read_error: {e}"
                                    f"（已达重开上限 {args.max_serial_reopens}）")
