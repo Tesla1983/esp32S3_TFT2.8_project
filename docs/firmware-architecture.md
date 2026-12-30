@@ -1,6 +1,6 @@
 # ESP32-S3 固件架构设计（实时性与稳定性专项）
 
-> 版本：**v1.23**（2026-12-30：**Wi-Fi 冻结前最后收尾** —— STA netif 挂接失败分支补 `esp_wifi_clear_default_wifi_driver_and_handlers()` 回滚 IDF 内部登记；`CONNECTING` 重同步宽限期 2 s→10 s（实测正常关联 1.7~2.4 s、一次握手失败尝试约 6.5 s 后重试）；重同步补 `STA_START` 丢失（`IDLE`+自动重连）补发连接与压测阶段 4d）｜ 上一版 v1.22（默认 netif 低层创建、等待 API 判空、回执队列 17、真实满队列/4c 测试）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
+> 版本：**v1.24**（2026-12-30：**Wi-Fi 微调收尾（架构冻结）** —— 修正 `wifi_get_connect_generation()` 注释为临界区快照；压测等待上限放宽（阶段 3 15→25 s、4c 30→40 s）；抽 `wifi_netif_rollback()` 统一失败回滚，并新增 `WIFI_NETIF_FAIL_DRILL` 故障注入开关（挂接成功后回滚→重新创建，板测 `WIFI_NETIF_DRILL RESULT PASS`））｜ 上一版 v1.23（attach 失败回滚闭环、宽限期 10 s、STA_START 丢失恢复）｜ 基线：ESP-IDF 6.1 / FreeRTOS 双核 SMP / LVGL 9.6.0
 > 适用工程：`esp32S3_TFT2.8_project`（240×320 ILI9341 + LSM6DS3 + AHT20 + BMP280 + WS2812 + WiFi/NTP）
 > 配套文档：**`docs/log-reference.md`（串口日志判读手册）** —— 逐条翻译周期性/事件日志的含义与健康判据，配合日志分析用 ｜ `docs/jtag-debugging.md`（在线调试）｜ **`docs/robustness-assessment.md`（鲁棒性评估与测试建议）**
 > **文档增补（2026-09-25）**：新增 **§十 UI 设计理念与配色规范（用户声明）** —— 无特别要求时一律走「绿光 CRT / LED 单色终端」风格（线条色 + 字色统一亮绿）。**本次无固件改动。**
@@ -9,6 +9,21 @@
 > 分支 `master`）；两边 md 文档**允许互读借鉴**。
 
 本文档基于**现有代码的实际状态**编写，先给出当前架构画像与风险清单，再给出目标架构设计。所有结论均可在文中标注的源码位置核对。下文 v1.20 及更早的摘要均为历史记录；当前实现以正文标注「2026-12-30」/「现行」的段落为准。
+
+> **v1.24 变更摘要（2026-12-30 · 第六次审计微调；Wi-Fi 核心架构冻结）**
+> · **注释与实现对齐**：`wifi_get_connect_generation()` 头文件说明由"无锁快照"改为
+>   "临界区快照（`s_mux` 内读取 `s_pub.connect_gen`）"；`wifi_reconnect_tick()` 开销说明改为
+>   "无阻塞锁、无堆分配（仅短暂关中断临界区）"。
+> · **压测稳健性**：阶段 3 等连接上限 15 s→25 s（实测曾达 11.7 s）；阶段 4c 等待 30 s→40 s
+>   （实测 23.7 s，原仅 6.3 s 余量）。
+> · **netif 回滚故障注入闭合**：抽出 `wifi_netif_rollback()`（清 IDF 内部登记/驱动/默认处理器
+>   → 销毁 netif）供两个失败分支与新增 `WIFI_NETIF_FAIL_DRILL`（默认 0）共用；演练=1 时在
+>   正式创建前先真实新建 STA netif → `esp_netif_attach_wifi_station()` 成功 → 执行同一回滚函数
+>   → 再正常创建/启动/联网。板测（COM3 冷启动）：`rollback_clr=ESP_OK`、
+>   `WIFI_NETIF_DRILL RESULT PASS`、随后 `已连接，IP: 192.168.1.5`、`Guru=0 task_wdt=0`；
+>   说明回滚路径不崩溃、清理成功、同一环境可重新创建 netif。属等价故障注入（非真实 OOM）。
+> · **后续方向（审计建议）**：不再扩展 Wi-Fi 状态机/队列/任务所有权架构；进入整机稳定性验收
+>   （24–72 h 长稳、AP 断电恢复、设备先启动/路由器后启动、弱信号、NTP 恢复等）。
 
 > **v1.23 变更摘要（2026-12-30 · 第五次审计 P2/P3 收尾）**
 > · **netif attach 失败回滚闭环**：IDF 的 `esp_netif_attach_wifi()` 在真正挂接前就已把 netif

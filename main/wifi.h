@@ -69,6 +69,19 @@ extern "C" {
    仅替换返回值，不触碰 NVS 分区内容（不会丢 gyrocal 标定）。 */
 #define WIFI_NVS_FAIL_DRILL 0
 
+/* ══════════════════════════════════════════════════════════════════════════
+   STA netif 失败回滚演练开关（故障注入，默认 0 = 关闭；正式固件必须为 0）
+   ══════════════════════════════════════════════════════════════════════════
+   1 = wifi_init() 在正式创建 netif 前先做一次自检：新建一个 STA netif 并真实
+       完成 esp_netif_attach_wifi_station()，随后调用与失败分支相同的回滚函数
+       wifi_netif_rollback()（清 IDF 内部登记/驱动/默认处理器 → 销毁 netif）。
+       之后继续正常创建正式 netif 并完成初始化/连接。
+       验证：回滚路径不 crash、清理返回 ESP_OK、同一环境可重新创建 netif
+       并正常联网（串口打印 `WIFI_NETIF_DRILL RESULT PASS/FAIL`）。
+   注意：这是"挂接成功后回滚 + 重新创建"的等价故障注入，不是真实 OOM/驱动错误。
+   ══════════════════════════════════════════════════════════════════════════ */
+#define WIFI_NETIF_FAIL_DRILL 0
+
 /* ── 命令接口错误码（2026-12-30 审计 P2-1）──
  * 命令接口（wifi_disconnect()/wifi_reconnect() 及其 *_ex() 版本）返回语义：
  *   ESP_OK                    已提交并执行成功（submitted=true）
@@ -214,7 +227,8 @@ typedef enum {
  * 溢出/丢事件，按驱动真实链路状态与 netif IP 做一次重同步。⇒ 必须由同一
  * 个任务周期调用（本工程为 wifi_task），其它任务调用会被忽略并记警告。
  *
- * 开销：若干标量比较 + 一次 `esp_timer_get_time()` + 队列非阻塞接收，无锁无堆。
+ * 开销：若干标量比较 + 一次 `esp_timer_get_time()` + 队列非阻塞接收，无阻塞锁、
+ * 无堆分配（仅短暂关中断临界区读溢出标记/发布快照）。
  */
 void wifi_reconnect_tick(void);
 
@@ -248,7 +262,8 @@ uint32_t wifi_get_retry_count(void);
  * CONFIG_LWIP_SNTP_UPDATE_DELAY（默认 1 小时）才来，而重连本身意味着
  * IP / DNS / 链路都可能变了，值得马上重新校一次。
  *
- * 读到的是**无锁快照**（32 位对齐写的原子性足够，语义上允许读到上一拍的值）。
+ * 读到的是**临界区快照**（`wifi_get_connect_generation()` 在 `s_mux` 临界区内
+ * 读取 `s_pub.connect_gen`；语义上允许读到上一拍的值）。
  */
 uint32_t wifi_get_connect_generation(void);
 

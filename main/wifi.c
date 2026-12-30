@@ -738,6 +738,19 @@ static void wifi_sync_cleanup(void) {
   }
 }
 
+/** 回滚半初始化的 STA netif（失败分支与 WIFI_NETIF_FAIL_DRILL 演练共用）：
+ *  先撤销 IDF 内部登记/驱动/默认处理器（对 driver==NULL 安全），再销毁 netif。
+ *  返回清理接口的 esp_err_t（仅用于告警；销毁后 netif 指针失效）。 */
+static esp_err_t wifi_netif_rollback(esp_netif_t *netif) {
+  const esp_err_t clr =
+      esp_wifi_clear_default_wifi_driver_and_handlers(netif);
+  if (clr != ESP_OK) {
+    ESP_LOGW(TAG, "回滚 netif 时清理内部登记返回(%s)", esp_err_to_name(clr));
+  }
+  esp_netif_destroy(netif);
+  return clr;
+}
+
 esp_err_t wifi_init(const char *ssid, const char *password,
                     const char *hostname) {
 #if WIFI_NVS_FAIL_DRILL == 1
@@ -803,12 +816,41 @@ esp_err_t wifi_init(const char *ssid, const char *password,
              esp_err_to_name(err));
     goto fail_sync;
   }
+#if WIFI_NETIF_FAIL_DRILL == 1
+  /* 初始化阶段故障注入（2026-12-30 第六次审计 P3 建议）：
+     在正式创建 netif 之前，真实完成一次 "新建 STA netif → 挂接成功 → 回滚"
+     （走失败分支同一个 wifi_netif_rollback 函数），随后继续正常初始化。
+     用来验证：回滚路径不 crash、清理返回 ESP_OK、同一环境可重新创建 netif
+     并正常联网。注意这是等价故障注入，不是真实 OOM/驱动错误。 */
+  bool netif_drill_ok = false;
+  {
+    esp_netif_config_t dcfg = ESP_NETIF_DEFAULT_WIFI_STA();
+    esp_netif_t *dnetif = esp_netif_new(&dcfg);
+    if (dnetif == NULL) {
+      ESP_LOGE(TAG, "【NETIF 演练】esp_netif_new 失败");
+    } else {
+      const esp_err_t derr = esp_netif_attach_wifi_station(dnetif);
+      if (derr != ESP_OK) {
+        ESP_LOGE(TAG, "【NETIF 演练】准备阶段 attach 失败(%s)",
+                 esp_err_to_name(derr));
+        esp_netif_destroy(dnetif);
+      } else {
+        const esp_err_t clr = wifi_netif_rollback(dnetif);
+        ESP_LOGW(TAG,
+                 "【NETIF 演练】挂接成功后模拟失败回滚：rollback_clr=%s，随后重新创建正式 netif",
+                 esp_err_to_name(clr));
+        netif_drill_ok = (clr == ESP_OK);
+      }
+    }
+  }
+#endif
+
   /* 逐级手工创建默认 STA netif（2026-12-30 第四次审计 P2）：
      esp_netif_create_default_wifi_sta() 内部 assert(netif) + ESP_ERROR_CHECK，
      失败会 abort，无法实现真正无崩溃降级。这里用官方公开的等价低层 API
      逐步检查返回值：esp_netif_new(ESP_NETIF_DEFAULT_WIFI_STA())
      → esp_netif_attach_wifi_station() → esp_wifi_set_default_wifi_sta_handlers()。
-     全部成功后才赋给 s_sta_netif；失败路径自行销毁，不留下半成品。 */
+     全部成功后才赋给 s_sta_netif；失败路径走 wifi_netif_rollback 回滚。 */
   esp_netif_config_t sta_netif_cfg = ESP_NETIF_DEFAULT_WIFI_STA();
   esp_netif_t *sta_netif = esp_netif_new(&sta_netif_cfg);
   if (sta_netif == NULL) {
@@ -825,26 +867,14 @@ esp_err_t wifi_init(const char *ssid, const char *password,
        必须先调官方清理接口撤回内部登记/驱动/默认处理器，再销毁 netif，
        否则留下指向已释放内存的悬空登记（2026-12-30 第五次审计 P2）。
        该接口对 driver==NULL 是安全的（内部仅 esp_wifi_destroy_if_driver(NULL)）。 */
-    const esp_err_t clr =
-        esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
-    if (clr != ESP_OK) {
-      ESP_LOGW(TAG, "attach 失败后清理内部登记返回(%s)，继续销毁 netif",
-               esp_err_to_name(clr));
-    }
-    esp_netif_destroy(sta_netif);
+    (void)wifi_netif_rollback(sta_netif);
     goto fail_sync;
   }
   err = esp_wifi_set_default_wifi_sta_handlers();
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "esp_wifi_set_default_wifi_sta_handlers 失败(%s)",
              esp_err_to_name(err));
-    const esp_err_t clr =
-        esp_wifi_clear_default_wifi_driver_and_handlers(sta_netif);
-    if (clr != ESP_OK) {
-      ESP_LOGW(TAG, "处理器注册失败后清理返回(%s)，继续销毁 netif",
-               esp_err_to_name(clr));
-    }
-    esp_netif_destroy(sta_netif);
+    (void)wifi_netif_rollback(sta_netif);
     goto fail_sync;
   }
   s_sta_netif = sta_netif;
@@ -918,6 +948,11 @@ esp_err_t wifi_init(const char *ssid, const char *password,
                               2, NULL, 0) != pdPASS) {
     ESP_LOGE(TAG, "【CMD压测】任务创建失败");
   }
+#endif
+#if WIFI_NETIF_FAIL_DRILL == 1
+  ESP_LOGI(TAG,
+           "WIFI_NETIF_DRILL RESULT %s（回滚后重新创建 netif 并完成 esp_wifi_start）",
+           netif_drill_ok ? "PASS" : "FAIL");
 #endif
   return ESP_OK;
 
@@ -1400,7 +1435,7 @@ static void wifi_cmd_drill_task(void *arg) {
     vTaskDelay(pdMS_TO_TICKS(800)); /* 让所有者处理完 DISCONNECTED 事件、驱动停稳 */
     const int64_t tconn0 = esp_timer_get_time();
     const esp_err_t er = wifi_reconnect_ex(&sr);
-    const bool got = drill_wait_connected(15000);
+    const bool got = drill_wait_connected(25000);
     const uint32_t connect_ms = drill_elapsed_ms(tconn0);
     char ip[16] = {0};
     const bool has_ip = wifi_get_ip_str(ip, sizeof(ip));
@@ -1523,7 +1558,7 @@ static void wifi_cmd_drill_task(void *arg) {
     s_drill_drop_evt = 1; /* 丢弃接下来的 DISCONNECTED 事件 */
     const esp_err_t eabort = esp_wifi_disconnect(); /* 打断本次连接尝试 */
     bool recovered = false;
-    for (int i = 0; i < 300; ++i) { /* 最长 30s：宽限期 10s + 退避 + 重连，仍远小于 45s 看门狗 */
+    for (int i = 0; i < 400; ++i) { /* 最长 40s：宽限期 10s + 退避 + 可能的重试，留足余量 */
       const wifi_cmd_diag_t dn = wifi_diag_snapshot();
       if (dn.resync_offline > dc0.resync_offline && wifi_is_connected() &&
           wifi_get_connect_generation() != gen_before) {
