@@ -138,6 +138,7 @@ SHA_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")  # 去 0x 后必须 8..64 位
 # 完整 64 位只会出现在 panic 打印或构建/镜像工具输出里。
 # 🔴 第十二次审计 P2-1：不能要求设备启动行恰好 64 位（那会让所有真实日志失效），
 #    但必须校验**格式合法性**，拒绝 41/63/65 位、无省略号的短截断等畸形行。
+SHA_MARKER = "ELF file SHA256:"
 SHA_LINE_RE = re.compile(r"ELF file SHA256:\s*([0-9a-fA-F]+)(\.\.\.)?\s*$")
 SHA_TRUNC_HEX_LENS = frozenset({9, 15})  # 本机实测 9 位；IDF v6.1 buf[17] 为 15 位
 REQ_HB_FIELDS = ("hb_sensor_attitude", "hb_env_aht20",
@@ -437,6 +438,10 @@ def _sha_of_boot_line(line: str) -> tuple[str, str] | None:
     """
     m = SHA_LINE_RE.search(line)
     if not m:
+        # 第十三次审计 P3-1：出现声明但连正则都匹配不上（尾部垃圾/截断到空/
+        # 非 Hex 字符等严重损坏）必须记为格式异常，不能当作「没有声明」静默漏过。
+        if SHA_MARKER in line:
+            return "", "非法格式"
         return None
     hx, dots = m.group(1), bool(m.group(2))
     if dots and len(hx) in SHA_TRUNC_HEX_LENS:
@@ -638,9 +643,11 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         "http": ([], "无可靠 HTTP 成功证据（本项目未启用 esp_http_client，判未验证）"),
     }
     for grp in NET_GROUP_ORDER:
-        last_err = last_net_err_ts_by_group.get(grp, 0)
-        if not last_err:
+        # 第十三次审计 P3-2：设备日志时间戳允许从 0 开始；用 `in` 判存在性，
+        # 否则 `E (0)` 的错误会被 `if not last_err` 当作「没有错误」跳过。
+        if grp not in last_net_err_ts_by_group:
             continue
+        last_err = last_net_err_ts_by_group[grp]
         events, need = group_evidence[grp]
         recovered_after = [t for t in events if t > last_err]
         if recovered_after:
@@ -1628,6 +1635,31 @@ def selftest() -> int:
             dur_huge = True
         ok &= dur_huge
         print(f"   {'✅' if dur_huge else '❌'} --min-duration-hours {bad} ⇒ 用法错误")
+
+    # ══ 第十三次审计边界核对（P3-1 / P3-2）════════════════════════════════════
+    print()
+    print("第十三次审计边界核对:")
+    garbled = CLEAN.replace("710b9bb5a...", "710b9bb5a...garbage")
+    rg = _analyse_text(garbled, expect_sha="710b9bb5a", min_duration_ms=0)
+    garble_ok = any("`ELF file SHA256` 行格式非法" in f for f in rg.failures)
+    ok &= garble_ok
+    print(f"   {'✅' if garble_ok else '❌'} 合法 SHA 后追加非法字符 ⇒ 判格式异常（不静默忽略）")
+    two_sha = CLEAN + "I (950) app_init: ELF file SHA256: \n"
+    r2s = _analyse_text(two_sha, expect_sha="710b9bb5a", min_duration_ms=0)
+    trunc_ok = (any("`ELF file SHA256` 行格式非法" in f for f in r2s.failures)
+                and len(r2s.boot_records) == 1)
+    ok &= trunc_ok
+    print(f"   {'✅' if trunc_ok else '❌'} 1 条合法 + 1 条截断损坏 SHA ⇒ 严格模式失败且合法记录仍为 1")
+    zero_err = "E (0) mqtt_client: No PING_RESP, disconnected\n"
+    rz = _analyse_text(CLEAN + zero_err, expect_sha="710b9bb5a", min_duration_ms=0)
+    zbad = any("[mqtt]" in f and "无任何恢复证据" in f for f in rz.failures)
+    ok &= zbad
+    print(f"   {'✅' if zbad else '❌'} E (0) mqtt_client 无恢复证据 ⇒ 不跳过 t=0 错误")
+    rz_ok = _analyse_text(CLEAN + zero_err + "I (1000) MQTT: 已连上 broker\n",
+                          expect_sha="710b9bb5a", min_duration_ms=0)
+    zgood = not any("[mqtt]" in f for f in rz_ok.failures)
+    ok &= zgood
+    print(f"   {'✅' if zgood else '❌'} E (0) mqtt_client 后 t=1000 重连 ⇒ 判 MQTT 恢复")
 
     # CLI 端到端参数校验（退出码 2，无未捕获异常堆栈）
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
