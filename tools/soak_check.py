@@ -50,26 +50,29 @@
 
 退出码
 ======
-    0 = 严格模式全部判据通过
+    0 = 严格模式正式验收全部判据通过（含 >= --min-duration-hours 有效时长、单一连续启动周期）
     1 = 有判据不通过（明细见输出）
-    2 = 用法 / 文件错误
+    2 = 用法 / 文件错误（含 --expect-sha 前缀非法、--min-duration-hours 非法）
     3 = --legacy 趋势参考完成（**不是**验收通过；自动化脚本不得当 PASS 处理）
+    4 = 短测模式判据通过（--min-duration-hours 0 **关闭了时长判据**；非正式 24 h 验收）
 
 判据来源与阈值
 ==============
 | 判据                     | 阈值                                   | 依据 |
 |--------------------------|----------------------------------------|------|
-| 固件身份                 | **严格模式必须提供** `--expect-sha` 且日志 ELF SHA 前缀匹配（缺失＝失败） | stability-acceptance §2/§6 |
-| 有效时长                 | 稳态采样跨度 >= `--min-duration-hours`（默认 24 h；0=关闭，自检/短测用） | stability-acceptance §5 P1 |
-| E 级日志                 | 项目自身 TAG == 0；上游网络组件 E 的**最后一次错误之后**必须有恢复证据（时序核对，不得借用更早的成功） | robustness §P0-1 第 1 条 |
-| W 级日志                 | 白名单（启动期固有 + LORA 探针 ARQ 预期）之外 == 0；不整 TAG 豁免 | stability-acceptance §5 |
-| 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0；`rst:0xN (REASON)` 名含 WDT/BROWNOUT/PANIC/INTRUSTED 判异常复位 | 同上第 2 条 |
+| 固件身份                 | **严格模式必须提供** `--expect-sha`；去 `0x` 后须为 8–64 位十六进制（拒绝空前缀）；日志 ELF SHA 前缀匹配 | stability-acceptance §2/§6 |
+| 单一连续启动周期         | 严格模式：仅 1 条 `ELF file SHA256` 启动记录、仅 1 条 `rst:0x…`、稳态 DIAG 时间戳严格单调递增 | stability-acceptance §5 |
+| 有效时长                 | 稳态采样跨度 >= `--min-duration-hours`（默认 24 h，须有限且 >=0；0=短测模式，非正式验收；负数/NaN/Inf＝用法错误） | stability-acceptance §5 P1 |
+| 引导完成标记             | 严格模式必须存在「引导完成」行（否则稳态基线无法界定，判失败） | stability-acceptance §6 |
+| E 级日志                 | 项目自身 TAG == 0；上游网络组件 E 按**组件类**分别要求最后一次错误之后出现对应层恢复证据（Wi-Fi 层 / MQTT 层），不得借用更早成功或跨层顶替 | robustness §P0-1 第 1 条 |
+| W 级日志                 | 白名单（启动期固有 + LORA 探针 ARQ 预期）之外 == 0；不整 TAG 豁免；白名单内 LORA ARQ 持续异常单独统计并显著提示 | stability-acceptance §5 |
+| 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0；`rst:0xN (REASON)` 按 ESP32-S3 ROM 显式正常/异常原因表分类，未知原因在严格模式判失败 | 同上第 2 条 |
 | diag 行                | 严格模式：**引导完成后**采样 >= 2 且最大间隔 <= 3000 ms、末尾不得中断 > 3000 ms | stability-acceptance §6 |
 | 任务栈余量（按任务）     | wifi>=1536 / sensor>=4096 / usb>=1536 / app_main>=1536 B；未列名任务 >=512 B；缺失＝失败（严格）；启动期峰值单独留痕不混入稳态判据 | stability-acceptance §6 |
 | 内部堆最大空闲块         | >= 31K(31744 B) 且不下降；历史最低最大块不低于 31744 B | stability-acceptance §6 |
 | 内部堆「历史最低」       | 严格模式不得继续下探（末值 < 首值即失败） | stability-acceptance §6 |
 | PSRAM 最大空闲块         | >= 7200K 且相对引导完成后基线不下降（排除启动期分配瞬态） | stability-acceptance §6 |
-| 堆/栈/心跳采样数         | 严格模式各 >= 2 且**四个必查心跳源全部有计数增长**（attitude 频率 >=5 Hz） | stability-acceptance §6 |
+| 堆/栈/心跳采样数         | 严格模式各 >= 2；**四路必查心跳首/末及每条有效采样行字段均完整且计数全部增长**（attitude 频率 >=5 Hz） | stability-acceptance §6 |
 | errlog 覆盖计数          | == 0（无记录被覆盖冲掉）；注入短测下加 `--expect-overwritten` 反转 | errlog 环容量契约 |
 | MQTT 在飞                | <= 1                                   | 三道阻塞阀设计上界 |
 | errlog 排空（仅注入短测）| `待上报` 末值 == 0（需 `--expect-drain`）| 「积累 → 上报 → 排空」闭环 |
@@ -81,7 +84,9 @@
 - **W 级按白名单判**（2026-12-30 起）：启动期固有 W（wifi authmode 提示、TWDT 订阅前
   喂狗、esp_pthread condattr）与 LORA 探针 ARQ 预期告警（重传/未确认/回退广播）在
   `W_WHITELIST_PATTERNS` 白名单内；**白名单外的 W 在严格模式判失败**（不整 TAG 豁免，
-  LORA 的真故障——帧写出失败/UART 异常/自检 FAIL——不在白名单内）。
+  LORA 的真故障——帧写出失败/UART 异常/自检 FAIL——不在白名单内）。白名单内的 LORA ARQ
+  重传/未确认/回退广播另做**持续异常统计**（见报告 `LORA ARQ 统计`），持续异常会给出显著
+  「LoRa 探针链路持续异常」提示，但不阻塞整机验收。
 - **服务器侧订阅**不在本工具范围内（本工具只看设备侧串口日志）。
   错误主题 `retain=0` ⇒ 服务器无订阅者时内容只在串口侧留痕，见 robustness §七·三。
 """
@@ -90,6 +95,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import re
 import statistics
@@ -124,6 +130,13 @@ INFLIGHT_MAX = 1            # MQTT 在飞条数上界
 # 有效时长 = 稳态（「引导完成」之后）首个有效采样到最后一个有效采样。
 # 自检/短测用 analyse(min_duration_ms=0) 显式关闭，CLI 用 --min-duration-hours 覆盖。
 MIN_DURATION_HOURS_DEFAULT = 24.0
+SHA_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")  # 去 0x 后必须 8..64 位十六进制
+REQ_HB_FIELDS = ("hb_sensor_attitude", "hb_env_aht20",
+                 "hb_env_bmp280", "hb_wifi_link")
+# LORA 探针 ARQ 白名单告警的持续异常阈值（第十一次审计 P3-2）：
+# 偶发重传/未确认属预期；持续异常只在报告中显著提示，不阻塞整机验收（可选模块）。
+LORA_ARQ_WARN_LIMIT = 50          # 单类 ARQ 告警累计上限
+LORA_ARQ_STREAK_LIMIT = 20        # 最长连续 ARQ 告警行数上限
 
 # ── W 级白名单（2026-12-30 第十次审计 P2-4：文档「其余 W/E 判 0」必须落实）─────
 # 只豁免**逐条核对过**的固有/探针运行告警；未列名的 W 在严格模式判失败。
@@ -140,13 +153,30 @@ W_WHITELIST_PATTERNS = [
     re.compile(r"LORA: .*(重传 #|未确认（|定向连续 3 帧失败)"),
 ]
 
-# ── 异常复位原因识别（2026-12-30 第十次审计 P3：不能只盯 rst:0xc/0x7）──────────
-# 解析 `rst:0xN (REASON)` 的 reason 名：命中这些关键词 = 异常复位（判失败）；
-# 其余（POWERON_RESET / SW_RESET / DEEPSLEEP_RESET / SW_CPU_RESET 等）= 正常/预期。
-# ⚠️ 崩溃后的 esp_restart 会打 `rst:0xc (SW_CPU_RESET)` —— 属正常名；真正的崩溃
-#    由 `panic'ed` / Guru / Backtrace 模式兜住，不靠复位原因重复计罪。
-RST_REASON_RE = re.compile(r"rst:0x[0-9a-fA-F]+\s*\(\s*([A-Za-z_0-9]+)\s*\)")
-RST_ABNORMAL_NAME_RE = re.compile(r"WDT|BROWNOUT|PANIC|INTRUSTED")
+# ── 复位原因显式分类表（2026-12-30 第十一次审计 P2-4）────────────────────────
+# 依据 ESP-IDF v6.1 `components/esp_rom/esp32s3/include/esp32s3/rom/rtc.h`
+# 的 `RESET_REASON` 枚举逐一归类，**不再用关键词子串猜测**：
+#   · 正常/预期：初次上电、软件复位（含崩溃后 esp_restart 的 RTC_SW_CPU_RESET）、
+#     深度睡眠唤醒、USB-UART/USB-JTAG 芯片复位（烧录/冷启动抓日志会触发）。
+#   · 异常：所有 WDT、欠压、时钟/电源毛刺、eFuse CRC、入侵检测复位。
+#   · 未列名：严格模式判失败（避免新原因名静默漏报）。
+# ⚠️ 长跑期间**任何第二次启动**都独立判失败（P2-3），不靠复位原因判断是否重启。
+RST_REASON_RE = re.compile(r"rst:0x([0-9a-fA-F]+)\s*\(\s*([A-Za-z_0-9]+)\s*\)")
+RST_NORMAL_REASONS = frozenset({
+    "NO_MEAN", "POWERON_RESET", "RTC_SW_SYS_RESET", "DEEPSLEEP_RESET",
+    "RTC_SW_CPU_RESET", "USB_UART_CHIP_RESET", "USB_JTAG_CHIP_RESET",
+})
+RST_ABNORMAL_REASONS = frozenset({
+    "TG0WDT_SYS_RESET", "TG1WDT_SYS_RESET", "RTCWDT_SYS_RESET",
+    "INTRUSION_RESET", "TG0WDT_CPU_RESET", "RTCWDT_CPU_RESET",
+    "RTCWDT_BROWN_OUT_RESET", "RTCWDT_RTC_RESET", "TG1WDT_CPU_RESET",
+    "SUPER_WDT_RESET", "GLITCH_RTC_RESET", "EFUSE_RESET",
+    "POWER_GLITCH_RESET",
+})
+# LORA 白名单 ARQ 告警分类正则（用于持续异常统计，不改变"豁免"语义）
+LORA_RETRANS_RE = re.compile(r"LORA: .*重传 #")
+LORA_UNACKED_RE = re.compile(r"LORA: .*未确认（")
+LORA_FALLBACK_RE = re.compile(r"LORA: .*定向连续 3 帧失败")
 
 # ── 崩溃类关键词 ──────────────────────────────────────────────────────────────
 # 注意：`panic` 单价词会误命中 TWDT 配置横幅
@@ -185,6 +215,12 @@ LOG_TAG_RE = re.compile(r"^\s*[EWI] \(\d+\)\s*([^:]*?)\s*:")
 NETWORK_TAGS = {"mqtt_client", "wifi", "esp_netif", "esp-tls",
                 "esp_http_client", "lwip", "sntp", "esp_sntp",
                 "transport_base", "transport", "esp_transport"}
+# 恢复证据必须**按错误组件分层匹配**（第十一次审计 P2-5）：
+# Wi-Fi 重获 IP 不能证明 MQTT Broker 已恢复；MQTT 重连也不能替代 Wi-Fi 链路证据。
+NET_WIFI_TAGS = {"wifi", "esp_netif"}
+NET_MQTT_TAGS = {"mqtt_client", "esp-tls", "transport_base",
+                 "transport", "esp_transport", "esp_http_client"}
+NET_GENERIC_TAGS = {"lwip", "sntp", "esp_sntp"}  # 任一层恢复均可
 
 
 @dataclass
@@ -278,7 +314,19 @@ class Report:
     w_whitelisted_n: int = 0          # 白名单内 W 条数（固有/探针预期）
     w_unknown_n: int = 0              # 白名单外 W 条数（严格模式判失败）
     w_unknown_lines: list[str] = field(default_factory=list)
+    w_lora_retrans: int = 0           # 白名单内 LORA ARQ 重传次数
+    w_lora_unacked: int = 0           # 白名单内 LORA ARQ 未确认次数
+    w_lora_fallback: int = 0          # 白名单内 LORA 回退广播次数
+    w_lora_streak_max: int = 0        # 最长连续 LORA ARQ 告警行数
+    lora_abnormal: str = ""           # 非空 = 报告中显著的 LoRa 链路异常结论
     rst_abnormal: list[str] = field(default_factory=list)  # 异常复位原因行
+    rst_unknown: list[str] = field(default_factory=list)   # 未归类复位原因行
+    boot_records: list[str] = field(default_factory=list)  # ELF SHA 启动记录
+    rst_records: list[str] = field(default_factory=list)   # rst:0x… 启动记录
+    diag_non_monotonic: list[tuple[int, int]] = field(default_factory=list)
+    net_group_e_count: dict[str, int] = field(default_factory=dict)
+    net_group_recovered: dict[str, int] = field(default_factory=dict)
+    short_test: bool = False          # 严格模式但 --min-duration-hours 0（关闭时长判据）
     hb_rows_n: int = 0
 
     boot_done_ms: int = 0
@@ -296,15 +344,62 @@ def _kv_ints(s: str) -> dict[str, int]:
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", s)}
 
 
+def _normalize_sha_prefix(raw: object) -> str:
+    """校验 --expect-sha：去 0x 后必须是 8..64 位十六进制，拒绝空前缀/非法字符。
+
+    第十一次审计 P2-1：`--expect-sha 0x` 去前缀后得到 `""`，
+    Python 的 `str.startswith("")` 恒真 ⇒ 身份校验形同虚设。
+    """
+    if raw is None:
+        raise ValueError("--expect-sha 不能为空")
+    pfx = str(raw).strip().lower()
+    if pfx.startswith("0x"):
+        pfx = pfx[2:]
+    if not SHA_PREFIX_RE.fullmatch(pfx):
+        raise ValueError(
+            f"--expect-sha 非法：{raw!r}（去 0x 后须为 8–64 位十六进制）")
+    return pfx
+
+
+def _parse_duration_hours(raw: str) -> float:
+    """校验 --min-duration-hours：有限非负数；0 仅表示显式关闭时长判据。
+
+    第十一次审计 P2-2：负数可绕过 `if min_duration_ms > 0`；
+    nan/inf 转 int 会抛未捕获异常。
+    """
+    try:
+        v = float(raw)
+    except (TypeError, ValueError) as e:
+        raise argparse.ArgumentTypeError(
+            f"--min-duration-hours 非法：{raw!r}（须为有限非负数）") from e
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError(
+            f"--min-duration-hours 非法：{raw!r}（须为有限非负数；0=短测模式）")
+    return v
+
+
+def _net_group_of(tag: str | None) -> str | None:
+    if tag in NET_WIFI_TAGS:
+        return "wifi"
+    if tag in NET_MQTT_TAGS:
+        return "mqtt"
+    if tag in NET_GENERIC_TAGS:
+        return "generic"
+    return None
+
+
 def analyse(path: pathlib.Path, expect_sha: str | None,
             exclude_marks: list[str] | None = None,
             expect_overwritten: bool = False,
             expect_drain: bool = False,
             strict: bool = True,
             min_duration_ms: int = 0) -> Report:
+    if min_duration_ms < 0:
+        raise ValueError("--min-duration-hours 不得为负数")
+    sha_pfx = _normalize_sha_prefix(expect_sha) if expect_sha is not None else None
     lines, nbytes, nuls = _read_lines(path)
     r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls,
-               strict=strict)
+               strict=strict, short_test=(strict and min_duration_ms == 0))
 
     # ── 0. 标记过滤（注入短测用；统计必须在过滤前做）──────────────────────────
     # 注入行**刻意**带 `DRILL` 标记，`--exclude-mark` 把它们从 E/W 计数与崩溃
@@ -326,22 +421,27 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.boot_ts_ms = int(m.group(1))
             r.boot_done_ms = int(m.group(2))
             break
+    if strict and not r.boot_ts_ms:
+        r.failures.append(
+            "缺少「引导完成」标记（严格验收要求稳态基线自引导完成起算，不得退回全量样本）")
 
-    # ── 1. 固件身份 ───────────────────────────────────────────────────────────
+    # ── 1. 固件身份 + 单一连续启动周期（第十一次审计 P2-1 / P2-3）──────────────
     for l in lines:
         m = re.search(r"ELF file SHA256:\s*([0-9a-fA-F]+)", l)
-        if m and not r.fw_sha:
-            r.fw_sha = m.group(1)
+        if m:
+            r.boot_records.append(m.group(1))
+            if not r.fw_sha:
+                r.fw_sha = m.group(1)
+        if RST_REASON_RE.search(l):
+            r.rst_records.append(l.strip()[:160])
     if not r.fw_sha:
         msg = "日志中未见 `ELF file SHA256`（采集起点晚于引导打印？）"
         if strict:
             r.failures.append("日志中未见 `ELF file SHA256`（严格验收要求可追溯固件身份）")
         else:
             r.notes.append(msg)
-    if expect_sha is not None and str(expect_sha).strip():
-        pfx = str(expect_sha).strip().lower()
-        pfx = pfx[2:] if pfx.startswith("0x") else pfx
-        r.fw_sha_ok = bool(r.fw_sha) and r.fw_sha.lower().startswith(pfx)
+    if sha_pfx is not None:
+        r.fw_sha_ok = bool(r.fw_sha) and r.fw_sha.lower().startswith(sha_pfx)
         if not r.fw_sha_ok:
             r.failures.append(
                 f"固件身份不符：日志 {r.fw_sha or '(未找到)'} vs 期望前缀 {expect_sha}"
@@ -349,32 +449,43 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
     elif strict:
         r.fw_sha_ok = False
         r.failures.append("严格验收模式必须提供 --expect-sha（固件身份未校验，不得判 PASS）")
+    if strict:
+        if len(r.boot_records) > 1:
+            r.failures.append(
+                f"日志含 {len(r.boot_records)} 条 `ELF file SHA256` 启动记录"
+                "（多次启动拼接 ⇒ 非单次连续长跑，不得以累计跨度量 24 h）")
+        if len(r.rst_records) > 1:
+            r.failures.append(
+                f"日志含 {len(r.rst_records)} 条 `rst:0x…` 启动记录"
+                "（长跑期间发生复位/重启 ⇒ 非单次连续长跑）")
 
-    # ── 2. E / W 级（E 按 TAG 分层：项目自身 vs 上游网络组件；W 按白名单）──────
+    # ── 2. E / W 级（E 按 TAG 分层 + 按组件类匹配恢复证据；W 白名单 + LORA 持续统计）─
     r.mqtt_connects = sum(1 for l in lines if "MQTT: 已连上 broker" in l)
     r.mqtt_disconnects = sum(1 for l in lines if "MQTT: 与 broker 断开" in l)
-    last_net_err_ts = 0
-    # 恢复证据事件（带时序）：最后一次链路 E **之后**必须再见其一
-    #   · `MQTT: 已连上 broker`（esp-mqtt 自愈）
-    #   · `已连接，IP:`（Wi-Fi 层重连成功）
-    #   · DIAG: mqtt 行 连接=1（采样口径的连接态）
-    net_recover_events: list[int] = []
+    # 第十一次审计 P2-5：按组件类分别记录最后一次错误时刻，恢复证据不得跨层顶替
+    last_net_err_ts_by_group: dict[str, int] = {}
+    lora_arq_streak = 0
     for l in lines:
         s = l.strip()
         m = LOG_TS_RE.match(s)
         if not m:
             continue
         lvl = m.group(1)
+        t = int(m.group(2))
         tag = None
         if lvl in ("E", "W"):
             tm = LOG_TAG_RE.match(s)
             tag = tm.group(1) if tm else "?"
+        is_lora_arq = False
         if lvl == "E":
             r.e_count += 1
             r.e_by_tag[tag] = r.e_by_tag.get(tag, 0) + 1
-            if tag in NETWORK_TAGS:
+            grp = _net_group_of(tag)
+            if grp:
                 r.e_network.append(s[:200])
-                last_net_err_ts = max(last_net_err_ts, int(m.group(2)))
+                r.net_group_e_count[grp] = r.net_group_e_count.get(grp, 0) + 1
+                last_net_err_ts_by_group[grp] = max(
+                    last_net_err_ts_by_group.get(grp, 0), t)
             else:
                 r.e_own += 1
                 if len(r.e_own_lines) < 20:
@@ -387,24 +498,42 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
                 r.w_lines.append(s[:200])
             if any(p.search(s) for p in W_WHITELIST_PATTERNS):
                 r.w_whitelisted_n += 1
+                if LORA_RETRANS_RE.search(s):
+                    r.w_lora_retrans += 1
+                    is_lora_arq = True
+                elif LORA_UNACKED_RE.search(s):
+                    r.w_lora_unacked += 1
+                    is_lora_arq = True
+                elif LORA_FALLBACK_RE.search(s):
+                    r.w_lora_fallback += 1
+                    is_lora_arq = True
             else:
                 r.w_unknown_n += 1
                 if len(r.w_unknown_lines) < 20:
                     r.w_unknown_lines.append(s[:200])
-        r.last_ts_ms = max(r.last_ts_ms, int(m.group(2)))
+        if is_lora_arq:
+            lora_arq_streak += 1
+            r.w_lora_streak_max = max(r.w_lora_streak_max, lora_arq_streak)
+        else:
+            lora_arq_streak = 0
+        r.last_ts_ms = max(r.last_ts_ms, t)
 
-    # 恢复证据事件采集（独立小扫描，与 E/W 循环解耦）
+    # 分层恢复证据事件（独立小扫描，与 E/W 循环解耦）
+    wifi_recover_events: list[int] = []
+    mqtt_recover_events: list[int] = []
     for l in lines:
         s = l.strip()
         tm = re.search(r"\((\d+)\)", s)
         if not tm:
             continue
         t = int(tm.group(1))
-        if "MQTT: 已连上 broker" in s or "已连接，IP" in s:
-            net_recover_events.append(t)
+        if "已连接，IP" in s:
+            wifi_recover_events.append(t)
+        if "MQTT: 已连上 broker" in s:
+            mqtt_recover_events.append(t)
         elif (m := re.search(r"DIAG: mqtt: (.+)$", s)) and \
                 _kv_ints(m.group(1)).get("连接", 0) == 1:
-            net_recover_events.append(t)
+            mqtt_recover_events.append(t)
 
     if r.e_own > 0:
         r.failures.append(f"项目自身 TAG 的 E 级日志 {r.e_own} 条（判据 = 0）")
@@ -412,21 +541,39 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         r.failures.append(
             f"未经白名单的 W 级告警 {r.w_unknown_n} 条（判据 = 0；"
             f"固有/探针预期告警已列入 W_WHITELIST_PATTERNS）")
-    if r.e_network:
-        tags = "、".join(sorted({(LOG_TAG_RE.match(x) or [None, "?"])[1]  # type: ignore[index]
-                                 for x in r.e_network}))
-        recovered_after = [t for t in net_recover_events
-                           if last_net_err_ts and t > last_net_err_ts]
+    group_evidence = {
+        "wifi": (wifi_recover_events, "`已连接，IP`（Wi-Fi 层重获 IP）"),
+        "mqtt": (mqtt_recover_events, "`MQTT: 已连上 broker` / `DIAG: mqtt 连接=1`"),
+        "generic": (wifi_recover_events + mqtt_recover_events,
+                    "Wi-Fi 重获 IP 或 MQTT 重连"),
+    }
+    for grp in ("wifi", "mqtt", "generic"):
+        last_err = last_net_err_ts_by_group.get(grp, 0)
+        if not last_err:
+            continue
+        events, need = group_evidence[grp]
+        recovered_after = [t for t in events if t > last_err]
         if recovered_after:
+            r.net_group_recovered[grp] = max(recovered_after)
             r.notes.append(
-                f"ℹ️ 上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），"
-                f"最后一次链路错误 t={last_net_err_ts} ms **之后** t={max(recovered_after)} ms "
-                f"再见恢复证据 ⇒ 链路自愈，不算失败")
+                f"ℹ️ 上游网络组件 [{grp}] E 级 {r.net_group_e_count[grp]} 条，"
+                f"最后一次错误 t={last_err} ms **之后** t={max(recovered_after)} ms "
+                f"再见对应层恢复证据（{need}）⇒ 该层自愈")
         else:
             r.failures.append(
-                f"上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），但最后一次"
-                f"链路错误 t={last_net_err_ts} ms 之后**无任何恢复证据**"
-                f"（`已连上 broker`/`已连接，IP`/mqtt 连接=1 均无）⇒ 链路未恢复")
+                f"上游网络组件 [{grp}] E 级 {r.net_group_e_count[grp]} 条，但最后一次"
+                f"错误 t={last_err} ms 之后**无任何恢复证据**"
+                f"（需要 {need}）⇒ 该层未恢复")
+    lora_total = r.w_lora_retrans + r.w_lora_unacked + r.w_lora_fallback
+    if (lora_total >= LORA_ARQ_WARN_LIMIT or
+            r.w_lora_streak_max >= LORA_ARQ_STREAK_LIMIT or
+            r.w_lora_fallback >= 3):
+        r.lora_abnormal = (
+            f"⚠️ LoRa 探针链路持续异常：白名单内 ARQ 告警 {lora_total} 条"
+            f"（重传 {r.w_lora_retrans} / 未确认 {r.w_lora_unacked} / "
+            f"回退广播 {r.w_lora_fallback}），最长连续 {r.w_lora_streak_max} 行"
+            "；属可选模块链路异常，不阻塞整机验收，但需人工检查天线/对端")
+        r.notes.append(r.lora_abnormal)
 
     # ── 3. 崩溃迹象（必须用带上下文的模式，不能用裸 ping 'panic'）─────────────
     for name, pat in CRASH_PATTERNS:
@@ -436,15 +583,27 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         if n:
             r.failures.append(f"崩溃迹象「{name}」命中 {n} 次")
 
-    # 异常复位原因分类（第十次审计 P3：不能只盯 rst:0xc/0x7 两个裸值）
+    # 复位原因显式表分类（第十一次审计 P2-4：对照 IDF 6.1 ESP32-S3 rom/rtc.h）
     for l in lines:
-        if (m := RST_REASON_RE.search(l)) and \
-                RST_ABNORMAL_NAME_RE.search(m.group(1)):
+        m = RST_REASON_RE.search(l)
+        if not m:
+            continue
+        code, reason = m.group(1).lower(), m.group(2)
+        if reason in RST_ABNORMAL_REASONS:
             r.rst_abnormal.append(l.strip()[:160])
+        elif reason not in RST_NORMAL_REASONS:
+            r.rst_unknown.append(l.strip()[:160])
     if r.rst_abnormal:
         r.failures.append(
-            f"异常复位原因 {len(r.rst_abnormal)} 次（rst:0x… reason 含 "
-            f"WDT/BROWNOUT/PANIC/INTRUSTED）：{r.rst_abnormal[:3]}")
+            f"异常复位原因 {len(r.rst_abnormal)} 次（rst:0x… ∈ "
+            f"RST_ABNORMAL_REASONS）：{r.rst_abnormal[:3]}")
+    if r.rst_unknown:
+        msg = (f"未归类的复位原因 {len(r.rst_unknown)} 次"
+               f"（不在 ESP32-S3 ROM 正常/异常表里）：{r.rst_unknown[:3]}")
+        if strict:
+            r.failures.append(msg + "（严格验收不得静默放行未知原因）")
+        else:
+            r.notes.append(msg)
 
     # ── 4. diag 行节奏（主循环存活判据；稳态基线自「引导完成」起算）────────────
     ts_all = [int(m.group(1)) for l in lines
@@ -454,12 +613,19 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         r.diag_boot_rows_n = len(ts_all) - len(ts)
     else:
         ts = ts_all
-        if strict:
-            r.notes.append("未见「引导完成」行 ⇒ diag 基线无法排除启动期（按全量判）")
+        r.notes.append("未见「引导完成」行 ⇒ diag 基线无法排除启动期（按全量判）")
     r.diag_n = len(ts)
     r.diag_last_ts_ms = ts[-1] if ts else 0
     if len(ts) >= 2:
         d = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
+        # 第十一次审计 P2-3：DIAG 时间戳是设备 uptime，重启会回退；负/零间隔
+        # 绝不能只当"没超 3000ms"放过 ⇒ 判当前日志非单次连续长跑。
+        r.diag_non_monotonic = [(ts[i], d[i]) for i in range(len(d)) if d[i] <= 0]
+        if r.diag_non_monotonic:
+            r.failures.append(
+                f"DIAG 时间戳非严格单调递增 {len(r.diag_non_monotonic)} 处"
+                f"（首处 t={r.diag_non_monotonic[0][0]} ms 间隔 "
+                f"{r.diag_non_monotonic[0][1]} ms ⇒ 复位/拼接，非单次连续长跑）")
         r.diag_span_ms = ts[-1] - ts[0]
         r.steady_duration_ms = r.diag_span_ms
         r.diag_avg_ms = r.diag_span_ms / len(d)
@@ -648,13 +814,25 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         if dt > 0:
             r.hb_rates = {k: (k1[k] - k0[k]) / dt for k in k1 if k in k0}
         if strict:
-            req_hb = ("hb_sensor_attitude", "hb_env_aht20", "hb_env_bmp280", "hb_wifi_link")
-            miss = [k for k in req_hb if k not in r.hb_first]
-            if miss:
-                r.failures.append(f"心跳计数缺少字段：{'/'.join(miss)}")
-            # 第十次审计 P2-3：所有必查心跳源都必须**有增长**，缺一即失败
+            # 第十一次审计 P2-6：首条、末条以及**每条有效采样行**都必须字段完整，
+            # 否则末条缺字段会让 `k in k0 and k in k1` 直接跳过增长判定。
+            miss_first = [k for k in REQ_HB_FIELDS if k not in k0]
+            miss_last = [k for k in REQ_HB_FIELDS if k not in k1]
+            if miss_first:
+                r.failures.append(f"首条心跳缺少字段：{'/'.join(miss_first)}")
+            if miss_last:
+                r.failures.append(f"末条心跳缺少字段：{'/'.join(miss_last)}")
+            incomplete = [(t, [k for k in REQ_HB_FIELDS if k not in _kv_ints(s)])
+                          for t, s in hb_rows]
+            incomplete = [(t, miss) for t, miss in incomplete if miss]
+            if incomplete:
+                r.failures.append(
+                    f"心跳采样行字段不完整 {len(incomplete)}/{len(hb_rows)} 条"
+                    f"（首例 t={incomplete[0][0]} ms 缺 "
+                    f"{'/'.join(incomplete[0][1])}）")
+            # 所有必查心跳源都必须**有增长**，缺一即失败
             # （attitude 停滞=假活；env/wifi 停滞=对应子系统挂死但主循环还活着）
-            for k in req_hb:
+            for k in REQ_HB_FIELDS:
                 if k in k0 and k in k1 and k1[k] - k0[k] <= 0:
                     r.failures.append(f"心跳 {k} 计数无增长（{k0[k]} → {k1[k]}；停滞/假活判据）")
             if dt <= 0:
@@ -790,11 +968,16 @@ def render(r: Report, expect_sha: str | None) -> str:
     if r.steady_duration_ms:
         A(f"有效时长  : {r.steady_duration_ms / 3600000:.2f} h"
           f"（稳态采样跨度；验收要求见 --min-duration-hours）")
+    A(f"启动记录  : ELF SHA {len(r.boot_records)} 条 / rst:0x… {len(r.rst_records)} 条"
+      f"   {'✅ 单一启动周期' if len(r.boot_records) <= 1 and len(r.rst_records) <= 1 and not r.diag_non_monotonic else '❌ 非单一连续运行'}")
     A("")
 
-    # 固件身份
-    A(f"验收模式  : {'严格（默认：身份/观测缺项/阈值均判失败）' if r.strict else '历史宽松（--legacy）'}")
-    if expect_sha and str(expect_sha).strip():
+    # 固件身份与模式
+    mode = ("历史宽松（--legacy）" if not r.strict else
+            "短测（--min-duration-hours 0：**时长判据已关闭，非正式 24 h 验收**）"
+            if r.short_test else "严格正式验收（身份/观测/时长/连续启动周期均判失败）")
+    A(f"验收模式  : {mode}")
+    if expect_sha is not None:
         mark = "✅" if r.fw_sha_ok else "❌"
         A(f"{mark} 固件身份 : {r.fw_sha or '(未找到)'}  期望前缀 = {expect_sha}")
     elif r.strict:
@@ -811,11 +994,19 @@ def render(r: Report, expect_sha: str | None) -> str:
     for l in r.e_network:
         A(f"      E(链路)> {l}")
     if r.e_network:
-        A(f"      ↳ 判据：链路 E 允许出现，但**最后一次错误之后必须有恢复证据**。"
+        A(f"      ↳ 判据：链路 E 允许出现，但**按错误组件分层、最后一次错误之后必须有对应层恢复证据**。"
           f"`已连上 broker` {r.mqtt_connects} 次 / 断连 {r.mqtt_disconnects} 次")
+        for grp, n in r.net_group_e_count.items():
+            rec = r.net_group_recovered.get(grp)
+            A(f"         [{grp:7s}] E={n}  最后错误后对应层恢复="
+              f"{'t=' + str(rec) + ' ms ✅' if rec else '无 ❌'}")
     A(f"ℹ️  W 级日志 : 共 {r.w_count} 条"
       f"（白名单内 {r.w_whitelisted_n} / 白名单外 {r.w_unknown_n}"
       f"{' —— ❌ 严格模式判失败' if r.w_unknown_n else ''}）")
+    A(f"   LORA ARQ 统计（白名单内）: 重传={r.w_lora_retrans} 未确认={r.w_lora_unacked} "
+      f"回退广播={r.w_lora_fallback} 最长连续={r.w_lora_streak_max}")
+    if r.lora_abnormal:
+        A(f"   {r.lora_abnormal}")
     for l in r.w_lines[:6]:
         A(f"      W(白名单)> {l}")
     for l in r.w_unknown_lines:
@@ -927,9 +1118,14 @@ def render(r: Report, expect_sha: str | None) -> str:
         A("📈 趋势参考完成（--legacy 历史宽松模式：**非正式验收结果**，不得用于验收判定；"
           "验收请用默认严格模式 + --expect-sha）")
         A("=" * 78)
+    elif r.short_test:
+        A("=" * 78)
+        A("🧪 短测判据通过（--min-duration-hours 0 已关闭时长判据；"
+          "**不得视为 24 h 正式验收通过**）")
+        A("=" * 78)
     else:
         A("=" * 78)
-        A("✅ 全部判据通过")
+        A("✅ 全部判据通过（严格正式验收）")
         A("=" * 78)
     return "\n".join(out)
 
@@ -1008,6 +1204,7 @@ def selftest() -> int:
       · 假阴性 —— 真缺陷没被报出来（比没有检查器更危险）
       · 假阳性 —— `panic=1` 配置横幅被当成真崩溃
     """
+    import subprocess
     import tempfile
 
     print("=" * 78)
@@ -1100,6 +1297,158 @@ def selftest() -> int:
     ok &= legacy_ok
     print(f"   {'✅' if legacy_ok else '❌'} --legacy 无失败项 ⇒ 只出「趋势参考」，不出 PASS")
 
+    # ══ 第十一次审计新增故障注入（P2-1..P2-6 / P3-1 / P3-2）══════════════════
+    print()
+    print("第十一次审计新增判据核对:")
+
+    # 干净基线日志（用于正向对照，避免其他缺陷干扰）
+    def clean_row(t: int, att: int, aht: int, bmp: int, wifi: int) -> str:
+        return (f"I ({t}) DIAG: 栈余量[wifi:2000B sensor:5000B usb:2000B app_main:2200B] "
+                f"| 堆 int=88K(块31K) psram=7352K(块7296K/块数3) "
+                f"| 历史最低 int=76539B 块=31744B\n"
+                f"I ({t}) HEARTBEAT: 心跳计数: hb_sensor_attitude={att} "
+                f"hb_env_aht20={aht} hb_env_bmp280={bmp} hb_wifi_link={wifi}\n")
+
+    CLEAN = ("I (400) boot: rst:0x1 (POWERON_RESET) 正常上电\n"
+             "I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+             "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
+             + clean_row(3000, 100, 10, 10, 3)
+             + clean_row(4000, 120, 11, 11, 4))
+
+    # P2-1：空/短/非法 SHA 前缀必须拒绝；合法前缀通过
+    for bad in ("0x", "", "1234", "0xzzzzzzzz", None):
+        try:
+            _normalize_sha_prefix(bad)
+            sha_ok = False
+        except ValueError:
+            sha_ok = True
+        ok &= sha_ok
+        print(f"   {'✅' if sha_ok else '❌'} --expect-sha {bad!r} ⇒ 拒绝空/非法前缀")
+    sha_good = _normalize_sha_prefix("0xDeAdBeEf") == "deadbeef"
+    ok &= sha_good
+    print(f"   {'✅' if sha_good else '❌'} --expect-sha 0xDeAdBeEf ⇒ 归一化为 deadbeef")
+
+    # P2-2：负数 / nan / inf 时长参数必须用法错误；0 保留为短测模式且不出正式 PASS
+    for bad in ("-1", "nan", "inf", "-inf", "abc"):
+        try:
+            _parse_duration_hours(bad)
+            dur_ok = False
+        except argparse.ArgumentTypeError:
+            dur_ok = True
+        ok &= dur_ok
+        print(f"   {'✅' if dur_ok else '❌'} --min-duration-hours {bad} ⇒ 用法错误")
+    rs = _analyse_text(CLEAN, expect_sha="710b9bb5a", min_duration_ms=0)
+    short_ok = (not rs.failures and rs.short_test and
+                "短测判据通过" in render(rs, "710b9bb5a") and
+                "全部判据通过（严格正式验收）" not in render(rs, "710b9bb5a"))
+    ok &= short_ok
+    print(f"   {'✅' if short_ok else '❌'} --min-duration-hours 0 ⇒ 短测模式，非 24h 正式 PASS")
+
+    # P2-3：两次启动拼接 / DIAG 时间戳倒退 ⇒ 判不连续
+    # 真实复位后设备 uptime 归零 ⇒ 第二段启动的时间戳会与第一段重叠/回退
+    two_boots = (CLEAN +
+                 "I (400) boot: rst:0x1 (POWERON_RESET) 第二次上电\n"
+                 "I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+                 "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
+                 + clean_row(3000, 100, 10, 10, 3)
+                 + clean_row(4000, 120, 11, 11, 4))
+    rt = _analyse_text(two_boots, expect_sha="710b9bb5a", min_duration_ms=0)
+    boot_ok = ("2 条 `ELF file SHA256` 启动记录" in "\n".join(rt.failures) and
+               "2 条 `rst:0x…` 启动记录" in "\n".join(rt.failures) and
+               "DIAG 时间戳非严格单调递增" in "\n".join(rt.failures))
+    ok &= boot_ok
+    print(f"   {'✅' if boot_ok else '❌'} 两次启动拼接日志（ELF SHA + rst + 时间倒退）⇒ 验收失败")
+    rollback = ("I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+                "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n"
+                + clean_row(3000, 100, 10, 10, 3)
+                + clean_row(2500, 120, 11, 11, 4))
+    rr = _analyse_text(rollback, expect_sha="710b9bb5a", min_duration_ms=0)
+    rb_ok = "DIAG 时间戳非严格单调递增" in "\n".join(rr.failures)
+    ok &= rb_ok
+    print(f"   {'✅' if rb_ok else '❌'} 单次启动内 DIAG 时间戳倒退 ⇒ 验收失败")
+
+    # P2-4：ESP32-S3 ROM 异常复位原因表（含 INTRUSION/下划线/GLITCH/EFUSE）
+    for reason in ("INTRUSION_RESET", "RTCWDT_BROWN_OUT_RESET",
+                   "GLITCH_RTC_RESET", "POWER_GLITCH_RESET", "EFUSE_RESET"):
+        rl = _analyse_text(
+            f"I (900) app_init: ELF file SHA256: 710b9bb5a00000000000000000000000000000000\n"
+            f"I (1000) boot: rst:0x14 ({reason}) 异常复位\n",
+            expect_sha="710b9bb5a", min_duration_ms=0)
+        hit = any("异常复位原因" in f for f in rl.failures)
+        ok &= hit
+        print(f"   {'✅' if hit else '❌'} {reason:24s} ⇒ 异常复位")
+    ru = _analyse_text(CLEAN.replace("POWERON_RESET", "FUTURE_UNKNOWN_RESET"),
+                       expect_sha="710b9bb5a", min_duration_ms=0)
+    unk_ok = "未归类的复位原因" in "\n".join(ru.failures)
+    ok &= unk_ok
+    print(f"   {'✅' if unk_ok else '❌'} 未列名复位原因 ⇒ 严格模式不放行")
+
+    # P2-5：网络恢复证据按组件匹配（Wi-Fi 拿 IP 不能顶替 MQTT 恢复）
+    mqtt_err = "E (5000) mqtt_client: No PING_RESP, disconnected\n"
+    rn_bad = _analyse_text(CLEAN + mqtt_err + "I (6000) wifi_manager: 已连接，IP: 192.168.1.5\n",
+                           expect_sha="710b9bb5a", min_duration_ms=0)
+    comp_bad = ("[mqtt]" in "\n".join(rn_bad.failures) and
+                "无任何恢复证据" in "\n".join(rn_bad.failures))
+    ok &= comp_bad
+    print(f"   {'✅' if comp_bad else '❌'} mqtt_client E 后仅重获 IP ⇒ 不判 MQTT 恢复")
+    rn_good = _analyse_text(CLEAN + mqtt_err + "I (6000) MQTT: 已连上 broker\n",
+                            expect_sha="710b9bb5a", min_duration_ms=0)
+    comp_good = not any("[mqtt]" in f for f in rn_good.failures)
+    ok &= comp_good
+    print(f"   {'✅' if comp_good else '❌'} mqtt_client E 后 Broker 重连 ⇒ 判 MQTT 恢复")
+
+    # P2-6：末条心跳缺字段 / BMP280 停滞
+    hb_miss_last = (CLEAN.replace("hb_env_bmp280=11 hb_wifi_link=4", "hb_wifi_link=4"))
+    rhl = _analyse_text(hb_miss_last, expect_sha="710b9bb5a", min_duration_ms=0)
+    last_ok = "末条心跳缺少字段：hb_env_bmp280" in "\n".join(rhl.failures)
+    ok &= last_ok
+    print(f"   {'✅' if last_ok else '❌'} 末条心跳缺 BMP280 ⇒ 验收失败")
+    hb_stall = CLEAN.replace("hb_env_bmp280=11 hb_wifi_link=4",
+                             "hb_env_bmp280=10 hb_wifi_link=4")
+    rhs = _analyse_text(hb_stall, expect_sha="710b9bb5a", min_duration_ms=0)
+    stall_ok = "hb_env_bmp280 计数无增长" in "\n".join(rhs.failures)
+    ok &= stall_ok
+    print(f"   {'✅' if stall_ok else '❌'} BMP280 心跳停滞 ⇒ 验收失败")
+
+    # P3-1：缺少「引导完成」标记 ⇒ 严格模式失败
+    rnb = _analyse_text(CLEAN.replace(
+        "I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）\n", ""),
+        expect_sha="710b9bb5a", min_duration_ms=0)
+    nb_ok = "缺少「引导完成」标记" in "\n".join(rnb.failures)
+    ok &= nb_ok
+    print(f"   {'✅' if nb_ok else '❌'} 缺少「引导完成」标记 ⇒ 严格模式失败")
+
+    # P3-2：LORA ARQ 白名单告警持续 ⇒ 显著异常提示，但不阻塞整机验收
+    lora_many = CLEAN + "".join(
+        f"W ({5000 + i}) LORA: R9 S9 SEQ={i} 未确认（重传上限）\n"
+        for i in range(LORA_ARQ_WARN_LIMIT))
+    rlo = _analyse_text(lora_many, expect_sha="710b9bb5a", min_duration_ms=0)
+    lora_ok = (bool(rlo.lora_abnormal) and
+               "LoRa 探针链路持续异常" in "\n".join(rlo.notes) and
+               not any("未经白名单的 W" in f for f in rlo.failures))
+    ok &= lora_ok
+    print(f"   {'✅' if lora_ok else '❌'} LORA ARQ 持续告警 ⇒ 显著提示且不阻塞整机验收")
+
+    # CLI 端到端参数校验（退出码 2，无未捕获异常堆栈）
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8", newline="\n") as fh:
+        fh.write(CLEAN)
+        cli_tmp = pathlib.Path(fh.name)
+    try:
+        for label, extra in (("--expect-sha 0x", ["--expect-sha", "0x"]),
+                             ("--min-duration-hours -1", ["--min-duration-hours", "-1"]),
+                             ("--min-duration-hours nan", ["--min-duration-hours", "nan"]),
+                             ("--min-duration-hours inf", ["--min-duration-hours", "inf"])):
+            p = subprocess.run(
+                [sys.executable, str(pathlib.Path(__file__)), "--log", str(cli_tmp)] + extra,
+                capture_output=True, text=True, check=False)
+            cli_ok = (p.returncode == 2 and "Traceback" not in p.stderr and
+                      ("错误：" in p.stderr or "error:" in p.stderr))
+            ok &= cli_ok
+            print(f"   {'✅' if cli_ok else '❌'} CLI {label:28s} ⇒ RC=2，无异常堆栈")
+    finally:
+        cli_tmp.unlink(missing_ok=True)
+
     print()
     print(f"判据不通过清单共 {len(r.failures)} 项:")
     for f in r.failures:
@@ -1115,8 +1464,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="长跑日志只读判据检查器（不写文件、不碰串口）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="退出码：0=严格模式全通过，1=有判据不通过，2=用法/文件错误，"
-               "3=legacy 趋势参考（非验收通过）",
+        epilog="退出码：0=严格正式验收通过，1=有判据不通过，2=用法/文件错误，"
+               "3=legacy 趋势参考（非验收通过），4=短测通过（时长判据关闭，非正式验收）",
     )
     ap.add_argument("--log", default=DEFAULT_LOG, help=f"日志路径（默认 {DEFAULT_LOG}）")
     ap.add_argument("--expect-sha", default=None,
@@ -1136,10 +1485,10 @@ def main() -> int:
                     help="历史宽松模式：不强制 --expect-sha、缺少关键观测仅提示"
                          "（兼容旧短测日志；**永不输出 PASS、退出码恒为 3**，"
                          "验收必须用默认严格模式）")
-    ap.add_argument("--min-duration-hours", type=float,
+    ap.add_argument("--min-duration-hours", type=_parse_duration_hours,
                     default=MIN_DURATION_HOURS_DEFAULT,
-                    help=f"严格模式的最低有效时长（小时，稳态采样跨度）；"
-                         f"0 = 关闭时长判据（自检/短测用）。默认 "
+                    help=f"严格模式的最低有效时长（小时，有限非负数，稳态采样跨度）；"
+                         f"0 = 显式关闭时长判据（短测模式，**非正式验收**）。默认 "
                          f"{MIN_DURATION_HOURS_DEFAULT}")
     args = ap.parse_args()
 
@@ -1156,18 +1505,27 @@ def main() -> int:
                     strict=not args.legacy,
                     min_duration_ms=int(args.min_duration_hours * 3_600_000)
                     if not args.legacy else 0)
-    except OSError as e:
-        print(f"错误：读取失败 {e}", file=sys.stderr)
+    except (OSError, ValueError) as e:
+        print(f"错误：{e}", file=sys.stderr)
         return 2
 
     if args.json:
         payload = {
             "log": r.log, "total_bytes": r.total_bytes, "total_lines": r.total_lines,
             "last_ts_ms": r.last_ts_ms, "fw_sha": r.fw_sha,
-            "strict": r.strict, "fw_sha_ok": r.fw_sha_ok,
+            "strict": r.strict, "short_test": r.short_test, "fw_sha_ok": r.fw_sha_ok,
             "boot_ts_ms": r.boot_ts_ms, "steady_duration_ms": r.steady_duration_ms,
+            "boot_records_n": len(r.boot_records), "rst_records_n": len(r.rst_records),
+            "diag_non_monotonic": r.diag_non_monotonic,
             "w_whitelisted_n": r.w_whitelisted_n, "w_unknown_n": r.w_unknown_n,
-            "rst_abnormal": r.rst_abnormal,
+            "lora_arq": {
+                "retrans": r.w_lora_retrans, "unacked": r.w_lora_unacked,
+                "fallback": r.w_lora_fallback, "streak_max": r.w_lora_streak_max,
+                "abnormal": r.lora_abnormal,
+            },
+            "net_group_e_count": r.net_group_e_count,
+            "net_group_recovered": r.net_group_recovered,
+            "rst_abnormal": r.rst_abnormal, "rst_unknown": r.rst_unknown,
             "e_count": r.e_count, "w_count": r.w_count, "w_lines": r.w_lines,
             "crashes": r.crashes, "diag": {
                 "n": r.diag_n, "span_ms": r.diag_span_ms, "avg_ms": round(r.diag_avg_ms, 1),
@@ -1221,14 +1579,17 @@ def main() -> int:
     else:
         print(render(r, args.expect_sha))
 
-    # 退出码（第十次审计 P2-1）：legacy **永不**代表验收成功
-    #   0 = 严格模式全部判据通过
+    # 退出码（第十/十一次审计）：legacy 与短测**永不**代表正式验收成功
+    #   0 = 严格正式验收全部判据通过（含 24h 时长与单一连续启动周期）
     #   1 = 有判据不通过（严格或 legacy 均可能）
     #   2 = 用法 / 文件错误
-    #   3 = legacy 趋势参考完成（**不是**验收通过，自动化脚本不得当 PASS 处理）
+    #   3 = legacy 趋势参考完成（非正式验收）
+    #   4 = 短测判据通过（时长判据已关闭，非正式验收）
     if not r.strict:
         return 3
-    return 1 if r.failures else 0
+    if r.failures:
+        return 1
+    return 4 if r.short_test else 0
 
 
 if __name__ == "__main__":
