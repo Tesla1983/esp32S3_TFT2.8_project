@@ -50,23 +50,26 @@
 
 退出码
 ======
-    0 = 全部判据通过
+    0 = 严格模式全部判据通过
     1 = 有判据不通过（明细见输出）
     2 = 用法 / 文件错误
+    3 = --legacy 趋势参考完成（**不是**验收通过；自动化脚本不得当 PASS 处理）
 
 判据来源与阈值
 ==============
 | 判据                     | 阈值                                   | 依据 |
 |--------------------------|----------------------------------------|------|
 | 固件身份                 | **严格模式必须提供** `--expect-sha` 且日志 ELF SHA 前缀匹配（缺失＝失败） | stability-acceptance §2/§6 |
-| E 级日志                 | 项目自身 TAG == 0（上游网络组件 E 需有恢复证据） | robustness §P0-1 第 1 条 |
-| 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0 | 同上第 2 条 |
-| diag 行                | 严格模式：采样 >= 2 且最大间隔 <= 3000 ms、末尾不得中断 > 3000 ms | stability-acceptance §6 |
-| 任务栈余量（按任务）     | wifi>=1536 / sensor>=4096 / usb>=1536 / app_main>=1536 B；未列名任务 >=512 B；缺失＝失败（严格） | stability-acceptance §6 |
+| 有效时长                 | 稳态采样跨度 >= `--min-duration-hours`（默认 24 h；0=关闭，自检/短测用） | stability-acceptance §5 P1 |
+| E 级日志                 | 项目自身 TAG == 0；上游网络组件 E 的**最后一次错误之后**必须有恢复证据（时序核对，不得借用更早的成功） | robustness §P0-1 第 1 条 |
+| W 级日志                 | 白名单（启动期固有 + LORA 探针 ARQ 预期）之外 == 0；不整 TAG 豁免 | stability-acceptance §5 |
+| 崩溃迹象                 | Guru/abort/assert/Backtrace/panic(真崩溃)/WDT/Prohibited 全 0；`rst:0xN (REASON)` 名含 WDT/BROWNOUT/PANIC/INTRUSTED 判异常复位 | 同上第 2 条 |
+| diag 行                | 严格模式：**引导完成后**采样 >= 2 且最大间隔 <= 3000 ms、末尾不得中断 > 3000 ms | stability-acceptance §6 |
+| 任务栈余量（按任务）     | wifi>=1536 / sensor>=4096 / usb>=1536 / app_main>=1536 B；未列名任务 >=512 B；缺失＝失败（严格）；启动期峰值单独留痕不混入稳态判据 | stability-acceptance §6 |
 | 内部堆最大空闲块         | >= 31K(31744 B) 且不下降；历史最低最大块不低于 31744 B | stability-acceptance §6 |
 | 内部堆「历史最低」       | 严格模式不得继续下探（末值 < 首值即失败） | stability-acceptance §6 |
 | PSRAM 最大空闲块         | >= 7200K 且相对引导完成后基线不下降（排除启动期分配瞬态） | stability-acceptance §6 |
-| 堆/栈/心跳采样数         | 严格模式各 >= 2 且心跳含 hb_sensor_attitude 等字段、计数有增长 | stability-acceptance §6 |
+| 堆/栈/心跳采样数         | 严格模式各 >= 2 且**四个必查心跳源全部有计数增长**（attitude 频率 >=5 Hz） | stability-acceptance §6 |
 | errlog 覆盖计数          | == 0（无记录被覆盖冲掉）；注入短测下加 `--expect-overwritten` 反转 | errlog 环容量契约 |
 | MQTT 在飞                | <= 1                                   | 三道阻塞阀设计上界 |
 | errlog 排空（仅注入短测）| `待上报` 末值 == 0（需 `--expect-drain`）| 「积累 → 上报 → 排空」闭环 |
@@ -75,9 +78,10 @@
 ==============================================
 - **esp-mqtt 自建的客户端任务**无公开句柄 API ⇒ 不在 diag 栈水位里，
   其栈只能靠组件自身日志。故栈判据的准确表述是「**diag 已登记的全部任务**」。
-- **`W (` 行不判失败**：启动期存在两条固有 W（wifi authmode 阈值、TWDT 未订阅跳过
-  一次），属设计预期。本工具把它们**列出来但不计失败**，以便人工区分"已知固有"
-  与"新增"。若出现**未见过**的 W 行，人工需要看一眼。
+- **W 级按白名单判**（2026-12-30 起）：启动期固有 W（wifi authmode 提示、TWDT 订阅前
+  喂狗、esp_pthread condattr）与 LORA 探针 ARQ 预期告警（重传/未确认/回退广播）在
+  `W_WHITELIST_PATTERNS` 白名单内；**白名单外的 W 在严格模式判失败**（不整 TAG 豁免，
+  LORA 的真故障——帧写出失败/UART 异常/自检 FAIL——不在白名单内）。
 - **服务器侧订阅**不在本工具范围内（本工具只看设备侧串口日志）。
   错误主题 `retain=0` ⇒ 服务器无订阅者时内容只在串口侧留痕，见 robustness §七·三。
 """
@@ -116,6 +120,33 @@ MIN_HEAP_SAMPLES = 2
 MIN_STACK_SAMPLES = 2
 MIN_HB_SAMPLES = 2
 INFLIGHT_MAX = 1            # MQTT 在飞条数上界
+# 严格验收模式的**最低有效时长**（stability-acceptance §5 P1 矩阵：24–72 h）。
+# 有效时长 = 稳态（「引导完成」之后）首个有效采样到最后一个有效采样。
+# 自检/短测用 analyse(min_duration_ms=0) 显式关闭，CLI 用 --min-duration-hours 覆盖。
+MIN_DURATION_HOURS_DEFAULT = 24.0
+
+# ── W 级白名单（2026-12-30 第十次审计 P2-4：文档「其余 W/E 判 0」必须落实）─────
+# 只豁免**逐条核对过**的固有/探针运行告警；未列名的 W 在严格模式判失败。
+# 🔴 不整 TAG 豁免：LORA 的「帧写出失败 / uart_read_bytes 返回异常 / 自检 FAIL /
+#    UART 驱动安装失败」等真故障**不在**白名单，E 级更是照常判（见 E 分层）。
+W_WHITELIST_PATTERNS = [
+    re.compile(r"wifi:.*authmode threshold"),                 # 启动期：OPEN→WPA2 提示
+    # ⚠️ 上面那条 authmode 告警在串口上可能与同毫秒的 BOOT 行交叉写入，
+    #    撕裂成 `W (t) wifi:I (t) BOOT: BMP280气压计就绪…`（run2 实测）——属捕获伪影。
+    re.compile(r"wifi:I \(\d+\) BOOT: BMP280气压计就绪"),
+    re.compile(r"TWDT: \[.*\] 尚未订阅 TWDT，喂狗跳过一次"),      # 启动期：订阅前的一次喂狗
+    re.compile(r"esp_pthread: pthread_condattr"),             # 启动期：IDF pthread 限制（3 条）
+    # LORA 探针运行期 ARQ 语义：重传/未确认/回退广播是探针的**预期行为**
+    re.compile(r"LORA: .*(重传 #|未确认（|定向连续 3 帧失败)"),
+]
+
+# ── 异常复位原因识别（2026-12-30 第十次审计 P3：不能只盯 rst:0xc/0x7）──────────
+# 解析 `rst:0xN (REASON)` 的 reason 名：命中这些关键词 = 异常复位（判失败）；
+# 其余（POWERON_RESET / SW_RESET / DEEPSLEEP_RESET / SW_CPU_RESET 等）= 正常/预期。
+# ⚠️ 崩溃后的 esp_restart 会打 `rst:0xc (SW_CPU_RESET)` —— 属正常名；真正的崩溃
+#    由 `panic'ed` / Guru / Backtrace 模式兜住，不靠复位原因重复计罪。
+RST_REASON_RE = re.compile(r"rst:0x[0-9a-fA-F]+\s*\(\s*([A-Za-z_0-9]+)\s*\)")
+RST_ABNORMAL_NAME_RE = re.compile(r"WDT|BROWNOUT|PANIC|INTRUSTED")
 
 # ── 崩溃类关键词 ──────────────────────────────────────────────────────────────
 # 注意：`panic` 单价词会误命中 TWDT 配置横幅
@@ -126,7 +157,7 @@ CRASH_PATTERNS = [
     ("abort()",         r"abort\(\)"),
     ("assert 失败",     r"assert failed|Assertion"),
     ("backtrace",       r"Backtrace:"),
-    ("panic 复位",      r"panic'ed|Core\s+\d+ panic|rst:0xc|rst:0x7"),
+    ("panic 复位",      r"panic'ed|Core\s+\d+ panic"),  # 复位原因由 RST_REASON_RE 分类
     ("TASK_WDT",        r"Task watchdog got triggered|TASK_WDT"),
     ("INT_WDT",         r"Interrupt wdt timeout|INT_WDT"),
     ("栈溢出",          r"stack smashing|Stack canary"),
@@ -233,6 +264,8 @@ class Report:
     strict: bool = True
     boot_ts_ms: int = 0            # 日志里「引导完成」行的绝对时间戳（ms）
     diag_last_ts_ms: int = 0
+    diag_boot_rows_n: int = 0      # 引导完成之前的 diag 行数（不参与稳态判据）
+    steady_duration_ms: int = 0    # 有效时长 = 稳态首末 diag 采样之差
     heap_rows_n: int = 0
     heap_int_block_first_k: int = 0   # 内部堆当前最大空闲块（K，引导后基线首值）
     heap_int_block_last_k: int = 0
@@ -241,6 +274,11 @@ class Report:
     heap_int_block_min_k: int = 0     # 引导后各样本当前最大块的最小值（K）
     psram_largest_min_k: int = 0      # 引导后各样本 PSRAM 最大块的最小值（K）
     stack_rows_n: int = 0
+    stacks_boot_min: dict[str, int] = field(default_factory=dict)  # 启动期各任务最低余量（风险信息）
+    w_whitelisted_n: int = 0          # 白名单内 W 条数（固有/探针预期）
+    w_unknown_n: int = 0              # 白名单外 W 条数（严格模式判失败）
+    w_unknown_lines: list[str] = field(default_factory=list)
+    rst_abnormal: list[str] = field(default_factory=list)  # 异常复位原因行
     hb_rows_n: int = 0
 
     boot_done_ms: int = 0
@@ -262,7 +300,8 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             exclude_marks: list[str] | None = None,
             expect_overwritten: bool = False,
             expect_drain: bool = False,
-            strict: bool = True) -> Report:
+            strict: bool = True,
+            min_duration_ms: int = 0) -> Report:
     lines, nbytes, nuls = _read_lines(path)
     r = Report(log=str(path), total_bytes=nbytes, total_lines=len(lines), nul_bytes=nuls,
                strict=strict)
@@ -311,15 +350,22 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         r.fw_sha_ok = False
         r.failures.append("严格验收模式必须提供 --expect-sha（固件身份未校验，不得判 PASS）")
 
-    # ── 2. E / W 级（E 按 TAG 分层：项目自身 vs 上游网络组件）──────────────────
+    # ── 2. E / W 级（E 按 TAG 分层：项目自身 vs 上游网络组件；W 按白名单）──────
     r.mqtt_connects = sum(1 for l in lines if "MQTT: 已连上 broker" in l)
     r.mqtt_disconnects = sum(1 for l in lines if "MQTT: 与 broker 断开" in l)
+    last_net_err_ts = 0
+    # 恢复证据事件（带时序）：最后一次链路 E **之后**必须再见其一
+    #   · `MQTT: 已连上 broker`（esp-mqtt 自愈）
+    #   · `已连接，IP:`（Wi-Fi 层重连成功）
+    #   · DIAG: mqtt 行 连接=1（采样口径的连接态）
+    net_recover_events: list[int] = []
     for l in lines:
         s = l.strip()
         m = LOG_TS_RE.match(s)
         if not m:
             continue
         lvl = m.group(1)
+        tag = None
         if lvl in ("E", "W"):
             tm = LOG_TAG_RE.match(s)
             tag = tm.group(1) if tm else "?"
@@ -328,6 +374,7 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.e_by_tag[tag] = r.e_by_tag.get(tag, 0) + 1
             if tag in NETWORK_TAGS:
                 r.e_network.append(s[:200])
+                last_net_err_ts = max(last_net_err_ts, int(m.group(2)))
             else:
                 r.e_own += 1
                 if len(r.e_own_lines) < 20:
@@ -338,22 +385,48 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             r.w_count += 1
             if len(r.w_lines) < 20:
                 r.w_lines.append(s[:200])
+            if any(p.search(s) for p in W_WHITELIST_PATTERNS):
+                r.w_whitelisted_n += 1
+            else:
+                r.w_unknown_n += 1
+                if len(r.w_unknown_lines) < 20:
+                    r.w_unknown_lines.append(s[:200])
         r.last_ts_ms = max(r.last_ts_ms, int(m.group(2)))
+
+    # 恢复证据事件采集（独立小扫描，与 E/W 循环解耦）
+    for l in lines:
+        s = l.strip()
+        tm = re.search(r"\((\d+)\)", s)
+        if not tm:
+            continue
+        t = int(tm.group(1))
+        if "MQTT: 已连上 broker" in s or "已连接，IP" in s:
+            net_recover_events.append(t)
+        elif (m := re.search(r"DIAG: mqtt: (.+)$", s)) and \
+                _kv_ints(m.group(1)).get("连接", 0) == 1:
+            net_recover_events.append(t)
 
     if r.e_own > 0:
         r.failures.append(f"项目自身 TAG 的 E 级日志 {r.e_own} 条（判据 = 0）")
+    if r.w_unknown_n > 0:
+        r.failures.append(
+            f"未经白名单的 W 级告警 {r.w_unknown_n} 条（判据 = 0；"
+            f"固有/探针预期告警已列入 W_WHITELIST_PATTERNS）")
     if r.e_network:
         tags = "、".join(sorted({(LOG_TAG_RE.match(x) or [None, "?"])[1]  # type: ignore[index]
                                  for x in r.e_network}))
-        if r.mqtt_connects >= 2:
+        recovered_after = [t for t in net_recover_events
+                           if last_net_err_ts and t > last_net_err_ts]
+        if recovered_after:
             r.notes.append(
-                f"ℹ️ 上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}）—— 属公网链路"
-                f"瞬态，非固件缺陷；已见 `已连上 broker` {r.mqtt_connects} 次"
-                f"（含首次）⇒ **自愈路径被真实触发并成功**，不算失败")
+                f"ℹ️ 上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），"
+                f"最后一次链路错误 t={last_net_err_ts} ms **之后** t={max(recovered_after)} ms "
+                f"再见恢复证据 ⇒ 链路自愈，不算失败")
         else:
             r.failures.append(
-                f"上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），但**未见任何"
-                f"重连成功**（`已连上 broker` 仅 {r.mqtt_connects} 次）⇒ 链路未恢复")
+                f"上游网络组件 E 级 {len(r.e_network)} 条（TAG: {tags}），但最后一次"
+                f"链路错误 t={last_net_err_ts} ms 之后**无任何恢复证据**"
+                f"（`已连上 broker`/`已连接，IP`/mqtt 连接=1 均无）⇒ 链路未恢复")
 
     # ── 3. 崩溃迹象（必须用带上下文的模式，不能用裸 ping 'panic'）─────────────
     for name, pat in CRASH_PATTERNS:
@@ -363,14 +436,32 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         if n:
             r.failures.append(f"崩溃迹象「{name}」命中 {n} 次")
 
-    # ── 4. diag 行节奏（主循环存活判据）───────────────────────────────────────
-    ts = [int(m.group(1)) for l in lines
-          if (m := re.match(r"\s*I \((\d+)\) DIAG: 栈余量", l))]
+    # 异常复位原因分类（第十次审计 P3：不能只盯 rst:0xc/0x7 两个裸值）
+    for l in lines:
+        if (m := RST_REASON_RE.search(l)) and \
+                RST_ABNORMAL_NAME_RE.search(m.group(1)):
+            r.rst_abnormal.append(l.strip()[:160])
+    if r.rst_abnormal:
+        r.failures.append(
+            f"异常复位原因 {len(r.rst_abnormal)} 次（rst:0x… reason 含 "
+            f"WDT/BROWNOUT/PANIC/INTRUSTED）：{r.rst_abnormal[:3]}")
+
+    # ── 4. diag 行节奏（主循环存活判据；稳态基线自「引导完成」起算）────────────
+    ts_all = [int(m.group(1)) for l in lines
+              if (m := re.match(r"\s*I \((\d+)\) DIAG: 栈余量", l))]
+    if r.boot_ts_ms:
+        ts = [t for t in ts_all if t >= r.boot_ts_ms]
+        r.diag_boot_rows_n = len(ts_all) - len(ts)
+    else:
+        ts = ts_all
+        if strict:
+            r.notes.append("未见「引导完成」行 ⇒ diag 基线无法排除启动期（按全量判）")
     r.diag_n = len(ts)
     r.diag_last_ts_ms = ts[-1] if ts else 0
     if len(ts) >= 2:
         d = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
         r.diag_span_ms = ts[-1] - ts[0]
+        r.steady_duration_ms = r.diag_span_ms
         r.diag_avg_ms = r.diag_span_ms / len(d)
         r.diag_equiv_hz = len(d) * 1000.0 / r.diag_span_ms if r.diag_span_ms else 0.0
         r.diag_max_ms = max(d)
@@ -386,10 +477,19 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
                 f"日志末尾 diag 中断：最后 diag 落后日志末尾 "
                 f"{r.last_ts_ms - r.diag_last_ts_ms} ms（>{GAP_FAIL_MS} ms）"
             )
+        # 最低有效时长（第十次审计 P2-2：采样数 ≥2 不等于跑够验收时长）
+        if min_duration_ms > 0:
+            msg = (f"有效时长 {r.steady_duration_ms / 3600000:.2f} h "
+                   f"（稳态 {ts[0]}→{ts[-1]} ms）< 要求 {min_duration_ms / 3600000:.1f} h")
+            if strict:
+                r.failures.append(msg + "（验收时长不足，不得判 PASS）")
+            else:
+                r.notes.append("ℹ️ " + msg)
     else:
         if strict:
             r.failures.append(
-                f"diag 采样点不足：{len(ts)} < {MIN_DIAG_SAMPLES}（关键观测缺失）"
+                f"diag 采样点不足：{len(ts)} < {MIN_DIAG_SAMPLES}"
+                f"（引导完成后有效采样；关键观测缺失）"
             )
         else:
             r.notes.append("diag 采样点不足 2 个 ⇒ 节奏判据未生效（长跑刚开始属正常）")
@@ -410,8 +510,11 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         base_rows = ([row for row in heap_rows if row[0] >= r.boot_ts_ms]
                      if r.boot_ts_ms else heap_rows)
         if not base_rows:
+            if strict:
+                r.failures.append("「引导完成」之后没有任何堆样本（引导期基线不可用）")
             base_rows = heap_rows
-        f, la = base_rows[0], heap_rows[-1]
+        r.heap_rows_n = len(base_rows)
+        f, la = base_rows[0], base_rows[-1]
         r.heap_int_first_k, r.heap_int_last_k = int(f[2]), int(la[2])
         r.heap_int_block_first_k, r.heap_int_block_last_k = int(f[3]), int(la[3])
         r.heap_int_min_ever_b, r.heap_int_min_ever_last_b = int(f[7]), int(la[7])
@@ -471,35 +574,60 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
         else:
             r.notes.append("未解析到堆水位行 ⇒ 堆判据未生效")
 
-    # ── 6. 各任务栈水位 ───────────────────────────────────────────────────────
-    stack_rows = re.findall(r"栈余量\[([^\]]*)\]", "\n".join(lines))
-    parsed = [dict(re.findall(r"(\w+):(\d+)B", s)) for s in stack_rows]
-    parsed = [p for p in parsed if p]
-    r.stack_rows_n = len(parsed)
-    if parsed:
-        for name in parsed[0]:
-            vals = [int(p[name]) for p in parsed if name in p]
+    # ── 6. 各任务栈水位（稳态判据 + 启动期峰值单独留痕）─────────────────────────
+    stack_rows = re.findall(r"\((\d+)\) DIAG: 栈余量\[([^\]]*)\]", "\n".join(lines))
+    parsed = [(int(t), dict(re.findall(r"(\w+):(\d+)B", s))) for t, s in stack_rows]
+    parsed = [(t, p) for t, p in parsed if p]
+    if r.boot_ts_ms:
+        steady = [(t, p) for t, p in parsed if t >= r.boot_ts_ms]
+        boot_only = [(t, p) for t, p in parsed if t < r.boot_ts_ms]
+    else:
+        steady, boot_only = parsed, []
+    r.stack_rows_n = len(steady)
+    if steady:
+        for name in steady[0][1]:
+            vals = [p[name] for _, p in steady if name in p]
             if len(vals) < MIN_STACK_SAMPLES:
                 if strict:
                     r.failures.append(
                         f"任务 {name} 栈水位采样点不足：{len(vals)} < {MIN_STACK_SAMPLES}"
+                        "（引导完成后有效采样）"
                     )
                 continue
             floor = STACK_FLOORS_B.get(name, STACK_FLOOR_DEFAULT_B)
-            r.stacks[name] = {"first": vals[0], "last": vals[-1],
-                              "min": min(vals), "floor": floor}
-            if min(vals) < floor:
+            r.stacks[name] = {"first": int(vals[0]), "last": int(vals[-1]),
+                              "min": min(int(v) for v in vals), "floor": floor}
+            if r.stacks[name]["min"] < floor:
                 r.failures.append(
-                    f"任务 {name} 栈余量最低 {min(vals)} B < {floor} B"
+                    f"任务 {name} 栈余量最低 {r.stacks[name]['min']} B < {floor} B"
                 )
+        # 启动期高水位是重要风险信息：单独记录（不参与稳态判据，也不丢掉）
+        if boot_only:
+            boot_names = boot_only[0][1].keys()
+            for name in boot_names:
+                bvals = [int(p[name]) for _, p in boot_only if name in p]
+                if bvals:
+                    r.stacks_boot_min[name] = min(bvals)
+            r.notes.append(
+                "启动期栈余量（前 " + str(len(boot_only)) + " 拍，风险留痕）："
+                + " ".join(f"{k}={v}B" for k, v in sorted(r.stacks_boot_min.items())))
         if strict:
             if r.stack_rows_n < MIN_STACK_SAMPLES:
                 r.failures.append(
                     f"栈水位采样点不足：{r.stack_rows_n} < {MIN_STACK_SAMPLES}"
+                    "（引导完成后有效采样）"
                 )
             for name in STACK_FLOORS_B:
                 if name not in r.stacks:
                     r.failures.append(f"缺少任务 {name} 的栈水位数据（严格验收必查）")
+    elif parsed:
+        if strict:
+            r.failures.append("「引导完成」之后没有任何栈样本（严格验收要求稳态数据）")
+        boot_names = boot_only[0][1].keys() if boot_only else []
+        for name in boot_names:
+            bvals = [int(p[name]) for _, p in boot_only if name in p]
+            if bvals:
+                r.stacks_boot_min[name] = min(bvals)
     else:
         if strict:
             r.failures.append("未解析到栈水位行（严格验收要求任务栈数据必须存在）")
@@ -524,8 +652,18 @@ def analyse(path: pathlib.Path, expect_sha: str | None,
             miss = [k for k in req_hb if k not in r.hb_first]
             if miss:
                 r.failures.append(f"心跳计数缺少字段：{'/'.join(miss)}")
-            if r.hb_rates and r.hb_rates.get("hb_sensor_attitude", 0.0) <= 0.0:
-                r.failures.append("hb_sensor_attitude 计数无增长（心跳停滞/假活判据）")
+            # 第十次审计 P2-3：所有必查心跳源都必须**有增长**，缺一即失败
+            # （attitude 停滞=假活；env/wifi 停滞=对应子系统挂死但主循环还活着）
+            for k in req_hb:
+                if k in k0 and k in k1 and k1[k] - k0[k] <= 0:
+                    r.failures.append(f"心跳 {k} 计数无增长（{k0[k]} → {k1[k]}；停滞/假活判据）")
+            if dt <= 0:
+                r.failures.append("心跳行时间戳无推进（首末两条同一时刻）")
+            # attitude 参考频率 20 Hz；低于 5 Hz 说明节拍劣化（容差覆盖到 1/4）
+            att = r.hb_rates.get("hb_sensor_attitude", 0.0)
+            if att > 0 and att < 5.0:
+                r.failures.append(
+                    f"hb_sensor_attitude 实际 {att:.2f} Hz < 5 Hz 下限（参考 20 Hz，节拍劣化）")
     else:
         if strict:
             r.failures.append(
@@ -649,6 +787,9 @@ def render(r: Report, expect_sha: str | None) -> str:
     A(f"覆盖到 t  : {r.last_ts_ms} ms = {r.last_ts_ms / 60000:.1f} 分钟")
     if r.boot_done_ms:
         A(f"引导完成  : {r.boot_done_ms} ms")
+    if r.steady_duration_ms:
+        A(f"有效时长  : {r.steady_duration_ms / 3600000:.2f} h"
+          f"（稳态采样跨度；验收要求见 --min-duration-hours）")
     A("")
 
     # 固件身份
@@ -670,12 +811,15 @@ def render(r: Report, expect_sha: str | None) -> str:
     for l in r.e_network:
         A(f"      E(链路)> {l}")
     if r.e_network:
-        A(f"      ↳ 判据：链路 E 允许出现，但**必须有恢复证据**。"
-          f"`已连上 broker` {r.mqtt_connects} 次（含首次）/ 断连 {r.mqtt_disconnects} 次"
-          f" ⇒ {'自愈已证实' if r.mqtt_connects >= 2 else '❌ 未见重连'}")
-    A(f"ℹ️  W 级日志 : {r.w_count} 条（不判失败；启动期两条为设计固有，新增的需人工看一眼）")
-    for l in r.w_lines:
-        A(f"      W> {l}")
+        A(f"      ↳ 判据：链路 E 允许出现，但**最后一次错误之后必须有恢复证据**。"
+          f"`已连上 broker` {r.mqtt_connects} 次 / 断连 {r.mqtt_disconnects} 次")
+    A(f"ℹ️  W 级日志 : 共 {r.w_count} 条"
+      f"（白名单内 {r.w_whitelisted_n} / 白名单外 {r.w_unknown_n}"
+      f"{' —— ❌ 严格模式判失败' if r.w_unknown_n else ''}）")
+    for l in r.w_lines[:6]:
+        A(f"      W(白名单)> {l}")
+    for l in r.w_unknown_lines:
+        A(f"      W(未列名)> {l}")
     A("")
 
     # 崩溃
@@ -778,6 +922,11 @@ def render(r: Report, expect_sha: str | None) -> str:
         for f in r.failures:
             A(f"   - {f}")
         A("=" * 78)
+    elif not r.strict:
+        A("=" * 78)
+        A("📈 趋势参考完成（--legacy 历史宽松模式：**非正式验收结果**，不得用于验收判定；"
+          "验收请用默认严格模式 + --expect-sha）")
+        A("=" * 78)
     else:
         A("=" * 78)
         A("✅ 全部判据通过")
@@ -795,35 +944,61 @@ SELFTEST_FAULT_KEYS = [
     ("崩溃 Guru Meditation", "Guru Meditation"),
     ("崩溃 backtrace",      "backtrace"),
     ("panic 复位",          "panic 复位"),
+    ("异常复位原因(TG0WDT)", "异常复位原因"),
     ("非法访存",            "非法访存"),
     ("diag 行中断",         "diag 行中断"),
     ("PSRAM 块下降",        "PSRAM 最大空闲块下降"),
     ("栈余量 < 512B",       "栈余量最低 300 B"),
     ("MQTT 在飞超界",       "在飞峰值 3"),
     ("errlog 被覆盖",       "被覆盖冲掉"),
-    ("网络 E 无恢复",       "未见任何重连成功"),
+    ("网络 E 无恢复",       "无任何恢复证据"),
+    ("未白名单 W",          "未经白名单的 W 级告警"),
+    ("心跳 attitude 停滞",  "hb_sensor_attitude 计数无增长"),
+    ("心跳 env 停滞",       "hb_env_aht20 计数无增长"),
+    ("心跳 wifi 停滞",      "hb_wifi_link 计数无增长"),
 ]
 
 SELFTEST_LOG = """\
+I (400) boot: rst:0x1 (POWERON_RESET) 正常上电，不得判异常复位
 I (900) app_init: ELF file SHA256: deadbeefbadc0ffee0000
+I (1500) DIAG: 栈余量[wifi:100B] | 堆 int=50K(块10K) psram=6000K(块5000K/块数9) | 历史最低 int=90000B 块=9000B
 I (1570) wifi:Password length matches WPA2 standards, authmode threshold changes from OPEN to WPA2
 I (1710) TWDT: 超时=5 s, idle监控 CPU0=1 CPU1=1, panic=1
 I (2000) MAIN: 引导完成: 2310 ms（IMU 100% / WiFi+授时 100%）
 E (2500) MAIN: 传感器读取失败
-E (2600) mqtt_client: No PING_RESP, disconnected
 I (3000) DIAG: 栈余量[mqtt:2660B wifi:2000B] | 堆 int=70K(块31K) psram=7500K(块7400K/块数2) | 历史最低 int=65431B 块=31744B
 I (3000) DIAG: errlog: 写=5 丢=0 脱敏=0 待上报=0 被覆盖=2 | head=100/16384
 I (3000) DIAG: mqtt: 启动=1 连接=1 已上报=3 失败=0 在飞=3
-I (3000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100  hb_wifi_link=3
+I (3000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100 hb_env_aht20=10 hb_env_bmp280=10 hb_wifi_link=3
+W (3500) LORA: R9 S9 SEQ=89 重传 #1
+W (4000) FOO: 全新的未列名告警，严格模式必须判失败
 Guru Meditation Error: Core  0 panic'ed (LoadProhibited). Exception was unhandled.
 Backtrace: 0x40080000:0x3ffb0000
-E (5000) MAIN: 崩溃后重启，rst:0xc
+E (5000) MAIN: 崩溃后重启，rst:0x7 (TG0WDT_SYS_RESET)
 I (10000) DIAG: 栈余量[mqtt:2660B wifi:300B] | 堆 int=69K(块31K) psram=7500K(块7000K/块数5) | 历史最低 int=61000B 块=31744B
 I (10000) DIAG: errlog: 写=59 丢=0 脱敏=0 待上报=0 被覆盖=99 | head=16000/16384
 I (10000) DIAG: mqtt: 启动=1 连接=0 已上报=9 失败=4 在飞=0
-I (10000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100  hb_wifi_link=3
+I (10000) HEARTBEAT: 心跳计数: hb_sensor_attitude=100 hb_env_aht20=10 hb_env_bmp280=10 hb_wifi_link=3
 I (30000) DIAG: 栈余量[mqtt:2660B wifi:300B] | 堆 int=69K(块31K) psram=7500K(块7000K/块数5) | 历史最低 int=61000B 块=31744B
+E (31000) mqtt_client: No PING_RESP, disconnected
 """
+
+
+def _analyse_text(text: str, **kw) -> Report:
+    """把内存文本当日志跑一遍（自检专用；写临时文件，用完即删）。"""
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                     encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+        p = pathlib.Path(fh.name)
+    try:
+        return analyse(p, **kw)
+    finally:
+        p.unlink(missing_ok=True)
+
+
+# 兼容旧名（自检内两处调用都走它）
+analyse_from_text = _analyse_text
 
 
 def selftest() -> int:
@@ -838,14 +1013,7 @@ def selftest() -> int:
     print("=" * 78)
     print("soak_check 自检：故障注入（不读真实日志、不写仓库文件、不碰串口）")
     print("=" * 78)
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
-                                     encoding="utf-8", newline="\n") as fh:
-        fh.write(SELFTEST_LOG)
-        tmp = pathlib.Path(fh.name)
-    try:
-        r = analyse(tmp, expect_sha="710b9bb5a")
-    finally:
-        tmp.unlink(missing_ok=True)
+    r = _analyse_text(SELFTEST_LOG, expect_sha="710b9bb5a")
 
     joined = "\n".join(r.failures)
     ok = True
@@ -857,28 +1025,58 @@ def selftest() -> int:
 
     # 反向核对：`panic=1` 只出现在 TWDT 配置横幅里时，不得触发「panic 复位」
     fp = r.crashes.get("panic 复位", 0)
-    # 本合成日志确实含 rst:0xc ⇒ panic 复位应命中 2 次（Guru 行 `panic'ed` + rst:0xc）
-    # 若它只命中 1 次，说明配置横幅被漏掉不算问题；关键在于**不能只因为横幅而命中**。
-    only_banner = ("I (1710) TWDT: 超时=5 s" in SELFTEST_LOG) and (fp > 0)
+    # 本合成日志含 `panic'ed` 真崩溃 1 处；`rst:0x7 (TG0WDT_SYS_RESET)` 由
+    # 「异常复位原因」分类单独报（不重复计入 panic 模式）；
+    # `panic=1` 配置横幅不得计入。
+    banner_only_ok = fp == 1
     print()
     print("反向核对（防假阳性）:")
-    print(f"   panic 复位命中 {fp} 次 —— 本合成日志含 `panic'ed` + `rst:0xc` 真崩溃各 1 处，"
-          f"另有 `panic=1` 配置横幅 1 处（不应计入）")
-    banner_only_ok = fp == 2
+    print(f"   panic 复位命中 {fp} 次 —— 本合成日志含 `panic'ed` 真崩溃 1 处，"
+          f"`rst:0x7 (TG0WDT_SYS_RESET)` 归入「异常复位原因」，"
+          f"`panic=1` 配置横幅（不应计入）")
     ok &= banner_only_ok
-    print(f"   {'✅' if banner_only_ok else '❌'} 配置横幅未被额外计入（期望恰好 2 次，实际 {fp} 次）")
+    print(f"   {'✅' if banner_only_ok else '❌'} 配置横幅未被额外计入（期望恰好 1 次，实际 {fp} 次）")
+
+    # 正常复位原因不得判异常（rst:0x1 POWERON_RESET）
+    rst_ok = not any("POWERON_RESET" in f for f in r.failures)
+    ok &= rst_ok
+    print(f"   {'✅' if rst_ok else '❌'} 正常复位 `rst:0x1 (POWERON_RESET)` 未被判异常复位")
+
+    # 引导期基线：启动期 diag（wifi:100B）不得进入稳态栈判据（稳态最低是 300B）
+    stack_ok = ("栈余量最低 300 B" in "\n".join(r.failures)) and \
+               ("100 B" not in "\n".join(r.failures))
+    ok &= stack_ok
+    print(f"   {'✅' if stack_ok else '❌'} 引导期 diag 行（wifi:100B）未混入稳态栈判据")
+
+    # 最低有效时长：同一份短日志，要求 1 h ⇒ 必须判「时长不足」
+    rd = _analyse_text(SELFTEST_LOG, expect_sha="710b9bb5a", min_duration_ms=3_600_000)
+    dur_ok = any("有效时长" in f for f in rd.failures)
+    ok &= dur_ok
+    print(f"   {'✅' if dur_ok else '❌'} 最低有效时长：短日志（27 s）要求 1 h ⇒ 判失败")
+
+    # 网络恢复时序：错误发生在**最后一次**连接成功之后 ⇒ 不得借用更早的成功记录
+    net_log = (
+        "I (100) app_init: ELF file SHA256: 710b9bb5a\n"
+        "I (2000) MQTT: 已连上 broker\n"
+        "I (3000) MQTT: 已连上 broker\n"
+        "E (5000) mqtt_client: No PING_RESP, disconnected\n"
+        "I (6000) DIAG: mqtt: 启动=1 连接=0 已上报=3 失败=0 在飞=0\n"
+    )
+    rn = analyse_from_text(net_log, expect_sha="710b9bb5a", min_duration_ms=0)
+    net_bad = any("无任何恢复证据" in f for f in rn.failures)
+    ok &= net_bad
+    print(f"   {'✅' if net_bad else '❌'} 网络恢复时序：错误在两次成功之后 ⇒ 判未恢复")
+
+    net_log_ok = net_log + "I (8000) MQTT: 已连上 broker\n"
+    rn2 = analyse_from_text(net_log_ok, expect_sha="710b9bb5a", min_duration_ms=0)
+    net_good = not any("无任何恢复证据" in f for f in rn2.failures)
+    ok &= net_good
+    print(f"   {'✅' if net_good else '❌'} 网络恢复时序：错误之后再次连上 ⇒ 不判失败")
 
     # 严格缺项检查：只有一行普通日志（无身份/diag/堆/栈/心跳、未给 --expect-sha）
     # ⇒ 严格模式必须判失败（防止"缺数据仍全绿"）。
     missing = "I (1000) MAIN: hello\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
-                                     encoding="utf-8", newline="\n") as fh2:
-        fh2.write(missing)
-        mtmp = pathlib.Path(fh2.name)
-    try:
-        rm = analyse(mtmp, expect_sha=None)
-    finally:
-        mtmp.unlink(missing_ok=True)
+    rm = _analyse_text(missing, expect_sha=None)
     mj = "\n".join(rm.failures)
     strict_keys = [
         ("严格模式缺 --expect-sha", "严格验收模式必须提供 --expect-sha"),
@@ -895,6 +1093,13 @@ def selftest() -> int:
         ok &= hit
         print(f"   {'✅' if hit else '❌'} {name:20s} 关键字 {key!r}")
 
+    # --legacy 永不出 PASS（第十次审计 P2-1）：无失败项也只输出「趋势参考」
+    rml = _analyse_text(missing, expect_sha=None, strict=False)
+    outml = render(rml, None)
+    legacy_ok = ("非正式验收结果" in outml) and ("全部判据通过" not in outml)
+    ok &= legacy_ok
+    print(f"   {'✅' if legacy_ok else '❌'} --legacy 无失败项 ⇒ 只出「趋势参考」，不出 PASS")
+
     print()
     print(f"判据不通过清单共 {len(r.failures)} 项:")
     for f in r.failures:
@@ -910,7 +1115,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="长跑日志只读判据检查器（不写文件、不碰串口）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="退出码：0=全通过，1=有判据不通过，2=用法/文件错误",
+        epilog="退出码：0=严格模式全通过，1=有判据不通过，2=用法/文件错误，"
+               "3=legacy 趋势参考（非验收通过）",
     )
     ap.add_argument("--log", default=DEFAULT_LOG, help=f"日志路径（默认 {DEFAULT_LOG}）")
     ap.add_argument("--expect-sha", default=None,
@@ -928,7 +1134,13 @@ def main() -> int:
                     help="注入短测场景：要求「errlog 待上报」末值为 0（排空判据）")
     ap.add_argument("--legacy", action="store_true",
                     help="历史宽松模式：不强制 --expect-sha、缺少关键观测仅提示"
-                         "（兼容旧短测日志；验收必须用默认严格模式）")
+                         "（兼容旧短测日志；**永不输出 PASS、退出码恒为 3**，"
+                         "验收必须用默认严格模式）")
+    ap.add_argument("--min-duration-hours", type=float,
+                    default=MIN_DURATION_HOURS_DEFAULT,
+                    help=f"严格模式的最低有效时长（小时，稳态采样跨度）；"
+                         f"0 = 关闭时长判据（自检/短测用）。默认 "
+                         f"{MIN_DURATION_HOURS_DEFAULT}")
     args = ap.parse_args()
 
     if args.selftest:
@@ -941,7 +1153,9 @@ def main() -> int:
     try:
         r = analyse(path, args.expect_sha, args.exclude_mark,
                     args.expect_overwritten, args.expect_drain,
-                    strict=not args.legacy)
+                    strict=not args.legacy,
+                    min_duration_ms=int(args.min_duration_hours * 3_600_000)
+                    if not args.legacy else 0)
     except OSError as e:
         print(f"错误：读取失败 {e}", file=sys.stderr)
         return 2
@@ -951,7 +1165,9 @@ def main() -> int:
             "log": r.log, "total_bytes": r.total_bytes, "total_lines": r.total_lines,
             "last_ts_ms": r.last_ts_ms, "fw_sha": r.fw_sha,
             "strict": r.strict, "fw_sha_ok": r.fw_sha_ok,
-            "boot_ts_ms": r.boot_ts_ms,
+            "boot_ts_ms": r.boot_ts_ms, "steady_duration_ms": r.steady_duration_ms,
+            "w_whitelisted_n": r.w_whitelisted_n, "w_unknown_n": r.w_unknown_n,
+            "rst_abnormal": r.rst_abnormal,
             "e_count": r.e_count, "w_count": r.w_count, "w_lines": r.w_lines,
             "crashes": r.crashes, "diag": {
                 "n": r.diag_n, "span_ms": r.diag_span_ms, "avg_ms": round(r.diag_avg_ms, 1),
@@ -1005,6 +1221,13 @@ def main() -> int:
     else:
         print(render(r, args.expect_sha))
 
+    # 退出码（第十次审计 P2-1）：legacy **永不**代表验收成功
+    #   0 = 严格模式全部判据通过
+    #   1 = 有判据不通过（严格或 legacy 均可能）
+    #   2 = 用法 / 文件错误
+    #   3 = legacy 趋势参考完成（**不是**验收通过，自动化脚本不得当 PASS 处理）
+    if not r.strict:
+        return 3
     return 1 if r.failures else 0
 
 
