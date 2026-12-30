@@ -118,8 +118,9 @@ void goose_ec11_start(void) {
        31 KB 大块里，把它劈成 7.5 KB + 24 KB：
          t=3.1 s largest 31K → t=4.6 s largest 7K（同窗口内还有建主界面）
        于是 diag 的判据（基线 31 744、阈值 23 808）此后恒成立，屏幕常驻 !HEAP。
-       CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y 已在 sdkconfig.defaults 中开启，
-       故这里用 xTaskCreateStatic + PSRAM 栈；TCB 只有 ~100 B，留在内部 RAM。
+       CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y（ESP-IDF 6.x 名称，旧名
+       CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY 已废弃）已在 sdkconfig.defaults
+       中显式固定，允许 xTaskCreateStatic 用 PSRAM 栈；TCB 只有 ~100 B，留在内部 RAM。
        取不到 PSRAM 时**退回内部栈**（宁可有碎片也不能让 Goose 旁路起不来）。 */
     static StaticTask_t s_task_tcb;
     s_psram_stack = heap_caps_malloc(GOOSE_EC11_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

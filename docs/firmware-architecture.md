@@ -611,7 +611,7 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 
 **后果**：`sensor_display_task` 里跑 `atan2f`/`sqrtf`、`snprintf`、多层 LVGL 调用链，8 KB 是拍脑袋值。栈溢出在 FreeRTOS 下表现为**随机踩踏相邻内存**，症状是诡异的变量被改写或 `Guru Meditation`，极难定位。没有水位数据，就无法知道余量是 3 KB 还是 200 B。
 
-另：`CONFIG_ESP_MAIN_TASK_STACK_SIZE=3584`（`sdkconfig.backup:1972`），而 `app_main` 承担看门狗循环 + 按钮注册 + `snprintf`，余量同样未知。
+另：`CONFIG_ESP_MAIN_TASK_STACK_SIZE=3584`（`docs/history/sdkconfig.backup.idf-6.0.1.txt:1972`，历史快照），而 `app_main` 承担看门狗循环 + 按钮注册 + `snprintf`，余量同样未知。
 
 > **✅ 2026-09-20 闭环（阶段 0.2 落地 + 8 h soak 验证）**
 >
@@ -777,6 +777,16 @@ sdkconfig:2065  CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
 > 状态机时钟由 `wifi_task` **既有的**两个循环提供（引导期 100 ms 轮询、稳态 500 ms 分片，两处都调
 > `wifi_reconnect_tick()`）。`wifi_task` 本来就被 TWDT 订阅（喂狗间隔 ≤500 ms），
 > 因此"状态机时钟停了"必然被 L1 看门狗抓住，无需再加一层心跳 —— 沿用"只增不改"原则。
+>
+> **并发模型（2026-12-30 审计 P2 修复）：单所有者 + 消息队列。**
+> 旧实现让 esp_event 回调（默认事件循环任务）与 `wifi_task` 同时读写 `s_state`/`s_deadline_us`/
+> `s_fail_streak`/`s_retry_total`/`s_auto_reconnect`/`s_connected`，`volatile` 不能保证多变量转换的
+> 原子性（看门狗判超时与 GOT_IP 交错 ⇒ 连上后被拽回 BACKOFF）。现在事件回调只把
+> `STA_START / STA_DISCONNECTED(payload=reason) / GOT_IP(payload=ip)` 投入 16 深消息队列；
+> **首次调用 `wifi_reconnect_tick()` 的任务成为唯一状态所有者**，每次 tick 先排空队列、再评估
+> 退避/看门狗。`wifi_disconnect()/wifi_reconnect()` 变成投递给所有者的命令（所有者自己调用直接
+> 执行；其它任务入队等回执 ≤1 s）。对外只读经 `wifi_publish()` 在临界区发布的快照
+> （`s_pub`），新增 `wifi_get_ip_str()` 临界区拷贝 IP。
 >
 > **两次故障注入实测**（`WIFI_RECONNECT_DRILL`，定义在 `main/wifi.h`）：
 >
@@ -1626,7 +1636,7 @@ L3 = 三源心跳（产出仍新鲜）；内部证据一条 —— **折返检�
 
 | 文件 | 内容 |
 |---|---|
-| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等）、`WIFI_RECONNECT_DRILL` 开关 |
+| `main/wifi.c` / `wifi.h` | **P1-5**：4 态重连状态机、指数退避、连接看门狗、日志节流、状态快照 API（`wifi_get_state` 等，2026-12-30 起为单所有者 + 消息队列 + 临界区快照）、`WIFI_RECONNECT_DRILL` 开关 |
 | `main/main.c`（2340 行） | P1-4a/P1-4b 接线、`APP_HEALTH_DRILL`、P0-1 的 `APP_TWDT_STARVE_DRILL`、P0-2 的按键翻页与 WS2812 时序 |
 | `main/gui.h` / `gui.c` | P1-4b：`GUI_HEALTH_*` 位定义 + `gui_status_t.sensor_health` + 状态栏 `!` / 页面③短码（健康时零宽度） |
 | `main/WS2812_led.c` | P0-2：`LED_STRIP_MEMORY_BLOCK_WORDS` 1024→**0**（真实缺陷修复）+ 去掉 `ESP_ERROR_CHECK` 改降级返回 |

@@ -56,9 +56,15 @@ void wifi_wait_connected(void);
 bool wifi_wait_connected_timeout(uint32_t timeout_ms);
 
 /**
- * 当前是否联网
+ * @brief 当前是否联网（线程安全快照）
  */
 bool wifi_is_connected(void);
+
+/**
+ * @brief 取当前 IP 字符串（拷贝到调用方缓冲；线程安全）
+ * @return true = 已连接且 IP 非空；false = 未连接/无 IP（out 置空串）
+ */
+bool wifi_get_ip_str(char *out, size_t cap);
 
 /**
  * @brief 主动断开（**并关闭自动重连**）
@@ -67,6 +73,10 @@ bool wifi_is_connected(void);
  *    改动前只是 `esp_wifi_disconnect()`，但断开事件里的无条件重连会
  *    立刻把它拉回来 ⇒ 调用者无法真正断开。现在本函数会关闭自动重连，
  *    要恢复请调用 `wifi_reconnect()`。
+ *
+ * 并发模型（2026-12-30）：命令投递给状态所有者（wifi_task）执行。
+ * 所有者任务自己调用 ⇒ 直接执行并返回真实结果；其它任务调用 ⇒ 入队等待
+ * 回执（最多 1s，超时返回 ESP_ERR_TIMEOUT，命令仍会在下一次 tick 生效）。
  */
 esp_err_t wifi_disconnect(void);
 
@@ -74,17 +84,18 @@ esp_err_t wifi_disconnect(void);
  * @brief 主动重新连接（**并恢复自动重连**）
  *
  * P1-5 之后的语义：开启自动重连 + 清零退避 + **立刻**发起一次连接
- * （不等退避）。
+ * （不等退避）。执行路径同 wifi_disconnect()（投递给状态所有者）。
  */
 esp_err_t wifi_reconnect(void);
 
 /**
- * 获取RSSI
+ * @brief 获取RSSI
  */
 int8_t wifi_get_rssi(void);
 
 /**
- * 获取IP字符串
+ * @brief 获取IP字符串
+ * ⚠️ 返回内部缓冲指针，仅适用于状态所有者任务/调试；跨任务请用 wifi_get_ip_str()。
  */
 const char *wifi_get_ip(void);
 
@@ -111,20 +122,25 @@ typedef enum {
 } wifi_state_t;
 
 /**
- * @brief 驱动重连状态机 —— **必须被周期性调用**（建议 100~500ms 一次）。
+ * @brief 驱动重连状态机 + 排空事件队列 —— **必须被周期性调用**（建议 100~500ms 一次）。
  *
  * 设计取舍：本模块**不新增任务、也不新增定时器**，状态机的时钟由
  * `wifi_task` 既有的两个循环提供（引导期 100ms 轮询、稳态 500ms 分片，
  * 两处都调本函数）。`wifi_task` 本来就被 TWDT 订阅（喂狗间隔 ≤500ms），
  * 因此"状态机时钟停了"这件事必然被 L1 看门狗抓住，无需再加一层心跳。
  *
- * 开销：一次 `esp_timer_get_time()` + 若干标量比较，无锁无堆。
- * 可在任意任务上下文调用（本工程只在 wifi_task 里调）。
+ * 并发模型（2026-12-30 起）：**首次调用本函数的任务成为唯一状态所有者**。
+ * esp_event 回调只把事件（STA_START / DISCONNECTED / GOT_IP）投入消息队列，
+ * 不直接修改任何状态机变量；本函数每次进入先排空队列、再由所有者评估
+ * 退避/看门狗条件。⇒ 必须由同一个任务周期调用（本工程为 wifi_task），
+ * 其它任务调用会被忽略并记警告。
+ *
+ * 开销：若干标量比较 + 一次 `esp_timer_get_time()` + 队列非阻塞接收，无锁无堆。
  */
 void wifi_reconnect_tick(void);
 
 /**
- * @brief 当前状态（无锁快照）
+ * @brief 当前状态（临界区快照，可从任意任务调用）
  */
 wifi_state_t wifi_get_state(void);
 

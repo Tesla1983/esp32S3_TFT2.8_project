@@ -1,3 +1,6 @@
+# [历史快照·非当前配置] 原根目录 sdkconfig.backup，ESP-IDF 6.0.1 时代生成；
+# 内含 CONFIG_SPIRAM / CONFIG_LV_USE_CUSTOM_MALLOC 未启用等旧状态，禁止用于恢复当前配置。
+# 当前唯一配置依据：sdkconfig.defaults（详见 docs/history/README.md）。
 #
 # Automatically generated file. DO NOT EDIT.
 # Espressif IoT Development Framework (ESP-IDF) 6.0.1 Project Configuration

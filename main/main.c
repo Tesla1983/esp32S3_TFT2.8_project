@@ -368,11 +368,12 @@ static void wifi_task(void *pvParameters) {
     printf("WiFi连接成功\n");
     /* 引导页结论行：中文短句（18 号字一行放不下 "WiFi连接成功！+ IP"），
        IP 另起一行（拿不到时退化成"获取中"并整行红字），两行同时进串口日志 */
-    const char *ip = wifi_get_ip();
+    char ip_buf[16];
+    const bool got_ip = wifi_get_ip_str(ip_buf, sizeof(ip_buf));
     boot_flow_log_line("WiFi连接成功！", true);
     char ip_line[40];
-    snprintf(ip_line, sizeof(ip_line), "IP地址 %s", ip ? ip : "获取中");
-    boot_flow_log_line(ip_line, ip != NULL);
+    snprintf(ip_line, sizeof(ip_line), "IP地址 %s", got_ip ? ip_buf : "获取中");
+    boot_flow_log_line(ip_line, got_ip);
     /* ── 阿里 NTP 授时（拿到 IP 之后才能解析域名）──
        5s 超时：DNS 失败 / 无外网都会走到失败分支，只影响右上角时间
        （显示 --:--），不影响其它功能。

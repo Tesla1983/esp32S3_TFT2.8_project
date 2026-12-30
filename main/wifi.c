@@ -10,6 +10,9 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "lwip/ip4_addr.h"
 #include "nvs_flash.h"
 
@@ -31,6 +34,67 @@ static volatile uint32_t s_connect_gen = 0;
 
 static esp_event_handler_instance_t wifi_instance;
 static esp_event_handler_instance_t ip_instance;
+
+/* ══════════════════════════════════════════════════════════════════════════
+   并发模型：单一状态所有者（2026-12-30 审计 P2 修复）
+   ══════════════════════════════════════════════════════════════════════════
+
+   修前的问题：esp_event 回调（默认事件循环任务）与 wifi_task（调
+   wifi_reconnect_tick）都会直接读写 s_state / s_deadline_us / s_fail_streak /
+   s_retry_total / s_auto_reconnect / s_connected。`volatile` 只保证单次读写
+   不被缓存，**不能**保证多变量状态转换的原子性：
+     · wifi_task 读到 CONNECTING 且看门狗到点 ⇒ 准备判超时进 BACKOFF；
+     · 同一时刻事件回调收到 GOT_IP，把状态置为 CONNECTED；
+     · wifi_task 继续按旧判断调用 wifi_schedule_retry() ⇒ 状态被拽回 BACKOFF。
+   结果是"其实已经拿到 IP 却进入退避、重复连接"。
+
+   现在的规则：
+     · 事件回调只做一件事 —— 把事件塞进 s_msg_queue（xQueueSend 超时 0）；
+     · 只有 wifi_task（通过 wifi_reconnect_tick）拥有并修改状态机变量；
+     · wifi_disconnect()/wifi_reconnect() 变成投递给所有者的命令消息
+       （所有者任务自己调用时直接执行）；非所有者任务等待回执信号量；
+     · 外部只读接口读 s_pub 快照（s_mux 临界区保护，写入只发生在所有者任务
+       调 wifi_publish() 时），不会读到"半次状态转换"。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+typedef enum {
+  WIFI_MSG_STA_START = 0,
+  WIFI_MSG_STA_DISCONNECTED,
+  WIFI_MSG_GOT_IP,
+  WIFI_MSG_CMD_DISCONNECT,
+  WIFI_MSG_CMD_RECONNECT,
+} wifi_msg_kind_t;
+
+typedef struct {
+  uint8_t kind;   /* wifi_msg_kind_t */
+  int32_t reason; /* STA_DISCONNECTED: 驱动 reason */
+  uint32_t ip;    /* GOT_IP: esp_ip4_addr_t.addr（网络字节序原值） */
+} wifi_msg_t;
+
+#define WIFI_MSG_QUEUE_LEN 16
+
+static QueueHandle_t s_msg_queue;       /* 事件回调与状态所有者之间的唯一通道 */
+static TaskHandle_t s_owner_task;       /* 状态所有者（首次调用 tick 的任务） */
+static SemaphoreHandle_t s_cmd_lock;    /* 串行化跨任务命令调用者 */
+static SemaphoreHandle_t s_cmd_done;    /* 所有者处理完命令后的回执 */
+static esp_err_t s_cmd_result;          /* 命令处理结果（所有者写，等待者读） */
+
+/* s_pub 的临界区：所有者写（wifi_publish）、任意任务读（getter）。 */
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* 对外只读快照。写入只发生在 wifi_publish()，读取全部在 s_mux 内。 */
+typedef struct {
+  wifi_state_t state;
+  uint32_t fail_streak;
+  uint32_t retry_total;
+  int64_t state_since_us;
+  int last_reason;
+  bool connected;
+  uint32_t connect_gen;
+  char ip[16];
+} wifi_pub_state_t;
+
+static wifi_pub_state_t s_pub;
 
 /* ══════════════════════════════════════════════════════════════════════════
    P1-5：R7 断线/失败重连状态机
@@ -93,7 +157,9 @@ static esp_event_handler_instance_t ip_instance;
 #define WIFI_RETRY_LOG_VERBOSE_N 5u     /* 前 N 次逐条打 */
 #define WIFI_RETRY_LOG_EVERY 10u        /* 之后每 N 次打一条 */
 
-static volatile wifi_state_t s_state = WIFI_STATE_IDLE;
+/* 以下状态变量**只在状态所有者任务**（wifi_task → wifi_reconnect_tick /
+ * 所有者内联命令）里读写；其它任务不得直接触碰，只能通过 getter 读 s_pub。 */
+static wifi_state_t s_state = WIFI_STATE_IDLE;
 /* 连续失败次数：驱动指数退避，成功一次即归零 */
 static uint32_t s_fail_streak = 0;
 /* 累计重连发起次数：成功连上后归零，离线期间应持续增长（可外部验证） */
@@ -102,7 +168,7 @@ static uint32_t s_retry_total = 0;
 static int64_t s_deadline_us = 0;
 /* 进入当前状态的时刻，供 wifi_get_state_age_ms() */
 static int64_t s_state_since_us = 0;
-static volatile int s_last_reason = 0;
+static int s_last_reason = 0;
 /* 用户 wifi_disconnect() 后置 false，wifi_reconnect() 复位；开机默认自动重连 */
 static bool s_auto_reconnect = true;
 
@@ -138,7 +204,26 @@ static void wifi_schedule_retry(void);
 
 /* ── 状态快照 API ─────────────────────────────────────────────────────── */
 
-wifi_state_t wifi_get_state(void) { return s_state; }
+/** 把所有者私有状态发布到只读快照（仅状态所有者任务调用）。 */
+static void wifi_publish(void) {
+  portENTER_CRITICAL(&s_mux);
+  s_pub.state = s_state;
+  s_pub.fail_streak = s_fail_streak;
+  s_pub.retry_total = s_retry_total;
+  s_pub.state_since_us = s_state_since_us;
+  s_pub.last_reason = s_last_reason;
+  s_pub.connected = s_connected;
+  s_pub.connect_gen = s_connect_gen;
+  memcpy(s_pub.ip, s_ip_string, sizeof(s_pub.ip));
+  portEXIT_CRITICAL(&s_mux);
+}
+
+wifi_state_t wifi_get_state(void) {
+  portENTER_CRITICAL(&s_mux);
+  const wifi_state_t st = s_pub.state;
+  portEXIT_CRITICAL(&s_mux);
+  return st;
+}
 
 const char *wifi_state_name(wifi_state_t state) {
   if ((size_t)state >= sizeof(s_state_names) / sizeof(s_state_names[0])) {
@@ -147,19 +232,43 @@ const char *wifi_state_name(wifi_state_t state) {
   return s_state_names[state];
 }
 
-uint32_t wifi_get_retry_count(void) { return s_retry_total; }
+uint32_t wifi_get_retry_count(void) {
+  portENTER_CRITICAL(&s_mux);
+  const uint32_t v = s_pub.retry_total;
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
 
-uint32_t wifi_get_connect_generation(void) { return s_connect_gen; }
+uint32_t wifi_get_connect_generation(void) {
+  portENTER_CRITICAL(&s_mux);
+  const uint32_t v = s_pub.connect_gen;
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
 
-uint32_t wifi_get_fail_streak(void) { return s_fail_streak; }
+uint32_t wifi_get_fail_streak(void) {
+  portENTER_CRITICAL(&s_mux);
+  const uint32_t v = s_pub.fail_streak;
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
 
-int wifi_get_last_disconnect_reason(void) { return s_last_reason; }
+int wifi_get_last_disconnect_reason(void) {
+  portENTER_CRITICAL(&s_mux);
+  const int v = s_pub.last_reason;
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
 
 uint32_t wifi_get_state_age_ms(void) {
-  if (s_state_since_us == 0) {
+  portENTER_CRITICAL(&s_mux);
+  const int64_t since = s_pub.state_since_us;
+  portEXIT_CRITICAL(&s_mux);
+  if (since == 0) {
     return 0; /* 还没进过任何状态 */
   }
-  return (uint32_t)((esp_timer_get_time() - s_state_since_us) / 1000);
+  const int64_t age = esp_timer_get_time() - since;
+  return (age > 0) ? (uint32_t)(age / 1000) : 0u;
 }
 
 /* ── 内部实现 ─────────────────────────────────────────────────────────── */
@@ -235,23 +344,81 @@ static esp_err_t wifi_do_connect(void) {
   return ESP_OK;
 }
 
+/* ── 事件/命令入口：事件回调只投递，不碰状态机变量 ── */
+
+static void wifi_msg_post(const wifi_msg_t *msg) {
+  if (s_msg_queue == NULL) {
+    return;
+  }
+  /* 事件回调运行在 esp_event 默认事件循环任务（非 ISR），允许 xQueueSend；
+     超时给 0：回调里绝不能阻塞等待状态机，否则会把整个事件循环拖住。 */
+  if (xQueueSend(s_msg_queue, msg, 0) != pdTRUE) {
+    ESP_LOGE(TAG, "事件队列已满，丢弃消息 kind=%u", (unsigned)msg->kind);
+  }
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data) {
+  (void)arg;
+  wifi_msg_t msg = {0};
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+    msg.kind = WIFI_MSG_STA_START;
+  } else if (event_base == WIFI_EVENT &&
+             event_id == WIFI_EVENT_STA_DISCONNECTED) {
+    const wifi_event_sta_disconnected_t *ev =
+        (const wifi_event_sta_disconnected_t *)event_data;
+    msg.kind = WIFI_MSG_STA_DISCONNECTED;
+    msg.reason = (ev != NULL) ? (int32_t)ev->reason : 0;
+  } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+    const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
+    msg.kind = WIFI_MSG_GOT_IP;
+    msg.ip = (ev != NULL) ? ev->ip_info.ip.addr : 0u;
+  } else {
+    return;
+  }
+  wifi_msg_post(&msg);
+}
+
+/* ── 状态所有者内部：执行命令（只允许所有者任务调用） ── */
+
+static esp_err_t wifi_owner_cmd(wifi_msg_kind_t kind) {
+  if (kind == WIFI_MSG_CMD_DISCONNECT) {
+    /* 语义澄清（P1-5 改动点）：这是"主动断开"，调用者要的是**停下来**。
+       只调 esp_wifi_disconnect() 不够 —— 断开事件里的自动重连会立刻把它
+       拉回来，调用者根本无法停止。因此显式关闭自动重连。 */
+    s_auto_reconnect = false;
+    s_deadline_us = 0;
+    wifi_set_state(WIFI_STATE_IDLE);
+    const esp_err_t err = esp_wifi_disconnect();
+    wifi_publish();
+    return err;
+  }
+  if (kind == WIFI_MSG_CMD_RECONNECT) {
+    /* 恢复自动重连，清零退避，并**立刻**发起一次（不等退避到点） */
+    s_auto_reconnect = true;
+    s_fail_streak = 0;
+    const esp_err_t err = wifi_do_connect();
+    wifi_publish();
+    return err;
+  }
+  return ESP_ERR_INVALID_ARG;
+}
+
+/* ── 状态所有者内部：处理一条已入队的消息 ── */
+
+static void wifi_handle_msg(const wifi_msg_t *msg) {
+  switch ((wifi_msg_kind_t)msg->kind) {
+  case WIFI_MSG_STA_START:
     ESP_LOGI(TAG, "STA 已启动，发起首次连接");
     s_fail_streak = 0;
     s_retry_total = 0;
     wifi_do_connect(); /* 成功则置 CONNECTING，失败则置 BACKOFF */
-  }
+    break;
 
-  else if (event_base == WIFI_EVENT &&
-           event_id == WIFI_EVENT_STA_DISCONNECTED) {
-    wifi_event_sta_disconnected_t *event =
-        (wifi_event_sta_disconnected_t *)event_data;
-
-    s_last_reason = event->reason;
-
-    ESP_LOGW(TAG, "已断开：reason=%d（当时状态 %s）", event->reason,
+  case WIFI_MSG_STA_DISCONNECTED: {
+    const int reason = (int)msg->reason;
+    s_last_reason = reason;
+    ESP_LOGW(TAG, "已断开：reason=%d（当时状态 %s）", reason,
              wifi_state_name(s_state));
 
     /* 【本批埋点】断开事件入错误档案 —— 长跑里最高频、也最该有据可查的
@@ -267,12 +434,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
        两者合起来把 8 h 最坏情况压到 ~20 条，远低于环的 109 条额度。
        长程总量不必占环额度：RTC 黑匣子与引导结论行已经承担。 */
     s_errlog_net_seen++;
-    if (event->reason != s_errlog_last_reason ||
-        (s_errlog_net_seen % 64u) == 0u) {
-      s_errlog_last_reason = event->reason;
+    if (reason != s_errlog_last_reason || (s_errlog_net_seen % 64u) == 0u) {
+      s_errlog_last_reason = reason;
       errlog_add('W', TAG, "已断开第 %u 次：reason=%d（当时状态 %s）",
-                 (unsigned)s_errlog_net_seen, event->reason,
-                 wifi_state_name(s_state));
+                 (unsigned)s_errlog_net_seen, reason, wifi_state_name(s_state));
     }
 
     s_connected = false;
@@ -288,17 +453,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
       s_deadline_us = 0;
       wifi_set_state(WIFI_STATE_IDLE);
       ESP_LOGI(TAG, "自动重连已关闭（主动断开），保持离线");
-      return;
+      break;
     }
     wifi_schedule_retry();
+    break;
   }
 
-  else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-    ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-
-    snprintf(s_ip_string, sizeof(s_ip_string), IPSTR,
-             IP2STR(&event->ip_info.ip));
-
+  case WIFI_MSG_GOT_IP: {
+    const esp_ip4_addr_t ip = {.addr = msg->ip};
+    snprintf(s_ip_string, sizeof(s_ip_string), IPSTR, IP2STR(&ip));
     ESP_LOGI(TAG, "已连接，IP: %s（本次共发起 %u 次连接）", s_ip_string,
              (unsigned)s_retry_total);
 
@@ -314,6 +477,21 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     s_connect_gen++; /* 连接代次 +1：外部据此判断"刚重新连上" */
 
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    break;
+  }
+
+  case WIFI_MSG_CMD_DISCONNECT:
+    s_cmd_result = wifi_owner_cmd(WIFI_MSG_CMD_DISCONNECT);
+    (void)xSemaphoreGive(s_cmd_done);
+    break;
+
+  case WIFI_MSG_CMD_RECONNECT:
+    s_cmd_result = wifi_owner_cmd(WIFI_MSG_CMD_RECONNECT);
+    (void)xSemaphoreGive(s_cmd_done);
+    break;
+
+  default:
+    break;
   }
 }
 
@@ -342,6 +520,16 @@ esp_err_t wifi_init(const char *ssid, const char *password,
   }
 
   s_wifi_event_group = xEventGroupCreate();
+  s_msg_queue = xQueueCreate(WIFI_MSG_QUEUE_LEN, sizeof(wifi_msg_t));
+  s_cmd_lock = xSemaphoreCreateMutex();
+  s_cmd_done = xSemaphoreCreateBinary();
+  if (s_wifi_event_group == NULL || s_msg_queue == NULL ||
+      s_cmd_lock == NULL || s_cmd_done == NULL) {
+    ESP_LOGE(TAG, "WiFi 同步对象创建失败");
+    errlog_add('E', TAG, "WiFi 同步对象创建失败");
+    return ESP_ERR_NO_MEM;
+  }
+  wifi_publish();
 
   ESP_ERROR_CHECK(esp_netif_init());
 
@@ -391,70 +579,138 @@ bool wifi_wait_connected_timeout(uint32_t timeout_ms) {
   return (bits & WIFI_CONNECTED_BIT) != 0;
 }
 
-bool wifi_is_connected(void) { return s_connected; }
+bool wifi_is_connected(void) {
+  portENTER_CRITICAL(&s_mux);
+  const bool v = s_pub.connected;
+  portEXIT_CRITICAL(&s_mux);
+  return v;
+}
+
+bool wifi_get_ip_str(char *out, size_t cap) {
+  if (out == NULL || cap == 0) {
+    return false;
+  }
+  out[0] = '\0';
+  char tmp[16];
+  bool has_ip = false;
+  portENTER_CRITICAL(&s_mux);
+  if (s_pub.connected && s_pub.ip[0] != '\0') {
+    memcpy(tmp, s_pub.ip, sizeof(tmp));
+    tmp[sizeof(tmp) - 1] = '\0';
+    has_ip = true;
+  }
+  portEXIT_CRITICAL(&s_mux);
+  if (!has_ip) {
+    return false;
+  }
+  snprintf(out, cap, "%s", tmp);
+  return true;
+}
+
+/** 把命令投递给状态所有者。
+ *  · 所有者任务自己调用 ⇒ 直接执行并返回真实结果（无死锁风险）；
+ *  · 其它任务调用 ⇒ 入队并等待回执（≤1s；所有者每 100/500ms tick 一次）。
+ *    超时返回 ESP_ERR_TIMEOUT —— 命令仍留在队列里，所有者下次 tick 仍会执行。 */
+static esp_err_t wifi_post_cmd(wifi_msg_kind_t kind) {
+  if (s_msg_queue == NULL || s_cmd_lock == NULL || s_cmd_done == NULL) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  if (s_owner_task != NULL && xTaskGetCurrentTaskHandle() == s_owner_task) {
+    return wifi_owner_cmd(kind);
+  }
+  if (xSemaphoreTake(s_cmd_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+    return ESP_ERR_TIMEOUT;
+  }
+  (void)xSemaphoreTake(s_cmd_done, 0); /* 清掉上一次可能残留的回执 */
+  const wifi_msg_t msg = {.kind = (uint8_t)kind, .reason = 0, .ip = 0};
+  esp_err_t out = ESP_ERR_TIMEOUT;
+  if (xQueueSend(s_msg_queue, &msg, 0) == pdTRUE) {
+    if (xSemaphoreTake(s_cmd_done, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      out = s_cmd_result;
+    } else {
+      ESP_LOGW(TAG, "等待状态所有者处理命令超时（kind=%u）",
+               (unsigned)kind);
+    }
+  } else {
+    ESP_LOGE(TAG, "命令队列已满（kind=%u）", (unsigned)kind);
+  }
+  xSemaphoreGive(s_cmd_lock);
+  return out;
+}
 
 esp_err_t wifi_disconnect(void) {
-  /* 语义澄清（P1-5 改动点）：这是"主动断开"，调用者要的是**停下来**。
-     只调 esp_wifi_disconnect() 不够 —— 断开事件里的自动重连会立刻把它
-     拉回来，调用者根本无法停止。因此显式关闭自动重连。 */
-  s_auto_reconnect = false;
-  s_deadline_us = 0;
-  wifi_set_state(WIFI_STATE_IDLE);
-  return esp_wifi_disconnect();
+  /* 主动断开（并关闭自动重连）—— 投递给状态所有者执行 */
+  return wifi_post_cmd(WIFI_MSG_CMD_DISCONNECT);
 }
 
 esp_err_t wifi_reconnect(void) {
-  /* 恢复自动重连，清零退避，并**立刻**发起一次（不等退避到点） */
-  s_auto_reconnect = true;
-  s_fail_streak = 0;
-  return wifi_do_connect();
+  /* 恢复自动重连 + 清零退避 + 立刻发起一次 —— 投递给状态所有者执行 */
+  return wifi_post_cmd(WIFI_MSG_CMD_RECONNECT);
 }
 
 /**
- * ── 状态机时钟 ──
+ * ── 状态机时钟 / 事件处理（单所有者） ──
  * 由 wifi_task 的 100ms（引导期）/ 500ms（稳态）循环驱动，见 wifi.h 的说明。
+ * **首次调用者即状态所有者**；此后只有它（同一任务）可以调用本函数。
  *
- * 两个待决条件：
+ * 每次进入先排空消息队列（事件回调投递的 STA_START / DISCONNECTED / GOT_IP
+ * 以及 wifi_disconnect()/wifi_reconnect() 的命令），再评估两个待决条件：
  *   · BACKOFF 到点  ⇒ 发起连接
  *   · CONNECTING 超时 ⇒ 连接看门狗判失败（驱动层既没回 GOT_IP 也没回
  *     DISCONNECTED 的少数场景；不兜底则状态机永远停在 CONNECTING，
  *     设备静默离线而 L1 看门狗一切正常 —— 正是"假活"的又一形态）
  */
 void wifi_reconnect_tick(void) {
-  if (!s_auto_reconnect) {
-    return; /* 主动断开态：不做任何事 */
+  if (s_owner_task == NULL) {
+    s_owner_task = xTaskGetCurrentTaskHandle();
+  }
+  if (xTaskGetCurrentTaskHandle() != s_owner_task) {
+    ESP_LOGW(TAG, "wifi_reconnect_tick 被非所有者任务调用，忽略");
+    return;
   }
 
-  const int64_t now = esp_timer_get_time();
+  /* 1) 排空队列：所有事件/命令都在这里、由所有者统一处理 */
+  wifi_msg_t msg;
+  while (s_msg_queue != NULL && xQueueReceive(s_msg_queue, &msg, 0) == pdTRUE) {
+    wifi_handle_msg(&msg);
+  }
 
-  switch (s_state) {
-  case WIFI_STATE_BACKOFF:
-    if (s_deadline_us != 0 && now >= s_deadline_us) {
-      wifi_do_connect();
-    }
-    break;
-
-  case WIFI_STATE_CONNECTING:
-    if (s_deadline_us != 0 && now >= s_deadline_us) {
-      ESP_LOGW(TAG, "连接看门狗超时（%u ms 内既无 GOT_IP 也无 DISCONNECTED），"
-                    "判定本次尝试失败",
-               (unsigned)WIFI_CONNECT_WATCHDOG_MS);
-      /* 【本批埋点】与断开同属"连不上"，共用网络异常计数器降频。
-         用 `%64 == 1` 而非 `== 0`：让**第 1 次**就入档（首次超时最有
-         诊断价值），之后每 64 次补一条持续性证据。 */
-      s_errlog_net_seen++;
-      if ((s_errlog_net_seen % 64u) == 1u) {
-        errlog_add('W', TAG, "连接看门狗超时第 %u 次（%u ms 内无任何事件）",
-                   (unsigned)s_errlog_net_seen,
-                   (unsigned)WIFI_CONNECT_WATCHDOG_MS);
+  /* 2) 定时条件。主动断开态（!auto_reconnect）不触发重连，但仍要排空上面的
+        队列（否则 GOT_IP/DISCONNECTED 会被积压，对外状态不更新）。 */
+  if (s_auto_reconnect) {
+    const int64_t now = esp_timer_get_time();
+    switch (s_state) {
+    case WIFI_STATE_BACKOFF:
+      if (s_deadline_us != 0 && now >= s_deadline_us) {
+        wifi_do_connect();
       }
-      wifi_schedule_retry();
-    }
-    break;
+      break;
 
-  default: /* IDLE / CONNECTED：无事可做 */
-    break;
+    case WIFI_STATE_CONNECTING:
+      if (s_deadline_us != 0 && now >= s_deadline_us) {
+        ESP_LOGW(TAG, "连接看门狗超时（%u ms 内既无 GOT_IP 也无 DISCONNECTED），"
+                      "判定本次尝试失败",
+                 (unsigned)WIFI_CONNECT_WATCHDOG_MS);
+        /* 【本批埋点】与断开同属"连不上"，共用网络异常计数器降频。
+           用 `%64 == 1` 而非 `== 0`：让**第 1 次**就入档（首次超时最有
+           诊断价值），之后每 64 次补一条持续性证据。 */
+        s_errlog_net_seen++;
+        if ((s_errlog_net_seen % 64u) == 1u) {
+          errlog_add('W', TAG, "连接看门狗超时第 %u 次（%u ms 内无任何事件）",
+                     (unsigned)s_errlog_net_seen,
+                     (unsigned)WIFI_CONNECT_WATCHDOG_MS);
+        }
+        wifi_schedule_retry();
+      }
+      break;
+
+    default: /* IDLE / CONNECTED：无事可做 */
+      break;
+    }
   }
+
+  /* 3) 发布只读快照，供其它任务安全读取 */
+  wifi_publish();
 }
 
 /* ── 演练钩子（见 wifi.h；WIFI_RECONNECT_DRILL == 0 时为空实现）── */
@@ -470,7 +726,10 @@ esp_err_t wifi_drill_force_drop(void) {
 int8_t wifi_get_rssi(void) {
   int rssi = 0;
 
-  if (!s_connected)
+  portENTER_CRITICAL(&s_mux);
+  const bool connected = s_pub.connected;
+  portEXIT_CRITICAL(&s_mux);
+  if (!connected)
     return -127;
 
   if (esp_wifi_sta_get_rssi(&rssi) != ESP_OK)
@@ -479,4 +738,6 @@ int8_t wifi_get_rssi(void) {
   return rssi;
 }
 
+/* 兼容接口：返回内部缓冲（仅适用于状态所有者任务/调试）。
+   跨任务请用 wifi_get_ip_str()（临界区拷贝，不会读到撕裂的字符串）。 */
 const char *wifi_get_ip(void) { return s_ip_string; }

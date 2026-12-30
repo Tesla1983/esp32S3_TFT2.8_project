@@ -1,8 +1,16 @@
 ## IDF Component Manager Manifest File
 dependencies:
   ## Required IDF version
+  ## 2026-12-30：最低版本对齐实际验收工具链 ESP-IDF v6.1（见 dependencies.lock
+  ## 的 idf: version 6.1.0 与 sdkconfig.defaults 的 SPIRAM/custom-malloc 配置），
+  ## 不再写 `>=4.1.0` 这种宽范围（旧范围会让组件管理器误以为 5.x/6.0 也可用）。
   idf:
-    version: '>=4.1.0'
+    version: '>=6.1.0'
+  # 冻结 bmp280 的传递依赖到已验证版本：bmp280 对它们写的是 '*'，
+  # 一旦组件管理器重新解析（如本次改 manifest）就会自动升到 2.3.0/1.4.2。
+  # 显式精确锁定，避免未经验证的组件升级混进构建（2026-12-30）。
+  esp-idf-lib/esp_idf_lib_helpers: "1.4.0"
+  esp-idf-lib/i2cdev: "2.1.2"
   # # Put list of dependencies here
   # # For components maintained by Espressif:
   # component: "~1.0.0"

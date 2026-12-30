@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
 #include "lvgl.h"
 
 /* 只用 8 位可寻址的 PSRAM；不要求 32 位对齐（LVGL 的对齐由 LV_DRAW_BUF 自己保证）。 */
@@ -94,6 +95,19 @@ void lv_free_core(void *p)
     heap_caps_free(p);
 }
 
+/* LVGL 内存监控：max_used 语义 = 自本次开机以来的历史峰值（采样口径）。
+ *
+ * 2026-12-30 审计 P3 修复：原实现把"当前已分配量"直接塞进 max_used（历史
+ * 峰值字段），调用方可能把它当峰值用。现在单独记录峰值（只增不减）。
+ *
+ * ⚠️ 两个口径要点（不是纯 LVGL 私有统计）：
+ *   · heap_caps_get_info(MALLOC_CAP_SPIRAM) 统计的是**整个 PSRAM 堆**：
+ *     LVGL 的对象/样式/画布缓冲 + Goose 24KB 任务栈 + errlog 等都在里面；
+ *   · 只有 `lv_mem_monitor()` 被调用时才采样 ⇒ 峰值是"各采样点中的最大值"，
+ *     两次采样之间的瞬时峰值不会被看到（本工程当前无调用方，属诊断备用）。 */
+static size_t s_psram_used_peak = 0;
+static portMUX_TYPE s_mon_mux = portMUX_INITIALIZER_UNLOCKED;
+
 void lv_mem_monitor_core(lv_mem_monitor_t *mon_p)
 {
     if (mon_p == NULL) {
@@ -109,7 +123,13 @@ void lv_mem_monitor_core(lv_mem_monitor_t *mon_p)
     mon_p->free_size = info.total_free_bytes;
     mon_p->free_biggest_size = info.largest_free_block;
     mon_p->used_cnt = info.allocated_blocks;
-    mon_p->max_used = info.total_allocated_bytes; /* 无历史峰值，取当前值 */
+    portENTER_CRITICAL(&s_mon_mux);
+    if (info.total_allocated_bytes > s_psram_used_peak) {
+        s_psram_used_peak = info.total_allocated_bytes;
+    }
+    const size_t peak = s_psram_used_peak;
+    portEXIT_CRITICAL(&s_mon_mux);
+    mon_p->max_used = peak; /* 历史峰值（采样点 max；口径=整个 PSRAM 堆） */
     if (mon_p->total_size != 0) {
         mon_p->used_pct = (uint8_t)((info.total_allocated_bytes * 100u) / mon_p->total_size);
     }

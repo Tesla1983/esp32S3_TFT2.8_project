@@ -29,7 +29,7 @@ dependencies:
     component_hash: 689853bb8993434f9556af0f2816e808bf77b5d22100144b21f3519993daf237
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32
@@ -51,7 +51,7 @@ dependencies:
       require: private
       version: '*'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32
@@ -206,6 +206,8 @@ dependencies:
     version: 9.6.0~1
 direct_dependencies:
 - esp-idf-lib/bmp280
+- esp-idf-lib/esp_idf_lib_helpers
+- esp-idf-lib/i2cdev
 - espressif/aht20
 - espressif/button
 - espressif/esp_lcd_ili9341
@@ -214,6 +216,6 @@ direct_dependencies:
 - espressif/mqtt
 - idf
 - lvgl/lvgl
-manifest_hash: 42ddfe6fc547fe5c20193b00a7d7f04b16060adaab27c1185e2008b1e9da835e
+manifest_hash: 3edb7866ec8f58dde5f3477460e02be4bb5436ecda13ff593e4f3efb9051691e
 target: esp32s3
 version: 3.0.0
