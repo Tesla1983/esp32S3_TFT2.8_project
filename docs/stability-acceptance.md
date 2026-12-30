@@ -78,8 +78,22 @@
 | GUI / IMU / Wi-Fi 并行长时 | 与长稳合并或 ≥2 h | FIFO 溢出、LVGL 锁等待、任务节拍、TWDT | ⏳ |
 
 **日志与身份留存规范**：每次测试保存完整串口日志（含 `app_init ELF file SHA256` 行）与测试耗时；
-结果写入本报告或在 `docs/` 新增记录；长稳使用 `tools/soak_check.py` 自动判据，串口采集脚本可参考
-`.workbuddy/tmp/soak_capture.py` / `.workbuddy/tmp/parse_soak.py`（本机采集产物，不入库）。
+结果写入本报告或在 `docs/` 新增记录；长稳采集入口为 `tools/soak_24h.py`，判据为冻结的
+`tools/soak_check.py`（`.workbuddy/tmp/soak_capture.py` / `parse_soak.py` 仅为历史本机临时脚本）。
+
+**24 h 长稳采集脚本 `tools/soak_24h.py`（2026-12-30 新增，待审计后启用）**：
+- 只读采集：115200 8N1、`dtr=False` / `rts=False`，不复位/不写 GPIO/不烧录；门闩
+  `~/.workbuddy/soak-active` 存在即拒绝启动，本脚本不自开自关门闩。
+- 三层绑定：① `port_resolve.py --probe --json` 按登记 MAC 定位唯一串口（不认裸 COM 号）
+  ② 打开该通道 ③ 必须采到与 `--expect-sha` 前缀吻合的合法 `ELF file SHA256` 行才起算时长；
+  采集中出现第二条合法 ELF SHA / 第二条 `rst:0x…` 即判重启并默认停止，串口断开不自动重连。
+- 时长口径：从首个合法 ELF SHA 起算 `--duration-hours`（默认 24 h）+ `--tail-margin-sec`
+  （默认 120 s），确保「引导完成」后的设备稳态跨度确实 >= 24 h；最终以 `soak_check.py`
+  的稳态跨度为唯一判据。
+- 产物：原始日志 `<out>`、原子写元数据 `<out>.meta.json`、判据全文 `<out>.verdict.txt`；
+  结束自动调用冻结判据（退出码 0/1/3/4/5/6/7，见脚本头部说明）。
+- 验证状态：`--selftest` 23 项离线用例全过、无硬件端到端演练 4 场景全过、只读预检通过；
+  **尚未在硬件上启动 24 h 采集**（按用户要求先审计再推进）。
 
 **soak_check.py 判读约定（2026-12-30 第十二次审计收口）**：
 `--expect-sha`（固件身份前缀）为**严格验收模式必填项**——缺失即 FAIL；去 `0x` 后须为 8–64 位
