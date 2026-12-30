@@ -1,0 +1,89 @@
+# 整机稳定性验收报告（当前固件）
+
+> 基线版本：`master` 提交 `d3d6644`（2026-12-30）
+> 正式固件：ELF `b1d8bcfda2318cede2bb6e3597184d41efb56dc06dea3a7707694c9c11136a27`，
+> BIN `250714f9…`；三个演练开关（`WIFI_CMD_DRILL` / `WIFI_NVS_FAIL_DRILL` / `WIFI_NETIF_FAIL_DRILL`）均为 0，
+> `sdkconfig.defaults` 基线 ESP-IDF 6.1。
+> 配套：`docs/firmware-architecture.md`（v1.25/1.26，Wi-Fi 核心架构已冻结）、
+> `docs/robustness-assessment.md`（2026-09 历史评估基线，其 72 h / 8 h 数据不继承给当前固件）。
+
+## 1. 结论摘要
+
+| 项 | 状态 |
+|---|---|
+| Wi-Fi 核心架构 | ✅ 已冻结（连续多轮审计闭环，不再扩展状态机/队列/任务所有权） |
+| 当前固件冷启动 + 联网 | ✅ 通过（ELF SHA 与本地构建一致，已连 `192.168.1.5`，`Guru=0 task_wdt=0`） |
+| 当前固件短时连续运行（6 min / 8 min 两轮） | ✅ 通过（无 E/W、无复位、无看门狗、无断线；堆/栈/PSRAM 稳态） |
+| 故障注入专项（命令/队列/NVS/netif，构成当前 Wi-Fi 核心的前序提交） | ✅ 通过（见 §4，注意测试边界） |
+| 24–72 h 长稳、AP 断电恢复、路由晚启动、弱信号、NTP 恢复、GUI/IMU/Wi-Fi 长时并行 | ⏳ 待执行（见 §5） |
+
+> ⚠️ **不得把 2026-09 旧固件（`710b9bb5a…`）的 8 h / 72 h 长跑成绩当作当前固件结果。**
+> 本报告只记录当前 `d3d6644` 固件可追溯的实测数据。
+
+## 2. 固件身份判据
+
+- 身份只认 `app_init` 打印的 **ELF file SHA256**（与本地 `build/esp32S3_TFT2.8_project.elf` 一致）；
+  日志里的 `App version: c1ade21-dirty` 是因为该固件在提交 `d3d6644` 前于工作区构建（内容与 `d3d6644` 一致）。
+- 每次测试记录：提交号、ELF SHA256、测试时长、完整串口日志文件名。
+
+## 3. 已完成：当前固件连续运行采样（正式固件，COM3 115200）
+
+### 3.1 冷启动 + 480 s 连续采样（`run2`）
+
+- 日志：`.workbuddy/log_stability_run2.txt`（5801 行，584 910 B，设备时间戳 169 ms → 480 238 ms）
+- 身份：`ELF file SHA256: b1d8bcfda...`（与 `d3d6644` 正式固件一致）
+- 崩溃/看门狗：`Guru=0`、`task_wdt=0`、`assert=0`、`abort=0`（日志中 `panic=1` 是 TWDT 配置行，非崩溃）
+- 告警日志：E 级 **0** 条、W 级 **0** 条
+- Wi-Fi：启动 1 次连接成功（`已连接，IP: 192.168.1.5`）；480 s 内 `已断开`/`退避`/`重连` 均 **0**；
+  RSSI 采样 477 次，范围 **-79 ~ -69 dBm**
+- 主循环：MAIN 样本 477 个（约 0.99 次/s），其中 `IMU 20Hz` 476 条、首拍 `IMU 21Hz` 1 条（1 s 窗口边界抖动），无缺拍
+- 时间：NTP 本次同步成功 1 次，TIME 行 2 条（启动校时）
+- 任务栈最小余量（DIAG 348 次采样）：wifi **1864 B**、sensor **5732 B**、usb **1864 B**、app_main **2204 B**
+- 堆/PSRAM 最低：内部堆 **84 K**（仅在启动阶段，稳态约 88 K）、最大空闲块恒定 **31 K**；
+  PSRAM 可用最低 **7352 K**；历史最低内部堆 `76539 B`（与既有基线一致，无下探趋势）
+
+### 3.2 运行中段 360 s 连续采样（`run1`，同固件 `d3d6644`）
+
+- 日志：`.workbuddy/tmp/soak6min_d3d6644.log`（3478 行，设备时间戳 32 128 ms → 391 578 ms）
+- 崩溃/看门狗/E/W：全部 **0**；无断线/重连/退避
+- MAIN 样本 360 个（≈1.00 次/s），`IMU 20Hz` **360/360**；RSSI **-78 ~ -69 dBm**
+- 任务栈最小余量：wifi 2024 B、sensor 5732 B、usb 1864 B、app_main 2204 B
+- 堆/PSRAM 最低：内部堆 88 K、最大块 31 K、PSRAM 7352 K；历史最低 76539 B 未恶化
+
+> 说明：两轮合计约 14 分钟连续运行（run1 为运行中段、run2 覆盖冷启动），均稳态、无异常日志。
+> 当前仅有短时证据，**整机稳定性验收尚未完成**。
+
+## 4. 已完成：Wi-Fi 故障注入专项（构成冻结前核心）
+
+以下专项在冻结前对应提交上执行（`WIFI_CMD_DRILL` / `WIFI_NVS_FAIL_DRILL`），当前 `d3d6644`
+仅对演练失败分支做了等价的回滚函数统一（不动正式路径），正式固件重新冷启动 + 采样已验证。
+
+| 专项 | 开关 | 关键结果 | 边界说明 |
+|---|---|---|---|
+| 跨任务命令/回执/队列/重同步 | `WIFI_CMD_DRILL=1` | `RESULT PASS`：enqueued=104 sent=104 lost=0 matched=95 reply_timeout=9 lock_timeout=29 stale_drained=1 stale_skipped=8；阶段 4/4b/4c/4d 均通过（4b 真实满队列 `filled=1 overflow_flag=1 drained_resync=1 usable_again=1`；4c 恢复 23.7 s；4d `resync_restart=1`） | 阶段 4c 宽限期 10 s 依据实测（正常关联 1.7~2.4 s、一次 4-way 握手失败尝试约 6.5 s 后重试成功） |
+| NVS 不可用降级 | `WIFI_NVS_FAIL_DRILL=1/2` | 打印 NVS 降级日志、不擦 NVS、WiFi 改 RAM 存储仍连 `192.168.1.5`、`Guru=0 task_wdt=0` | **分支注入**（仅替换 `nvs_flash_init()` 返回值，不触碰真实 NVS 分区，避免丢 `gyrocal`） |
+| STA netif 回滚 | `WIFI_NETIF_FAIL_DRILL=1` | `rollback_clr=ESP_OK`、`WIFI_NETIF_DRILL RESULT PASS`、随后连 `192.168.1.5` | **等价故障注入**：验证"挂接成功后主动回滚→重新创建"，不是真实 attach 内部失败/OOM |
+
+## 5. 待执行验收矩阵（P1）
+
+| 验收项 | 建议规模 | 观察指标 | 状态 |
+|---|---|---|---|
+| 连续运行长稳 | 24–72 h | 复位次数、TWDT/Guru、E/W 条数、堆最低值与最大块趋势、PSRAM 最大块、任务栈余量、心跳频率 | ⏳ |
+| AP 断电再恢复 | ≥20 次 | 断开识别耗时、退避序列、重连次数、重新拿 IP、NTP 补校时 | ⏳ |
+| 设备先启动 / 路由器后启动 | ≥10 次 | 首次连接恢复耗时、连续失败计数、最终联网 | ⏳ |
+| 弱信号环境 | 多档 RSSI | 关联耗时、4-way 握手失败、退避恢复 | ⏳ |
+| NTP 中断后恢复 | 多轮 | `time_sync_synced_this_boot()`、补校时耗时、系统时间是否异常跳变 | ⏳ |
+| GUI / IMU / Wi-Fi 并行长时 | 与长稳合并或 ≥2 h | FIFO 溢出、LVGL 锁等待、任务节拍、TWDT | ⏳ |
+
+**日志与身份留存规范**：每次测试保存完整串口日志（含 `app_init ELF file SHA256` 行）与测试耗时；
+结果写入本报告或在 `docs/` 新增记录；长稳建议使用 `tools/soak_check.py` 自动判据，串口采集脚本可参考
+`.workbuddy/tmp/soak_capture.py` / `.workbuddy/tmp/parse_soak.py`（本机采集产物，不入库）。
+
+## 6. 通过判据（建议，与既有基线一致）
+
+- `Guru Meditation` / `task_wdt` / `assert` / `abort` 计数为 0，且无 `rst:0x...` 异常复位记录；
+- E 级日志 0 条（预期注入的故障演练除外），W 级无持续刷屏；
+- 任务栈余量不持续下探（wifi ≥ 1.5 KB、sensor ≥ 4 KB、usb/app_main ≥ 1.5 KB 量级）；
+- 内部堆最大空闲块不下降（当前基线恒定 31 K）、PSRAM 最大块不碎片化（≥7.2 M）；
+- 心跳频率与设计一致（姿态/环境/Wi-Fi 链路），`IMU 20Hz` 不丢拍；
+- 断线/AP 恢复场景最终 `CONNECTED` 并取得 IP，NTP 恢复后时间校正。
