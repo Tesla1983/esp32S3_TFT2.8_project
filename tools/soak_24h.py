@@ -114,6 +114,10 @@ ANOMALY_PATTERNS = (
 )
 MAX_ANOMALIES = 50
 MAX_PROGRESS = 300
+# Windows USB-serial-JTAG 长时读偶发 ClearCommError WinError 22（设备未重枚举、
+# 未重启）。允许有界次数复核 MAC 后重建串口句柄，不重置计时/观察器/日志文件；
+# 一旦出现新 ELF SHA / 新 rst / 设备时间戳倒退仍立即停（不静默拼接）。
+DEFAULT_MAX_SERIAL_REOPENS = 3
 
 
 # ── 纯函数（可离线自测）────────────────────────────────────────────────────────
@@ -202,6 +206,7 @@ class SoakObserver:
         self.boot_done_ms: int | None = None
         self.device_ms_first: int | None = None
         self.device_ms_last: int | None = None
+        self.diag_ts_last: int | None = None
         self.e_count = 0
         self.w_count = 0
         self.diag_count = 0
@@ -226,6 +231,18 @@ class SoakObserver:
         m = LOG_TS_RE.match(text)
         if m:
             t = int(m.group(2))
+            # 🔴 只以 DIAG 时间戳作单调性基线（与冻结判据 soak_check.py 一致）：
+            # 实测真实日志引导期多核并发打印会在非 DIAG 行出现 10~200 ms 倒退
+            # （log_stability_run2.txt 14 处），用全部行判倒退会误停 24 h 采集。
+            is_diag = "DIAG: 栈余量" in text
+            if (is_diag and self.diag_ts_last is not None
+                    and t <= self.diag_ts_last):
+                self.restart_detected = True
+                self.restart_reason = (
+                    f"DIAG 时间戳倒退 {self.diag_ts_last} → {t} ms ⇒ 复位/拼接，单启动周期破坏")
+                events.append("time_regression")
+            if is_diag:
+                self.diag_ts_last = t
             if self.device_ms_first is None:
                 self.device_ms_first = t
             self.device_ms_last = t
@@ -322,6 +339,24 @@ def _run_port_probe(python_exe: str) -> dict:
     return json.loads(cp.stdout)
 
 
+def _open_verified_serial(info: dict):
+    """按 MAC 唯一归属打开串口（只读，dtr/rts=False）；返回新的 serial.Serial 实例。"""
+    import serial
+    probe = _run_port_probe(sys.executable)
+    fresh = _port_from_probe(probe, info["port"], info["mac"])
+    s = serial.Serial()
+    s.port = fresh["port"]
+    s.baudrate = 115200
+    s.bytesize = serial.EIGHTBITS
+    s.parity = serial.PARITY_NONE
+    s.stopbits = serial.STOPBITS_ONE
+    s.timeout = 0.2
+    s.dtr = False
+    s.rts = False
+    s.open()
+    return s, fresh
+
+
 # ── 预检（不打开串口）──────────────────────────────────────────────────────────
 def preflight(args, probe: dict | None = None) -> dict:
     if _latch_active():
@@ -374,22 +409,15 @@ def capture(args, info: dict) -> tuple[dict, int]:
         "bytes": 0,
         "progress": [],
         "anomalies": [],
+        "serial_reopens": [],
+        "max_serial_reopens": args.max_serial_reopens,
         "stop_reason": None,
         "soak_check_rc": None,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
 
-    ser = serial.Serial()
-    ser.port = info["port"]
-    ser.baudrate = 115200
-    ser.bytesize = serial.EIGHTBITS
-    ser.parity = serial.PARITY_NONE
-    ser.stopbits = serial.STOPBITS_ONE
-    ser.timeout = 0.2
-    ser.dtr = False
-    ser.rts = False
     try:
-        ser.open()
+        ser, info = _open_verified_serial(info)
         # 串口确实打开成功后再删旧日志（仅显式 --overwrite），避免打开失败先丢证据
         if args.overwrite and args.out.exists():
             args.out.unlink()
@@ -449,7 +477,27 @@ def capture(args, info: dict) -> tuple[dict, int]:
                     rc = 5
                     break
                 except Exception as e:
-                    stop_reason = f"serial_read_error: {e}"
+                    # 瞬时 USB 句柄故障：先复核 MAC 唯一归属再重开，同样例不得拼接。
+                    if len(meta["serial_reopens"]) < args.max_serial_reopens:
+                        try:
+                            ser.close()
+                        except Exception:
+                            pass
+                        try:
+                            ser, info = _open_verified_serial(info)
+                        except Exception as e2:
+                            stop_reason = f"serial_reopen_failed: {e2}（原错误：{e}）"
+                            rc = 5
+                            break
+                        rec = {"at": _iso_now(), "original_error": str(e),
+                               "reopened_port": info["port"], "mac": info["mac"]}
+                        meta["serial_reopens"].append(rec)
+                        print(f"[恢复] 串口瞬时读错误，按 MAC 复核后重开句柄 "
+                              f"({len(meta['serial_reopens'])}/{args.max_serial_reopens})：{e}",
+                              flush=True)
+                        continue
+                    stop_reason = (f"serial_read_error: {e}"
+                                   f"（已达重开上限 {args.max_serial_reopens}）")
                     rc = 5
                     break
                 if chunk:
@@ -470,7 +518,8 @@ def capture(args, info: dict) -> tuple[dict, int]:
                             rc = 6
                             break
                         if events and ("sha_bound" in events or "restart" in events
-                                       or "anomaly" in events or "sha_malformed" in events):
+                                       or "anomaly" in events or "sha_malformed" in events
+                                       or "time_regression" in events):
                             print(f"[事件] t={now - t_open:.0f}s {events} "
                                   f"{text.strip()[:160]}", flush=True)
                     f.flush()
@@ -620,6 +669,13 @@ def selftest() -> int:
     obs4 = SoakObserver("b1d8bcfd", require_rst_record=True)
     obs4.observe("I (914) app_init: ELF file SHA256:  b1d8bcfda...")
     check("--require-rst-record 下缺 rst 不就绪", not obs4.ready)
+    obs5 = SoakObserver("b1d8bcfd")
+    obs5.observe("I (1000) DIAG: 栈余量")
+    obs5.observe("I (500) wifi_init: tcp rx win")  # 非 DIAG 小倒退：实测并发打印固有，不判重启
+    obs5.observe("I (1050) DIAG: 栈余量")
+    check("非 DIAG 行时间抖动不误判重启", not obs5.restart_detected)
+    obs5.observe("I (800) DIAG: 栈余量")
+    check("DIAG 时间戳倒退触发尽早停止", obs5.restart_detected and "倒退" in (obs5.restart_reason or ""))
 
     with tempfile.TemporaryDirectory() as td:
         mp = pathlib.Path(td) / "sub" / "meta.json"
@@ -661,6 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="进度与元数据检查点间隔分钟（默认 10）")
     ap.add_argument("--min-free-mb", type=float, default=512.0,
                     help="磁盘剩余空间下限 MB（默认 512）")
+    ap.add_argument("--max-serial-reopens", type=int, default=DEFAULT_MAX_SERIAL_REOPENS,
+                    help="瞬时 USB 串口读错误时按 MAC 复核重开句柄的上限（默认 3，0=禁止）")
     ap.add_argument("--require-rst-record", action="store_true",
                     help="额外要求采集到 `rst:0x…` 启动横幅（本机 USB 控制台窗口通常采不到，默认关）")
     ap.add_argument("--stop-on-restart", dest="stop_on_restart", action="store_true", default=True,
@@ -699,8 +757,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.allow_short and args.duration_hours >= 24:
         print("错误：--allow-short 仅用于 <24 h 的短测烟测", file=sys.stderr)
         return 2
-    if args.tail_margin_sec < 0 or args.boot_timeout_sec <= 0 or args.report_interval_min <= 0:
-        print("错误：尾余量须 >=0，启动等待与进度间隔须 >0", file=sys.stderr)
+    if (args.tail_margin_sec < 0 or args.boot_timeout_sec <= 0
+            or args.report_interval_min <= 0 or args.max_serial_reopens < 0):
+        print("错误：尾余量/重开次数须 >=0，启动等待与进度间隔须 >0", file=sys.stderr)
         return 2
     args.out = args.out.resolve()
     args.meta = (args.meta or pathlib.Path(str(args.out) + ".meta.json")).resolve()
