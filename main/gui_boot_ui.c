@@ -258,9 +258,12 @@ void gui_boot_log(const char *text, bool ok) {
   snprintf(s_boot_log_text[s_boot_log_n], BOOT_LOG_TEXT_MAX, "%s", text);
   s_boot_log_n++;
 
-  /* 先让 flex 算好新行坐标，再把它滚进视野 ⇒ 顶部旧行整体上移（终端式滚动） */
+  /* 先让 flex 算好新行坐标，再把它滚进视野 ⇒ 顶部旧行整体上移（终端式滚动）。
+     【2026-12-30 闪烁修复】改用 LV_ANIM_OFF：引导日志行往往几十~几百 ms 连发，
+     LV_ANIM_ON 每次都会重启滚动动画，动画叠动画让整个日志区来回抖动/闪动；
+     直接落位与终端滚屏一致，且不再占用 LVGL 动画定时器。 */
   lv_obj_update_layout(s_boot_log);
-  lv_obj_scroll_to_view(row, LV_ANIM_ON);
+  lv_obj_scroll_to_view(row, LV_ANIM_OFF);
   lvgl_port_unlock();
 }
 

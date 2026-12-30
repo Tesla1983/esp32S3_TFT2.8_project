@@ -1,6 +1,7 @@
 #include "gui_ec11.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
@@ -38,6 +39,64 @@ static lv_obj_t *s_lbl_chk_ccw;
 static lv_obj_t *s_lbl_chk_sw;
 static lv_obj_t *s_lbl_pins;  /* 实时引脚电平诊断行 G5/G6/G15 */
 static lv_obj_t *s_lbl_goose; /* Goose 旁路解码结果（与上面 COUNT 对照） */
+
+/* ── 行差分缓存（2026-12-30 闪烁修复）─────────────────────────────────
+ * LVGL 9.6 的 lv_label_set_text() / lv_obj_set_style_text_color() 都不做内容
+ * 比较：调用即 invalidate 目标区域（label 还会因布局再失效一次）。旧实现只要
+ * 快照任一字段变化（旋转/按键期间可达 20 Hz），就把下面 10 个 label + 8 处
+ * 颜色全部重写 ⇒ 整页持续重绘，肉眼就是整页闪烁。这与 2026-11-16 ④ 屏
+ * 「整页闪烁」是同一根因；行差分当时补在了 gui_lora.c，本页漏了。
+ * 现在每个 label 记住"已上屏的文本/颜色"，一致就直接跳过 LVGL（零失效）。 */
+enum {
+    E_DIR = 0,
+    E_COUNT,
+    E_PINS,
+    E_SW,
+    E_EVENT,
+    E_STATE,
+    E_CHK_CW,
+    E_CHK_CCW,
+    E_CHK_SW,
+    E_GOOSE,
+    E_NUM
+};
+static lv_obj_t *s_row[E_NUM];
+static char s_row_txt[E_NUM][32]; /* 上次已上屏的字符串（COUNT 与 GOOSE 最长） */
+static lv_color_t s_row_col[E_NUM];
+static bool s_row_col_ok[E_NUM];
+
+/** 行差分写文本：与屏上一致就不调用 LVGL（不产生任何失效/重绘）。 */
+static void row_text(int id, const char *txt) {
+    if (s_row[id] == NULL || txt == NULL) {
+        return;
+    }
+    if (s_row_txt[id][0] != '\0' && strcmp(s_row_txt[id], txt) == 0) {
+        return;
+    }
+    snprintf(s_row_txt[id], sizeof(s_row_txt[id]), "%s", txt);
+    lv_label_set_text(s_row[id], txt);
+}
+
+/** 行差分写颜色：同色不重设（set_style 同样无等值判断）。 */
+static void row_color(int id, lv_color_t color) {
+    if (s_row[id] == NULL) {
+        return;
+    }
+    if (s_row_col_ok[id] && lv_color_eq(s_row_col[id], color)) {
+        return;
+    }
+    s_row_col[id] = color;
+    s_row_col_ok[id] = true;
+    lv_obj_set_style_text_color(s_row[id], color, LV_PART_MAIN);
+}
+
+/** 清空全部差分缓存：建屏 / 进屏后首帧必定写满（不能沿用旧屏缓存）。 */
+static void ec11_ui_cache_reset(void) {
+    for (int i = 0; i < (int)E_NUM; ++i) {
+        s_row_txt[i][0] = '\0';
+        s_row_col_ok[i] = false;
+    }
+}
 
 /* 节流：整个快照逐字段比对，无变化则连 LVGL 锁都不取（20 Hz 刷新也几乎零开销） */
 static ec11_snapshot_t s_last;
@@ -157,12 +216,28 @@ void gui_ec11_create(void) {
                                 C_DIM);
     lv_obj_set_pos(s_lbl_goose, PAD, 300);
 
+    /* 行差分缓存绑定对应的 label + 清空（首帧必写满） */
+    s_row[E_DIR] = s_lbl_dir;
+    s_row[E_COUNT] = s_lbl_count;
+    s_row[E_PINS] = s_lbl_pins;
+    s_row[E_SW] = s_lbl_sw;
+    s_row[E_EVENT] = s_lbl_event;
+    s_row[E_STATE] = s_lbl_state;
+    s_row[E_CHK_CW] = s_lbl_chk_cw;
+    s_row[E_CHK_CCW] = s_lbl_chk_ccw;
+    s_row[E_CHK_SW] = s_lbl_chk_sw;
+    s_row[E_GOOSE] = s_lbl_goose;
+    ec11_ui_cache_reset();
+
     ESP_LOGI(TAG, "③ EC11 测试屏已创建（240x320，ASCII 终端风格）");
 }
 
 lv_obj_t *gui_ec11_screen(void) { return s_scr; }
 
-void gui_ec11_on_show(void) { s_has_last = false; }
+void gui_ec11_on_show(void) {
+    s_has_last = false;          /* 进屏首帧强制刷新一次 */
+    ec11_ui_cache_reset();       /* 差分缓存失效 ⇒ 首帧写满，避免残留旧内容 */
+}
 
 /** 逐字段比对，避免结构体 padding 参与 memcmp 造成伪差异。 */
 static bool same_snapshot(const ec11_snapshot_t *a,
@@ -203,28 +278,23 @@ void gui_ec11_update(const ec11_snapshot_t *snap) {
         dir_txt = "CCW <<";
         dir_color = C_WARN;
     }
-    lv_label_set_text(s_lbl_dir, dir_txt);
-    lv_obj_set_style_text_color(s_lbl_dir, dir_color, LV_PART_MAIN);
+    row_text(E_DIR, dir_txt);
+    row_color(E_DIR, dir_color);
 
     snprintf(buf, sizeof(buf), "%+05d  / %+d", snap->count, snap->delta);
-    lv_label_set_text(s_lbl_count, buf);
+    row_text(E_COUNT, buf);
 
     /* 实时引脚电平：旋转/按下时看哪一位翻转，即可核对真实接线 */
     snprintf(buf, sizeof(buf), "G5:%d G6:%d G15:%d", (int)snap->raw_g5,
              (int)snap->raw_g6, (int)snap->raw_g15);
-    lv_label_set_text(s_lbl_pins, buf);
+    row_text(E_PINS, buf);
 
-    lv_label_set_text(s_lbl_sw, snap->pressed ? "PRESSED" : "RELEASED");
-    lv_obj_set_style_text_color(s_lbl_sw, snap->pressed ? C_WARN : C_TEXT,
-                                LV_PART_MAIN);
+    row_text(E_SW, snap->pressed ? "PRESSED" : "RELEASED");
+    row_color(E_SW, snap->pressed ? C_WARN : C_TEXT);
 
-    lv_label_set_text(s_lbl_event,
-                      snap->event_fresh
-                          ? ec11_probe_event_name(snap->last_event)
-                          : "--");
-    lv_obj_set_style_text_color(s_lbl_event,
-                                snap->event_fresh ? C_ACCENT : C_DIM,
-                                LV_PART_MAIN);
+    row_text(E_EVENT,
+             snap->event_fresh ? ec11_probe_event_name(snap->last_event) : "--");
+    row_color(E_EVENT, snap->event_fresh ? C_ACCENT : C_DIM);
 
     const char *state_txt = "WAIT";
     lv_color_t state_color = C_TEXT;
@@ -245,34 +315,31 @@ void gui_ec11_update(const ec11_snapshot_t *snap) {
     default:
         break;
     }
-    lv_label_set_text(s_lbl_state, state_txt);
-    lv_obj_set_style_text_color(s_lbl_state, state_color, LV_PART_MAIN);
+    row_text(E_STATE, state_txt);
+    row_color(E_STATE, state_color);
 
     snprintf(buf, sizeof(buf), "CW [%s]", snap->cw_ok ? "OK" : "--");
-    lv_label_set_text(s_lbl_chk_cw, buf);
-    lv_obj_set_style_text_color(s_lbl_chk_cw,
-                                snap->cw_ok ? C_OK : C_DIM, LV_PART_MAIN);
+    row_text(E_CHK_CW, buf);
+    row_color(E_CHK_CW, snap->cw_ok ? C_OK : C_DIM);
 
     snprintf(buf, sizeof(buf), "CCW[%s]", snap->ccw_ok ? "OK" : "--");
-    lv_label_set_text(s_lbl_chk_ccw, buf);
-    lv_obj_set_style_text_color(s_lbl_chk_ccw,
-                                snap->ccw_ok ? C_OK : C_DIM, LV_PART_MAIN);
+    row_text(E_CHK_CCW, buf);
+    row_color(E_CHK_CCW, snap->ccw_ok ? C_OK : C_DIM);
 
     snprintf(buf, sizeof(buf), "SW [%s]", snap->sw_ok ? "OK" : "--");
-    lv_label_set_text(s_lbl_chk_sw, buf);
-    lv_obj_set_style_text_color(s_lbl_chk_sw,
-                                snap->sw_ok ? C_OK : C_DIM, LV_PART_MAIN);
+    row_text(E_CHK_SW, buf);
+    row_color(E_CHK_SW, snap->sw_ok ? C_OK : C_DIM);
 
     /* Goose 旁路：就绪显示 "+020/+005"（相位步数/格数），未就绪显示占位。
        与上面的 COUNT 对照即可判断 Goose 解码是否与主链路一致。 */
     if (snap->goose_ready) {
         snprintf(buf, sizeof(buf), "GOOSE %+04d/%+03d", (int)snap->goose_pos,
                  (int)snap->goose_detents);
-        lv_label_set_text(s_lbl_goose, buf);
-        lv_obj_set_style_text_color(s_lbl_goose, C_SENSOR_GREEN, LV_PART_MAIN);
+        row_text(E_GOOSE, buf);
+        row_color(E_GOOSE, C_SENSOR_GREEN);
     } else {
-        lv_label_set_text(s_lbl_goose, "GOOSE ----/---");
-        lv_obj_set_style_text_color(s_lbl_goose, C_DIM, LV_PART_MAIN);
+        row_text(E_GOOSE, "GOOSE ----/---");
+        row_color(E_GOOSE, C_DIM);
     }
 
     s_last = *snap;

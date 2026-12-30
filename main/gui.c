@@ -396,17 +396,50 @@ static int32_t clock_time_ink_shift(const char *text) {
   return want - got;
 }
 
-/** 把墨迹平移量施加到标签上（见上方长注释的"怎么施加"）。 */
+/** 把墨迹平移量施加到标签上（见上方长注释的"怎么施加"）。
+ *
+ *  【2026-12-30 闪烁修复】LVGL 9.6 的 lv_obj_set_style_translate_x() 走
+ *  lv_obj_set_local_style_prop()，**没有等值判断**：调用即无条件 invalidate
+ *  （旧区域 + 新区域）。旧实现每秒调用一次，即使平移量根本没变也会让
+ *  240x84 的时钟标签多失效一次。这里缓存上次施加的平移量，值相同就跳过。 */
+static int32_t s_clock_shift;
+static bool s_clock_shift_ok;
+
 static void clock_time_apply_ink_fix(lv_obj_t *label, const char *text) {
 #if CLOCK_INK_FIX
   if (label == NULL) {
     return;
   }
-  lv_obj_set_style_translate_x(label, clock_time_ink_shift(text), LV_PART_MAIN);
+  const int32_t shift = clock_time_ink_shift(text);
+  if (s_clock_shift_ok && shift == s_clock_shift) {
+    return; /* 平移量未变：不调 set_style（否则无条件失效重绘） */
+  }
+  s_clock_shift = shift;
+  s_clock_shift_ok = true;
+  lv_obj_set_style_translate_x(label, shift, LV_PART_MAIN);
 #else
   LV_UNUSED(label);
   LV_UNUSED(text);
 #endif
+}
+
+/** 写时钟文本的差分封装（2026-12-30 闪烁修复）。
+ *  lv_label_set_text() 在 LVGL 9.6 里同样不做内容比较：调用即 invalidate。
+ *  每秒换冒号相位时文本确实会变，但未授时占位 / 重复刷新时文本相同，
+ *  这里统一拦掉"内容一致"的写，避免无意义的整块 240x84 重绘。 */
+static char s_clock_txt[8];
+static bool s_clock_txt_ok;
+
+static void clock_time_write(lv_obj_t *label, const char *text) {
+  if (label == NULL || text == NULL) {
+    return;
+  }
+  if (s_clock_txt_ok && strcmp(s_clock_txt, text) == 0) {
+    return;
+  }
+  snprintf(s_clock_txt, sizeof(s_clock_txt), "%s", text);
+  s_clock_txt_ok = true;
+  lv_label_set_text(label, text);
 }
 
 /* ══════════ 状态栏 WiFi 图标（16x14 自绘，取代原 "WIFI -62 dBm" 文本） ══════════
@@ -1256,7 +1289,8 @@ void gui_update_status(const gui_status_t *status) {
     } else {
       lv_label_set_text(s_lbl_imu_rate, "IMU --Hz");
     }
-    lv_obj_set_style_text_color(s_lbl_imu_rate, C_SENSOR_GREEN, LV_PART_MAIN);
+    /* 颜色在建屏时已固定为 C_SENSOR_GREEN（v2.1 用户要求）；这里不再每秒重设
+       （lv_obj_set_style_text_color 无条件失效，见 gui_lora.c 顶部注释）。 */
     s_cache_imu_rate = imu_rate;
   }
 
@@ -1329,7 +1363,7 @@ void gui_update_status(const gui_status_t *status) {
    *     （生成命令的 --symbols 里加了空格，见 tools/字体构造手册.md §8.1/§8.2）。
    *     自检：grep 'range_start = 32' main/fonts/lv_font_dseg7_69.c 必须有命中。
    */
-  if ((hhmm != s_cache_hhmm || status->second != s_cache_sec) &&
+  if ((hhmm != s_cache_hhmm || sec != s_cache_sec) &&
       s_lbl_time_big != NULL) {
     const bool hhmm_changed = (hhmm != s_cache_hhmm);
 
@@ -1360,7 +1394,7 @@ void gui_update_status(const gui_status_t *status) {
       time_text[2] = colon_on ? ':' : ' ';
     }
 
-    lv_label_set_text(s_lbl_time_big, time_text);
+    clock_time_write(s_lbl_time_big, time_text);
     /* 墨迹居中修正：首位是 '1' 时整串右偏 16.4px，按当前文本实时补平移。
        必须用刚写入的 time_text（而非 status->hour 推断），
        这样未同步的 "--:--" 也走同一条路径、不会算错。
@@ -1372,7 +1406,10 @@ void gui_update_status(const gui_status_t *status) {
     if (hhmm_changed) {
       s_cache_hhmm = hhmm;
     }
-    s_cache_sec = status->second;
+    /* 🔴 存归一化后的 sec（未授时为 -1），与函数入口早退判据里的 sec 同源；
+       原先存 status->second，未授时两值永不相等 ⇒ 外层早退恒不成立，
+       每秒都会白取一次 LVGL 锁并走完整条比对链。 */
+    s_cache_sec = sec;
   }
   /* 开机时长（原在气压卡内右侧）按用户要求不再显示：
      气压卡整体已从 ② 页移除，时长信息仍在串口日志里。 */
