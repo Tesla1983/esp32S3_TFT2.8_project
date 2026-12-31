@@ -91,6 +91,17 @@ int blood_executor_init_state(void);
 void blood_executor_test_fail_at(int fail_at);
 void blood_executor_test_reset(void);
 
+/* M5.1.2 组合实测钩子：init 前设置调度参数（core/priority/栈字节），
+ * 未配置时用编译期默认（core1/p6/12288）。 */
+void blood_executor_test_set_sched(int core, int prio, uint32_t stack_bytes);
+/* 无在途请求时安全关停（业务侧先保证无提交者），状态归零可重新 init。 */
+void blood_executor_test_shutdown(void);
+
+/* 默认调度参数（与 blood_executor.c 编译期默认一致）：core1 / p6 / 12288B。 */
+#define BLOOD_EXECUTOR_DEFAULT_CORE   1
+#define BLOOD_EXECUTOR_DEFAULT_PRIO   6
+#define BLOOD_EXECUTOR_DEFAULT_STACK  12288
+
 /* 提交一个 Blood 调用任务并阻塞等待完成（队列满时阻塞 = 背压）。
  * fn 会在 Executor 任务上下文执行。返回 fn 的返回值；info 可传 NULL。 */
 int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info);

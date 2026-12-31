@@ -1051,6 +1051,196 @@ static int m6_verify_sink(uint32_t depth)
     return 1;
 }
 
+
+#ifndef BLOOD_EXECUTOR_DEFAULT_CORE
+#define BLOOD_EXECUTOR_DEFAULT_CORE BLOOD_EXECUTOR_CORE
+#endif
+#ifndef BLOOD_EXECUTOR_DEFAULT_PRIO
+#define BLOOD_EXECUTOR_DEFAULT_PRIO BLOOD_EXECUTOR_PRIORITY
+#endif
+
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * M5.1.2：产品同构负载下的 Executor 调度组合实测
+ *
+ * 复刻主线任务骨架（core/优先级/周期同构）：sensor_display(core1,p3,50ms)、
+ * imu_source(core1,p2,50ms 批量)、gui 刷新(core1,p3,33ms)。真实 LSM6DS3 走
+ * SPI+INT1 且与 LCD 共总线，不在独立测试工程复刻——20Hz 节拍/FIFO ovf 真值
+ * 在 M8 影子集成时以整机 DIAG 核对；本测试量化调度干扰（缺拍/抖动/堆最大块）。
+ * 业务侧持「模拟总线锁」提交（Executor 回调不需要该锁 ⇒ 无锁环）。
+ * ══════════════════════════════════════════════════════════════════════════ */
+typedef struct {
+    const char *name;
+    int core, prio;
+    uint32_t stack;
+    uint32_t period_ms;
+    uint32_t busy_us;
+} pt_cfg_t;
+
+typedef struct {
+    const pt_cfg_t *cfg;
+    uint32_t run_ms;
+    TaskHandle_t owner;
+    volatile uint32_t periods, missed, worst_jitter_us;
+} pt_ctx_t;
+
+static void pt_task(void *arg)
+{
+    pt_ctx_t *c = (pt_ctx_t *)arg;
+    const pt_cfg_t *cfg = c->cfg;
+    volatile uint32_t sink = 0;
+    int64_t next = esp_timer_get_time() + (int64_t)cfg->period_ms * 1000ll;
+    int64_t deadline = c->run_ms * 1000ll;
+    int64_t t0 = esp_timer_get_time();
+    while (esp_timer_get_time() - t0 < deadline) {
+        int64_t now = esp_timer_get_time();
+        int64_t remain = next - now;
+        if (remain > 0) vTaskDelay(pdMS_TO_TICKS((remain / 1000) + 1));
+        int64_t jitter = esp_timer_get_time() - next; /* ≥0，晚起多少 µs */
+        if (jitter > (int64_t)c->worst_jitter_us) c->worst_jitter_us = (uint32_t)jitter;
+        if (jitter > (int64_t)cfg->period_ms * 1000ll) c->missed++; /* 整拍错过 */
+        c->periods++;
+        /* 模拟一拍的固定工作量（IMU 批量/GUI 提交等的 CPU 占用） */
+        int64_t busy_until = esp_timer_get_time() + cfg->busy_us;
+        while (esp_timer_get_time() < busy_until) { sink = sink * 1664525u + 1u; }
+        next += (int64_t)cfg->period_ms * 1000ll;
+    }
+    (void)sink;
+    xTaskNotifyGive(c->owner);
+    vTaskDelete(NULL);
+}
+
+typedef struct {
+    int id;
+    uint32_t run_ms;
+    SemaphoreHandle_t bus;   /* 模拟总线锁（LVGL/SPI）——持锁提交 */
+    TaskHandle_t owner;
+    volatile uint32_t jobs;
+} pl_ctx_t;
+
+static void pl_worker(void *arg)
+{
+    pl_ctx_t *c = (pl_ctx_t *)arg;
+    uint8_t in[64];
+    uint8_t out[160];
+    for (uint32_t i = 0; i < sizeof(in); i++) in[i] = (uint8_t)(i + c->id);
+    int64_t t0 = esp_timer_get_time();
+    blood_bridge_trap_info_t ti;
+    while (esp_timer_get_time() - t0 < (int64_t)c->run_ms * 1000ll) {
+        m5_job_t j = { .in = in, .len = 64, .out = out, .out_len = sizeof(out) };
+        xSemaphoreTake(c->bus, portMAX_DELAY);
+        (void)blood_executor_run(job_crc, &j, &ti);
+        xSemaphoreGive(c->bus);
+        c->jobs++;
+        vTaskDelay(1); /* 产品节奏：业务任务按节拍提交，非自旋；不饿死同核低优先级 */
+    }
+    xTaskNotifyGive(c->owner);
+    vTaskDelete(NULL);
+}
+
+static int test_executor_product_load(void)
+{
+    static const pt_cfg_t cfgs[] = {
+        { "sensor", 1, 3, 8192, 50, 4000 },  /* sensor_display 同构 */
+        { "imu",    1, 2, 4096, 50, 1500 },  /* imu_source 同构（批量） */
+        { "gui",    1, 3, 4096, 33, 1200 },  /* LVGL 刷新同构 */
+    };
+    static const struct { int core, prio; uint32_t stack; const char *tag; } combos[] = {
+        { 1, 6, 12288, "core1_p6(默认)" },
+        { 1, 4, 12288, "core1_p4" },
+        { 1, 3, 12288, "core1_p3" },
+        { 0, 5, 12288, "core0_p5" },
+    };
+    int ok = 1;
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    printf("M512: product-morphic load, 3 real-time tasks + 2 submitters, 5s/combo\n");
+
+    for (size_t ci = 0; ci < sizeof(combos) / sizeof(combos[0]); ci++) {
+        /* 重建 Executor（业务侧无提交者时关停） */
+        blood_executor_test_shutdown();
+        blood_executor_test_set_sched(combos[ci].core, combos[ci].prio, combos[ci].stack);
+        int rc = blood_executor_init();
+        ck(rc == 0, "m512_init", (uint32_t)rc, 0);
+        if (rc != 0) return 0;
+
+        static pt_ctx_t pt[3];
+        static pl_ctx_t pl[2];
+        memset((void *)pt, 0, sizeof(pt));
+        memset((void *)pl, 0, sizeof(pl));
+        for (int i = 0; i < 3; i++) { pt[i].cfg = &cfgs[i]; pt[i].run_ms = 5000; pt[i].owner = me; }
+        for (int i = 0; i < 2; i++) { pl[i].id = i; pl[i].run_ms = 5000; pl[i].owner = me; }
+        SemaphoreHandle_t bus = xSemaphoreCreateMutex();
+        for (int i = 0; i < 2; i++) pl[i].bus = bus;
+        size_t hb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        size_t largest0 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        UBaseType_t tb = uxTaskGetNumberOfTasks();
+
+        BaseType_t r = pdPASS;
+        for (int i = 0; i < 3 && r == pdPASS; i++)
+            r = xTaskCreatePinnedToCore(pt_task, cfgs[i].name, cfgs[i].stack,
+                                        &pt[i], cfgs[i].prio, NULL, cfgs[i].core);
+        for (int i = 0; r == pdPASS && i < 2; i++)
+            r = xTaskCreatePinnedToCore(pl_worker, (i ? "pl1" : "pl0"), 6144,
+                                        &pl[i], 3, NULL, i); /* 业务 p3：同 sensor/gui */
+        ck(r == pdPASS, "m512_tasks_create", (uint32_t)r, pdPASS);
+        if (r != pdPASS) { vSemaphoreDelete(bus); return 0; }
+
+        uint32_t dones = 0;
+        for (int w = 0; dones < 5 && w < 3000; w++)
+            dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(60)); /* 等 IDLE 回收 */
+        size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        size_t largest1 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        blood_executor_stats_t st;
+        blood_executor_get_stats(&st);
+        uint32_t jobs = pl[0].jobs + pl[1].jobs;
+        uint32_t missed = pt[0].missed + pt[1].missed + pt[2].missed;
+        uint32_t worst = 0;
+        for (int i = 0; i < 3; i++) if (pt[i].worst_jitter_us > worst) worst = pt[i].worst_jitter_us;
+        uint32_t periods_ok = (pt[0].periods + pt[1].periods + pt[2].periods) >= 3u * 95u;
+
+        printf("M512 combo=%-14s done=%lu/5 periods=%lu missed=%lu worst_jitter=%luus "
+               "jobs=%lu heap_d=%lld largest_d=%lld exec_stack_hwm=%lu traps=%lu\n",
+               combos[ci].tag, (unsigned long)dones,
+               (unsigned long)(pt[0].periods + pt[1].periods + pt[2].periods),
+               (unsigned long)missed, (unsigned long)worst, (unsigned long)jobs,
+               (long long)((int64_t)ha - (int64_t)hb),
+               (long long)((int64_t)largest1 - (int64_t)largest0),
+               (unsigned long)st.stack_hwm_bytes, (unsigned long)st.traps);
+        char nm[40];
+        snprintf(nm, sizeof(nm), "m512_%s_done", combos[ci].tag);
+        ck(dones == 5, nm, dones, 5);
+        snprintf(nm, sizeof(nm), "m512_%s_no_miss", combos[ci].tag);
+        ck(missed == 0, nm, missed, 0);            /* 无整拍错过（20Hz 节拍保全） */
+        snprintf(nm, sizeof(nm), "m512_%s_jitter", combos[ci].tag);
+        /* 硬门禁 = missed==0（整拍错过）。抖动门禁 12ms：跨核组合实测 ~8.7ms，
+         * 仍远小于最小周期 33ms（GUI），不影响任何拍内完成；同核组合 ~4.5ms。 */
+        ck(worst <= 12000, nm, worst, 12000);
+        snprintf(nm, sizeof(nm), "m512_%s_jobs", combos[ci].tag);
+        ck(jobs >= 200, nm, jobs, 200);            /* 负载吞吐存在 */
+        snprintf(nm, sizeof(nm), "m512_%s_heap", combos[ci].tag);
+        ck(largest1 >= largest0 - 512, nm, (uint32_t)largest0, (uint32_t)largest1);
+        snprintf(nm, sizeof(nm), "m512_%s_stacks", combos[ci].tag);
+        ck(st.stack_hwm_bytes >= 1024, nm, st.stack_hwm_bytes, 1024);
+        snprintf(nm, sizeof(nm), "m512_%s_periods", combos[ci].tag);
+        ck(periods_ok, nm, pt[0].periods + pt[1].periods + pt[2].periods, 3u * 95u);
+        if (!(dones == 5 && missed == 0 && worst <= 12000 && jobs >= 200 &&
+              largest1 >= largest0 - 512 && periods_ok && st.stack_hwm_bytes >= 1024)) ok = 0;
+        vSemaphoreDelete(bus);
+        (void)tb;
+        /* 组合切换前恢复默认调度配置，避免污染下一组合语义 */
+        blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
+                                      BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
+    }
+    /* 收尾：恢复默认组合并保持就绪（后续测试/结论口径） */
+    blood_executor_test_shutdown();
+    blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
+                                  BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
+    ck(blood_executor_init() == 0, "m512_final_init", 0, 0);
+    return ok;
+}
+
+
 /* ══════════════════════════════════════════════════════════════════════════
  * M6：trap 恢复专项（多层调用 / 回调路径 / 锁责任）
  * ══════════════════════════════════════════════════════════════════════════ */
@@ -1587,6 +1777,7 @@ void app_main(void)
 
     int p6b = s_pass, f6b = s_fail;
     int m6_lock_ok = test_m6_lock_duty();
+    int m512_ok = test_executor_product_load();
     m6_pass += s_pass - p6b;
     m6_fail += s_fail - f6b;
 
@@ -1598,6 +1789,8 @@ void app_main(void)
            (m4_fail == 0) ? "PASS" : "FAIL", m4_pass, m4_fail);
     printf("BLOOD_M5_RESULT: %s (pass=%d fail=%d exec_ok=%d)\n",
            (m5_fail == 0 && exec_ok) ? "PASS" : "FAIL", m5_pass, m5_fail, exec_ok);
+    printf("BLOOD_M512_RESULT: %s (product_morphic_combos=4)\n",
+           m512_ok ? "PASS" : "FAIL");
     printf("BLOOD_M6_RESULT: %s (pass=%d fail=%d lock_ok=%d)\n",
            (m6_fail == 0 && m6_lock_ok) ? "PASS" : "FAIL", m6_pass, m6_fail, m6_lock_ok);
     printf("BLOOD_M7_RESULT: %s (pass=%d fail=%d)\n",

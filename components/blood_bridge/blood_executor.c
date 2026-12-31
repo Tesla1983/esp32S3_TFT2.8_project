@@ -82,8 +82,38 @@ static void executor_task(void *arg)
 static volatile int s_init_state;
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* ── 测试钩子（M5.1.1 失败注入，正式集成不调用）────────────────────────── */
+/* ── 测试钩子（M5.1.1/M5.1.2，正式集成不调用）────────────────────────── */
 static volatile int s_inject_fail_at = -1; /* 1=req_q 2=free_q 3=首个信号量 4=任务 */
+static int s_cfg_core = BLOOD_EXECUTOR_CORE;
+static int s_cfg_prio = BLOOD_EXECUTOR_PRIORITY;
+static uint32_t s_cfg_stack = BLOOD_EXECUTOR_STACK_BYTES;
+
+/* M5.1.2：init 前配置调度参数（组合实测用）。未配置时用编译期默认。 */
+void blood_executor_test_set_sched(int core, int prio, uint32_t stack_bytes)
+{
+    s_cfg_core = core;
+    s_cfg_prio = prio;
+    s_cfg_stack = stack_bytes ? stack_bytes : (uint32_t)BLOOD_EXECUTOR_STACK_BYTES;
+}
+
+/* M5.1.2：无在途请求时安全关停（业务侧必须先保证无提交者）。 */
+void blood_executor_test_shutdown(void)
+{
+    taskENTER_CRITICAL(&s_init_mux);
+    if (s_init_state != 1) {
+        taskEXIT_CRITICAL(&s_init_mux);
+        return;
+    }
+    s_init_state = 0; /* 先摘牌，阻止新提交 */
+    taskEXIT_CRITICAL(&s_init_mux);
+    vTaskDelay(pdMS_TO_TICKS(20)); /* 等 Executor 空转一拍 */
+    if (s_task) { vTaskDelete(s_task); s_task = NULL; }
+    for (int i = 0; i < EXEC_SLOT_NUM; i++) {
+        if (s_slots[i].done) { vSemaphoreDelete(s_slots[i].done); s_slots[i].done = NULL; }
+    }
+    if (s_free_q) { vQueueDelete(s_free_q); s_free_q = NULL; }
+    if (s_req_q) { vQueueDelete(s_req_q); s_req_q = NULL; }
+}
 
 void blood_executor_test_fail_at(int point)
 {
@@ -134,9 +164,9 @@ int blood_executor_init(void)
     if (rc == 0) {
         BaseType_t ok = (s_inject_fail_at == 4)
                         ? pdFAIL : xTaskCreatePinnedToCore(executor_task, "blood_exec",
-                                                BLOOD_EXECUTOR_STACK_BYTES, NULL,
-                                                BLOOD_EXECUTOR_PRIORITY, &s_task,
-                                                BLOOD_EXECUTOR_CORE);
+                                                (uint32_t)s_cfg_stack, NULL,
+                                                (UBaseType_t)s_cfg_prio, &s_task,
+                                                (BaseType_t)s_cfg_core);
         if (ok != pdPASS) rc = -4;
     }
     s_inject_fail_at = -1; /* 注入只影响一次 init 调用 */
