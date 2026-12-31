@@ -10,6 +10,8 @@
  */
 
 #include "diag.h"
+#include "sensor_app.h"
+#include "imu_source.h"
 
 #include <inttypes.h>
 #include <stdint.h> /* UINT32_MAX / uint32_t（diag.h 已有，这里显式声明依赖） */
@@ -20,6 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "errlog.h"  /* 本批：错误档案健康度 */
@@ -464,6 +467,34 @@ void diag_periodic(void) {
     return;
   }
   s_last_periodic_tick = now;
+
+  /* ── M8-1 增量1：DIAG_RT（整机实时指标 1Hz 汇总；只读，无分配无锁）──────── */
+  {
+    sensor_rt_stats_t rt;
+    sensor_rt_get_stats(&rt);
+    imu_source_status_t imu = imu_source_get_status();
+    const int64_t now_us = esp_timer_get_time();
+    const uint32_t age_us =
+        imu.last_publish_us ? (uint32_t)((now_us - imu.last_publish_us) / 1u) : 0u;
+    ESP_LOGI("DIAG_RT",
+             "sensor cycles=%lu work_max_plain=%luus work_max_report=%luus "
+             "overruns=%lu | imu batch_max=%luus lock_wait_max=%luus "
+             "lock_hold_max=%luus lock_fail=%lu ovf=%lu err=%lu pub=%lu "
+             "level=%lu age=%luus",
+             (unsigned long)rt.cycles,
+             (unsigned long)rt.work_max_plain_us,
+             (unsigned long)rt.work_max_report_us,
+             (unsigned long)rt.overruns,
+             (unsigned long)imu.batch_max_us,
+             (unsigned long)imu.lock_wait_max_us,
+             (unsigned long)imu.lock_hold_max_us,
+             (unsigned long)imu.lock_fail_count,
+             (unsigned long)imu.overrun_count,
+             (unsigned long)imu.read_error_count,
+             (unsigned long)imu.published,
+             (unsigned long)imu.last_level_words,
+             (unsigned long)age_us);
+  }
 
   /* ── 1. 各任务栈水位 ──
      uxTaskGetStackHighWaterMark 返回**历史最低剩余量**（单位：word，不是字节！）

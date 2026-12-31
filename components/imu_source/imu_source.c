@@ -50,16 +50,44 @@ static bool s_fifo_ok = false;
 
 static SemaphoreHandle_t s_bus_mutex = NULL;
 
+/* ── M8-1 增量1：总线锁等待/持有 极值（只读诊断，热路径只更新极值）────────
+   递归互斥：等待=入口→最外层获取成功；持有=最外层获取→深度归零。
+   获取失败（含 timeout=0 让路）计入 lock_fail_count。 */
+static volatile uint32_t s_lock_wait_max_us = 0;
+static volatile uint32_t s_lock_hold_max_us = 0;
+static volatile uint32_t s_lock_fail_count = 0;
+static volatile uint32_t s_lock_depth = 0;
+static volatile int64_t  s_lock_acquired_us = 0;
+
 bool imu_source_lock_bus(uint32_t timeout_ms) {
     if (s_bus_mutex == NULL) {
         return false;
     }
-    return xSemaphoreTakeRecursive(s_bus_mutex,
-                                   pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    const int64_t t0 = esp_timer_get_time();
+    bool ok = xSemaphoreTakeRecursive(s_bus_mutex,
+                                      pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    if (!ok) {
+        s_lock_fail_count++;
+        return false;
+    }
+    const int64_t t1 = esp_timer_get_time();
+    const uint32_t wait = (uint32_t)((t1 - t0) / 1u); /* µs */
+    if (wait > s_lock_wait_max_us) s_lock_wait_max_us = wait;
+    if (s_lock_depth == 0u) s_lock_acquired_us = t1; /* 最外层获取时刻 */
+    s_lock_depth++;
+    return true;
 }
 
 void imu_source_unlock_bus(void) {
     if (s_bus_mutex != NULL) {
+        if (s_lock_depth > 0u) {
+            s_lock_depth--;
+            if (s_lock_depth == 0u) {
+                const uint32_t hold =
+                    (uint32_t)((esp_timer_get_time() - s_lock_acquired_us) / 1u);
+                if (hold > s_lock_hold_max_us) s_lock_hold_max_us = hold;
+            }
+        }
         (void)xSemaphoreGiveRecursive(s_bus_mutex);
     }
 }
@@ -87,6 +115,7 @@ static uint32_t s_published = 0u;
 static uint32_t s_overrun = 0u;
 static uint32_t s_read_error = 0u;
 static uint32_t s_batch_count = 0u;
+static volatile uint32_t s_batch_max_us = 0u; /* M8-1：单轮排空最大耗时 */
 static uint16_t s_last_level = 0u;
 static uint16_t s_max_level = 0u;
 static int64_t s_last_publish_us = 0;
@@ -233,6 +262,7 @@ static void imu_source_task(void *arg) {
             if (!imu_source_lock_bus(0u)) {
                 break;
             }
+            const int64_t batch_t0 = esp_timer_get_time(); /* M8-1：整轮排空耗时 */
 
             /* ── 检查溢出 ──
                溢出意味着硬件 FIFO 已满并被覆盖 ⇒ 有数据永久丢失。
@@ -313,6 +343,11 @@ static void imu_source_task(void *arg) {
             }
 
             imu_source_unlock_bus();
+            {
+                const uint32_t batch_us =
+                    (uint32_t)((esp_timer_get_time() - batch_t0) / 1u);
+                if (batch_us > s_batch_max_us) s_batch_max_us = batch_us;
+            }
 
             if (read_failed) {
                 break;
@@ -501,6 +536,10 @@ imu_source_status_t imu_source_get_status(void) {
     st.last_level_words = s_last_level;
     st.max_level_words = s_max_level;
     st.last_publish_us = s_last_publish_us;
+    st.batch_max_us = s_batch_max_us;
+    st.lock_wait_max_us = s_lock_wait_max_us;
+    st.lock_hold_max_us = s_lock_hold_max_us;
+    st.lock_fail_count = s_lock_fail_count;
 
     return st;
 }

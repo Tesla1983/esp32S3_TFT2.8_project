@@ -106,3 +106,15 @@
  *         计入 "n 个任务已启动" 结论行与收尾 WS2812 灯判据。
  */
 BaseType_t sensor_app_start(TaskHandle_t *out_handle);
+
+/* ── M8-1 增量1：主循环实际执行耗时（只读诊断快照；极值自开机累计）────────
+ * 口径：work = 单拍从唤醒到收尾的真实执行耗时（含业务与 I2C/SPI 等待），
+ * 与 gap（拍间隔）分口径，不要混用。overruns = 执行 >50ms 的拍数。 */
+typedef struct {
+  uint32_t cycles;
+  uint32_t work_max_plain_us;
+  uint32_t work_max_report_us;
+  uint32_t overruns;
+} sensor_rt_stats_t;
+
+void sensor_rt_get_stats(sensor_rt_stats_t *out);

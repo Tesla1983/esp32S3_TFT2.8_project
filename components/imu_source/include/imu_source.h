@@ -271,6 +271,11 @@ typedef struct {
     uint16_t last_level_words;/**< 最近一次看到的 FIFO 字数 */
     uint16_t max_level_words; /**< 历史最高 FIFO 字数（逼近 4095 就是危险） */
     int64_t last_publish_us;  /**< 最近一次发布的时刻 */
+    /* ── M8-1 增量1（只读诊断，热路径仅更新极值）── */
+    uint32_t batch_max_us;       /* 单次「锁内整轮排空」最大耗时 */
+    uint32_t lock_wait_max_us;   /* imu_source_lock_bus 最大等待（成功获取） */
+    uint32_t lock_hold_max_us;   /* 总线锁最大持有时长（最外层 take→give） */
+    uint32_t lock_fail_count;    /* lock_bus 获取失败累计（含 timeout=0 让路） */
 } imu_source_status_t;
 
 /* ══════════════════════════════════════════════════════════════════════════

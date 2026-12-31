@@ -929,6 +929,15 @@ static void sensor_display_report_1hz(float temperature, float humidity,
                  imu_rate_hz);
 }
 
+/* ── M8-1 增量1：主循环实际执行耗时（文件级，diag 1Hz 快照读取）────────────
+   口径：work = 单拍从唤醒到收尾的真实执行耗时（含业务与 I2C/SPI 等待），
+   与 gap（拍间隔）分口径。overruns = 执行 >50ms 的拍数（缺拍风险代理）。
+   热路径只更新极值/计数：32 位字段、无打印、无分配、无锁（单写者任务）。 */
+static uint32_t s_rt_cycles = 0u;
+static uint32_t s_rt_work_max_plain_us = 0u;
+static uint32_t s_rt_work_max_report_us = 0u;
+static uint32_t s_rt_overruns = 0u;
+
 static void sensor_display_task(void *pvParameters) {
   ESP_LOGI(TAG, "Sensor/Display task started on core %d", xPortGetCoreID());
 
@@ -1006,6 +1015,11 @@ static void sensor_display_task(void *pvParameters) {
   uint32_t gap_max_report_ms = 0u; /* 含 1 Hz 汇聚块的拍 */
   bool last_had_report = false;    /* 上一拍是否跑了汇聚块（决定本拍进哪个桶） */
 
+  /* ── M8-1 增量1（只读诊断）：单拍**实际执行耗时**，与 gap（拍间隔）分口径 ──
+     gap_max 是两拍之间的间隔（含 vTaskDelayUntil 等待），不代表任务忙了多久。
+     这里在每拍收尾（vTaskDelayUntil 之前）取 esp_timer 差值 = 真实执行耗时，
+     按同一 plain/report 分桶取最大值；执行 >50ms 计入 overruns（缺拍风险代理）。
+     热路径只更新极值/计数，无打印无分配。 */
   while (1) {
     /* 【第四梯队 · R5-1】本拍与上一拍的真实间隔（未钳位），按"上一拍是否
        含汇聚块"分桶取最大值。放在循环**最前**：这样计时窗口覆盖了上一拍
@@ -1473,6 +1487,18 @@ static void sensor_display_task(void *pvParameters) {
        若本任务在此之前的任何环节卡死，这一行就不会执行 ⇒ 5s 后 TWDT 告警。 */
     twdt_feed("sensor");
 
+    /* ── M8-1：本拍实际执行耗时（唤醒→收尾，含全部业务与 I2C/SPI 等待）── */
+    {
+      const uint32_t work_us =
+          (uint32_t)((esp_timer_get_time() - last_loop_us) / 1u);
+      s_rt_cycles++;
+      if (last_had_report) {
+        if (work_us > s_rt_work_max_report_us) s_rt_work_max_report_us = work_us;
+      } else {
+        if (work_us > s_rt_work_max_plain_us) s_rt_work_max_plain_us = work_us;
+      }
+      if (work_us > 50000u) s_rt_overruns++;
+    }
     vTaskDelayUntil(&last_wake, period);
   }
 }
@@ -1492,4 +1518,13 @@ BaseType_t sensor_app_start(TaskHandle_t *out_handle) {
   return xTaskCreatePinnedToCore(sensor_display_task, "sensor_display_task",
                                  SENSOR_TASK_STACK_SIZE, NULL, 3, out_handle,
                                  APP_CPU_NUM);
+}
+
+/* ── M8-1 增量1：只读诊断快照（diag_periodic 1Hz 汇总调用）────────────────── */
+void sensor_rt_get_stats(sensor_rt_stats_t *out) {
+  if (out == NULL) return;
+  out->cycles = s_rt_cycles;
+  out->work_max_plain_us = s_rt_work_max_plain_us;
+  out->work_max_report_us = s_rt_work_max_report_us;
+  out->overruns = s_rt_overruns;
 }
