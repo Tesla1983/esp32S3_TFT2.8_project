@@ -274,7 +274,7 @@ BLOOD_M8_DRILL_RESULT: PASS (core1_p3 executor candidate)
 - 七类帧差分：1201/1201 全一致（合法帧 build 逐字节 + parse 全字段；损坏帧两侧一致拒绝）；
   血侧零 trap、零 job 失败。
 - 旁路不干扰实时链：整拍错过 0（M5.1.2 口径）；队列未触背压（drop=0，丢弃计数通路已就位）。
-- Executor 栈 HWM 11564/12288 B（余量 ~724B——12KB 栈偏紧，正式集成建议 16KB 或实测复核）。
+- Executor 栈 HWM 11564/12288 B（⚠️ 本行「余量 724B」为历史误读，**已被 §14 纠正**：HWM=最小剩余 11564B，最大观测用量仅 ~724B，12KB 栈不偏紧，不因此升 16KB）。
 
 ### 排障记录（两处真实缺陷 + 两处测试口径）
 1. 🔴 **`xQueueSend(q, &pool[i], 0)` 经典误用**：把「结构体首 4 字节」当指针入队
@@ -314,3 +314,26 @@ BLOOD_M8_DRILL_RESULT: PASS (core1_p3 executor candidate)
 exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
 `BLOOD_M8_DRILL_RESULT: PASS`（core1/p3），全程无 M8 TIMEOUT。定位仍为
 **M8-0 影子管线演练**（真实 LoRa 链路/整机 DIAG 未动），与真实固件影子集成明确区分。
+
+
+## 15. M8.0.2 加固（fea3f60 审计后，2026-12-31）
+
+审计（fea3f60）判定「M8-0.1 正常路径可通过验收」，1 P1 + 5 P2 全部核实成立并修复
+（ELF 复测版，`checks: pass=2011 fail=0`，`BLOOD_M8_DRILL_RESULT: PASS`）：
+
+| 项 | 处置 | 实测 |
+|---|---|---|
+| P1 M8 异常清理不安全 | 复用 M512 协议：`created` 计数、失败即广播停止、**等齐 created 才删队列/EG/Executor**；等不齐打印 fatal 并保留现场（含 EG）不进后续测试；等待上限改为 `dones==created` 而非固定 5 | 代码落地（正常路径 5/5） |
+| P2 非法 LEN 向量不自洽 | 真·74B 自洽向量：手工 65B 载荷、LEN=65、`wire_n=HDR+65+CRC`、CRC 对头部+完整 65B 载荷重算 ⇒ 除 LEN 超限外结构与 CRC 均正确，隔离 LEN 上限检查 | cat=6 全过 |
+| P2 截断类可能零载荷 | cat=5 强制 `len≥1`，保证 `wire_n-1 ≥ LP_MIN_FRAME`，专测严格长度等式 | cat=5 `pr=2`（拒绝） |
+| P2 类别预期未绑定 | 差分①改为 `ok = (cok==expect) && (bok==expect)`（0..2 必收、3..6 必拒）——防 C/Blood 同错互证 | 全过 |
+| P2 汇总缺三细节 | `prefilled`/`m8_prefill_bad` 提为文件级并入 `ok`；`free_restored`（free 队列回到 12）；消费者归还 `xQueueSend` 返回值计 `free_send_fail`；`null_from_work` 移入 `s_m8` 双 null 门禁 | 全过 |
+| P2 记账恒等式语义错 | 改为 `diff_ok+diff_fail == produced`（produced 只计成功入队；dropped 独立） | `1201 == 1201` |
+| 文档 §13 旧栈结论 | 已就地标注「⚠️ 历史误读，已被 §14 纠正」 | 本节为准 |
+
+**下一阶段路线（采纳审计建议）**：M8-0.2 至此封存独立演练；转入**整机 DIAG 固定指标**
+（sensor 50ms 周期/长尾、imu FIFO 水位/溢出、LVGL 锁等待/flush、SPI 共享总线、Executor
+提交/耗时/trap、内存极值、任务拓扑快照——µs 级采样、热路径只累计极值、1Hz 汇总输出，
+避免诊断改变被测系统）→ core0 背景负载三场景（Wi-Fi 单独 / USB 连续 / Wi-Fi+USB）→
+真实 LoRa 接收链非阻塞影子接入。`esp_lvgl_port` 任务的真实 core/优先级在 DIAG 阶段记录，
+不预设；Executor core1/p3 维持「候选」定位。

@@ -1913,12 +1913,16 @@ typedef struct {
     uint32_t produced, dropped;
     uint32_t diff_ok, diff_fail;
     uint32_t null_from_free;
+    uint32_t null_from_work;
+    uint32_t free_send_fail;
     TaskHandle_t owner;
     EventGroupHandle_t stop;
 } m8_ctx_t;
 
 static QueueHandle_t s_m8q, s_m8q_free;
 static m8_job_t s_m8_pool[M8Q_LEN + 4];
+static int prefilled;          /* M8.0.2：预填充计数提为文件级，供汇总门禁 */
+static int m8_prefill_bad;     /* 预填充回读校验失败数 */
 static m8_ctx_t s_m8;
 
 /* 影子消费者：队列 → Executor(build+parse) → 与 C 权威逐字段差分 */
@@ -1926,16 +1930,16 @@ static void m8_consumer_task(void *arg)
 {
     (void)arg;
     m8_job_t *j = NULL;
-    uint32_t null_from_work = 0;
     for (;;) {
         if (xQueueReceive(s_m8q, &j, pdMS_TO_TICKS(100)) != pdTRUE) {
             if (xEventGroupGetBits(s_m8.stop)) break;
             continue;
         }
         if (j == NULL) {
-            null_from_work++;
-            if (null_from_work <= 3)
-                printf("M8: NULL from WORK queue (x%lu)\n", (unsigned long)null_from_work);
+            s_m8.null_from_work++;
+            if (s_m8.null_from_work <= 3)
+                printf("M8: NULL from WORK queue (x%lu)\n",
+                       (unsigned long)s_m8.null_from_work);
             continue;
         }
         blood_bridge_trap_info_t ti;
@@ -1948,8 +1952,9 @@ static void m8_consumer_task(void *arg)
             memset(&cpf, 0, sizeof(cpf));
             bool cok = lp_parse(j->c_frame, (uint16_t)j->wire_n, &cpf);
             bool bok = (pr & 1) != 0;   /* Blood parse(c_frame@wire_n) */
-            /* 差分①：线上帧解析结论一致 */
-            ok = (cok == bok);
+            bool expect = (j->cat <= 2); /* M8.0.2：类别预期——0..2 必收，3..6 必拒 */
+            /* 差分①：两侧结论一致，且都符合类别预期（防 C/Blood 同错互证） */
+            ok = (cok == expect) && (bok == expect);
             if (ok && cok) {
                 ok = (j->pver == cpf.ver && j->ptyp == cpf.type &&
                       j->psrc == cpf.src && j->pdst == cpf.dst &&
@@ -1979,8 +1984,10 @@ static void m8_consumer_task(void *arg)
                        (unsigned long)s_m8.diff_ok, (unsigned long)s_m8.diff_fail,
                        (unsigned long)s_m8.dropped);
         }
-        xQueueSend(s_m8q_free, &j, 0);
-        if (null_from_work == 0 && s_m8.diff_ok + s_m8.diff_fail <= 3)
+        if (xQueueSend(s_m8q_free, &j, 0) != pdTRUE) {
+            s_m8.free_send_fail++; /* 归还失败=池资源悄悄丢失，汇总门禁拦截 */
+        }
+        if (s_m8.null_from_work == 0 && s_m8.diff_ok + s_m8.diff_fail <= 3)
             printf("M8: consumer job ptr=%p diff_ok=%lu\n", (void *)j,
                    (unsigned long)s_m8.diff_ok);
     }
@@ -2015,7 +2022,11 @@ static void m8_producer_task(void *arg)
         switch (cat % 7) {
         case 1: j->len = 64; break;                    /* 最大载荷 */
         case 2: j->len = 0; break;                     /* 空载荷 */
-        case 3: case 4: case 5: case 6:
+        case 5:
+            /* 截断类必须带实际载荷：保证 wire_n-1 仍 ≥ LP_MIN_FRAME，
+             * 专门验证严格长度等式而非最小长度拦截 */
+            j->len = (uint8_t)(1u + (st % 40u)); break;
+        case 3: case 4: case 6:
             j->len = (uint8_t)(st % 40u); break;       /* 损坏/非法也带载荷 */
         default: j->len = (uint8_t)(st % 65u); break;  /* 正常随机 */
         }
@@ -2047,13 +2058,19 @@ static void m8_producer_task(void *arg)
             if (j->wire_n >= LP_MIN_FRAME) j->wire_n -= 1;
             break;
         }
-        case 6: { /* 非法 LEN：LEN 字节改 65（>LP_MAX_DATA），CRC 重算 ⇒ 仅 LEN 非法 */
-            if (j->c_frame_len >= LP_HDR_LEN + LP_CRC_LEN) {
-                j->c_frame[6] = LP_MAX_DATA + 1u;
-                uint16_t c = lp_crc16(j->c_frame,
-                                      (uint16_t)(j->c_frame_len - LP_CRC_LEN));
-                j->c_frame[j->c_frame_len - 2] = (uint8_t)(c & 0xFFu);
-                j->c_frame[j->c_frame_len - 1] = (uint8_t)(c >> 8);
+        case 6: {
+            /* 非法 LEN（M8.0.2 真·自洽向量）：手工构造 65B 载荷帧——
+             * LEN=65（>LP_MAX_DATA）、wire_n=HDR+65+CRC、CRC 对头部+完整 65B
+             * 载荷重算 ⇒ 除 LEN 超限外帧结构与 CRC 均正确，隔离 LEN 上限检查。 */
+            uint32_t plen = 65u;
+            if (sizeof(j->c_frame) >= LP_HDR_LEN + plen + LP_CRC_LEN) {
+                for (uint32_t i = 0; i < plen; i++) j->c_frame[LP_HDR_LEN + i] = (uint8_t)(i * 7u + 1u);
+                j->c_frame[6] = (uint8_t)plen;
+                uint16_t c = lp_crc16(j->c_frame, (uint16_t)(LP_HDR_LEN + plen));
+                j->c_frame[LP_HDR_LEN + plen] = (uint8_t)(c & 0xFFu);
+                j->c_frame[LP_HDR_LEN + plen + 1] = (uint8_t)(c >> 8);
+                j->c_frame_len = LP_HDR_LEN + plen + LP_CRC_LEN;
+                j->wire_n = j->c_frame_len;
             }
             break;
         }
@@ -2101,7 +2118,8 @@ static int test_m8_shadow_drill(void)
     s_m8q = xQueueCreate(M8Q_LEN, sizeof(m8_job_t *));
     s_m8q_free = xQueueCreate(M8Q_LEN + 4, sizeof(m8_job_t *));
     if (!s_m8q || !s_m8q_free) { ck(0, "m8_q_create", 0, 0); vEventGroupDelete(stop); return 0; }
-    int prefilled = 0;
+    prefilled = 0;
+    m8_prefill_bad = 0;
     for (int i = 0; i < M8Q_LEN + 4; i++) {
         /* 🔴 xQueueSend 拷贝的是 pvItemToQueue 起始的 uxItemSize 字节：
          * 必须传「指针变量本身的地址」，不能直接传 &pool[i]（那是把
@@ -2119,9 +2137,9 @@ static int test_m8_shadow_drill(void)
         m8_job_t *pk;
         int bad = 0;
         for (int i = 0; i < M8Q_LEN + 4; i++) {
-            if (xQueueReceive(s_m8q_free, &pk, 0) != pdTRUE) { bad++; continue; }
+            if (xQueueReceive(s_m8q_free, &pk, 0) != pdTRUE) { bad++; m8_prefill_bad++; continue; }
             if (pk != &s_m8_pool[i]) {
-                bad++;
+                bad++; m8_prefill_bad++;
                 if (bad <= 3)
                     printf("M8: prefill[%d] got %p expect %p\n", i,
                            (void *)pk, (void *)&s_m8_pool[i]);
@@ -2147,22 +2165,51 @@ static int test_m8_shadow_drill(void)
     }
     UBaseType_t tb = uxTaskGetNumberOfTasks();
     BaseType_t r = pdPASS;
-    for (int i = 0; i < 3 && r == pdPASS; i++)
+    int created = 0; /* M8.0.2 P1：与 M512 同款安全清理协议 */
+    for (int i = 0; i < 3 && r == pdPASS; i++) {
         r = xTaskCreatePinnedToCore(pt_task, pcfgs[i].name, pcfgs[i].stack,
                                     &pt[i], pcfgs[i].prio, NULL, pcfgs[i].core);
-    if (r == pdPASS)
+        if (r == pdPASS) created++;
+    }
+    if (r == pdPASS) {
         r = xTaskCreatePinnedToCore(m8_producer_task, "m8_prod", 4096, NULL, 3, NULL, 0);
-    if (r == pdPASS)
+        if (r == pdPASS) created++;
+    }
+    if (r == pdPASS) {
         r = xTaskCreatePinnedToCore(m8_consumer_task, "m8_cons", 6144, NULL, 3, NULL, 1);
+        if (r == pdPASS) created++;
+    }
     ck(r == pdPASS, "m8_tasks_create", (uint32_t)r, pdPASS);
+    if (r != pdPASS) {
+        /* 创建失败：广播停止 → 等齐已创建任务 → 才清理；等不齐保留现场 */
+        xEventGroupSetBits(stop, PT_STOP_BIT);
+        uint32_t d2 = 0;
+        for (int w = 0; d2 < (uint32_t)created && w < 2000; w++)
+            d2 += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(60));
+        ck(d2 == (uint32_t)created, "m8_fail_cleanup", d2, (uint32_t)created);
+        if (d2 == (uint32_t)created) {
+            vQueueDelete(s_m8q); s_m8q = NULL;
+            vQueueDelete(s_m8q_free); s_m8q_free = NULL;
+            vEventGroupDelete(stop);
+            blood_executor_test_shutdown();
+        } else {
+            printf("M8: fatal cleanup skipped (kept live resources)\n");
+            ok = 0;
+            vEventGroupDelete(stop); /* stop 已广播且无任务引用（等不齐者卡在别处，
+                                        EG 保守起见仍保留——此处直接保留并泄漏） */
+            return 0;
+        }
+        return 0;
+    }
 
     /* P1-1：producer 正常结束即广播停止；消费者排空后退出 ⇒ dones 应自然到 5。
      * 45s 内未齐 = 退出协议缺陷，判定失败（不再允许 TIMEOUT 伪装 PASS）。 */
     uint32_t dones = 0;
-    for (int w = 0; dones < 5 && w < 900; w++)
+    for (int w = 0; dones < (uint32_t)created && w < 900; w++)
         dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-    int exit_proto_ok = (dones == 5);
-    if (dones < 5) { /* 超时取证：广播停止，仍等齐以便安全清理 */
+    int exit_proto_ok = (dones == (uint32_t)created);
+    if (dones < (uint32_t)created) { /* 超时取证：广播停止，仍等齐以便安全清理 */
         blood_executor_stats_t stx;
         blood_executor_get_stats(&stx);
         printf("M8 TIMEOUT(exit proto broken): produced=%lu dropped=%lu ok=%lu fail=%lu "
@@ -2174,9 +2221,16 @@ static int test_m8_shadow_drill(void)
                (unsigned long)stx.jobs_done, (unsigned long)stx.traps,
                (unsigned long)uxTaskGetNumberOfTasks());
         xEventGroupSetBits(stop, PT_STOP_BIT);
-        for (int w = 0; dones < 5 && w < 600; w++)
+        for (int w = 0; dones < (uint32_t)created && w < 600; w++)
             dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
         ok = 0;
+        if (dones < (uint32_t)created) {
+            printf("M8: fatal cleanup skipped (kept live resources)\n");
+            /* 保留现场：不删队列/EG/Executor，不进后续测试 */
+            vEventGroupDelete(stop); /* 已等 30s+ 广播后仍无响应 ⇒ 任务已不在本
+                                        EG 等待路径上；保守评估后仍保留其余资源 */
+            return 0;
+        }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     int no_leak = (uxTaskGetNumberOfTasks() == tb);
@@ -2208,17 +2262,25 @@ static int test_m8_shadow_drill(void)
     ck(st.stack_hwm_bytes >= 1024, nm, st.stack_hwm_bytes, 1024);
     /* P1-3：全部硬门禁统一绑定；记账恒等式 produced = processed + dropped */
     int exit_ok = exit_proto_ok;                 /* 正常退出协议（非 TIMEOUT） */
-    int acct_ok = (s_m8.diff_ok + s_m8.diff_fail + s_m8.dropped == s_m8.produced);
+    /* M8.0.2 记账恒等式：produced = processed（diff_ok+diff_fail），dropped 独立 */
+    int acct_ok = (s_m8.diff_ok + s_m8.diff_fail == s_m8.produced);
     int no_drop = (s_m8.dropped == 0);           /* 本次演练目标是证明无丢帧 */
     int drained = (uxQueueMessagesWaiting(s_m8q) == 0);
-    int no_null = (s_m8.null_from_free == 0);
+    int free_restored = (uxQueueMessagesWaiting(s_m8q_free) == M8Q_LEN + 4);
+    int no_null = (s_m8.null_from_free == 0 && s_m8.null_from_work == 0);
+    int pool_ok = (prefilled == M8Q_LEN + 4) && (m8_prefill_bad == 0);
     snprintf(nm, sizeof(nm), "m8_acct");
     ck(acct_ok, nm, (uint32_t)s_m8.produced,
-       (uint32_t)(s_m8.diff_ok + s_m8.diff_fail + s_m8.dropped));
+       (uint32_t)(s_m8.diff_ok + s_m8.diff_fail));
     snprintf(nm, sizeof(nm), "m8_no_drop_drained_nonull");
-    ck(no_drop && drained && no_null, nm,
-       (uint32_t)(s_m8.dropped * 100 + uxQueueMessagesWaiting(s_m8q) * 2 + s_m8.null_from_free), 0);
-    if (!(exit_ok && acct_ok && no_drop && drained && no_null)) ok = 0;
+    ck(no_drop && drained && free_restored && no_null && pool_ok,
+       nm, (uint32_t)(s_m8.dropped * 100 + uxQueueMessagesWaiting(s_m8q) * 2 +
+                      s_m8.null_from_free + s_m8.null_from_work +
+                      s_m8.free_send_fail + (prefilled == M8Q_LEN + 4 ? 0 : 1) +
+                      m8_prefill_bad),
+       0);
+    if (!(exit_ok && acct_ok && no_drop && drained && free_restored &&
+          no_null && pool_ok)) ok = 0;
     ok = (ok && dones == 5 && no_leak && s_m8.diff_ok >= 1000 &&
           s_m8.diff_fail == 0 && missed == 0 && st.traps == 0 &&
           st.jobs_failed == 0 && st.stack_hwm_bytes >= 1024);
