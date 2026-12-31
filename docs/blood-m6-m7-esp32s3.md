@@ -187,3 +187,29 @@ imu(core1,p2,4096,50ms/1.5ms 忙)、gui(core1,p3,4096,33ms/1.2ms 忙)——复�
 默认组合（core1/p6）表现最好（抖动 4.5 ms、吞吐最高）。**仍不将默认参数带入整机**：
 p6 高于主线 sensor(p3)/imu(p2) 属「Executor 抢占一切」结构，整机接入前必须按 §8
 约束重新评估（候选：p4 同核或 p3 同核，本测试显示 p3 同核也完全可用且抖动最小）。
+
+
+## 11. M5.1.2.1 门禁与测量口径加固（bee987c 审计后，2026-12-31）
+
+上游审计（bee987c）判定「M5.1.2 尚不宜正式收口」，三个 P1 全部核实成立并已修复
+（ELF `099b77f7be50...`，`checks: pass=1989 fail=0`，`BLOOD_M512_RESULT: PASS`）：
+
+| 审计项 | 处置 | 实测 |
+|---|---|---|
+| P1-1 提交者丢弃返回值/trap ⇒ 失败计成功 | `pl_worker` 校验 `ti.trapped==0 && rc==lp_crc16(in,64)`，区分 `jobs_ok/jobs_fail`；硬门禁：`jobs_fail==0 && jobs_ok==jobs && exec stats.traps/jobs_failed 不增 && jobs_done 增量==jobs_ok` | `ok=1001 fail=0`，Executor 统计一致 |
+| P1-2 堆零漂移只打印 | 两个独立硬门禁：`|heap_free_d|<=512` 且 `|largest_block_d|<=512`（双向）；任务计数回归基线（`m512_no_task_leak`） | `heap_d=0 largest_d=0`，任务数无残留 |
+| P1-3 零 Tick 让出风险 | 起始打印 `configTICK_RATE_HZ=100`；延时改 `ceil(remain/tick)` 绝对节拍表（量化误差表现为固定抖动、不累积）；`vTaskDelay(0)` 路径消除 | tick=100 显式留痕 |
+| P2-4 周期数只看总和 | per-task 门禁：各自 `periods ≥ 理论值×90%`、`missed==0`、`worst_jitter < 自身周期/2`（含 tick 量化；33ms 任务即 16.5ms） | 全过（sensor/imu 25ms、gui 16.5ms 上限内） |
+| P2-4 错失计数 | `missed += jitter/period`（晚多拍计多拍，`jitter==period` 也计入） | 已生效 |
+| P2-8 失败清理 | 统一清理路径：`stop_flag` 请求退出 → 等已创建任务全部通知 → 验证无残留 → 再删互斥量；未等齐 5 done 也走同一退出协议 | 代码落地（正常路径无注入） |
+| P2 措辞 | 文档明确：`gui` 是「模拟 GUI 周期任务唤醒抖动代理」（非 LVGL 锁等待/flush 耗时）；`imu` 是「低优先级周期压力代理」（非 FIFO 中断批量时序）；LVGL 锁等待/flush/50ms 长尾/GUI 完成时间列入 M8 整机 DIAG 清单；core0_p5 组合未含 wifi(p4)/usb(p2) 背景负载，M8 补测 | 本节即为准 |
+| lock 措辞 | `toolchain.lock.json` M6 描述改为「Sink 逃逸阻止 DCE…实测每层急切 drop、trap 时无活动分配」 | 已改 |
+
+**修正后的量化结果**（绝对节拍表 + tick 量化显式化，抖动读数比上轮大是口径变化——
+ceil 延时把量化计入抖动，而非调度退化）：core1_p6 12713µs / core1_p4 12765µs /
+core1_p3 12369µs / core0_p5 16346µs，全部为各自半周期门禁内（gui 16.5ms 限），
+missed=0、jobs ok=1001/959 fail=0、堆与最大块 Δ=0、任务数无残留、Executor 栈 HWM 11004/12288。
+
+**调度候选结论（供 M8 定夺，不预先锁定）**：core1/p3 抖动最小（12369µs）、
+core1/p6 与 p4 相当（~12.7ms）；审计倾向 core1/p3 的理由成立（p6 主动压制实时链），
+最终在 M8 整机（真实 LVGL/SPI/FIFO/Wi-Fi 并行）里按 DIAG 数据定。
