@@ -291,3 +291,26 @@ BLOOD_M8_DRILL_RESULT: PASS (core1_p3 executor candidate)
   配置下 1201 帧零差分失败、实时链零错过、Executor 栈余量偏紧但可用。
 - 下一步（真实固件影子集成）前置：①Executor 栈提高到 16KB 或实测复核；②整机 DIAG 增加
   IMU 20Hz/FIFO ovf/LVGL 锁等待/flush 耗时/50ms 长尾；③core0 加 wifi/usb 背景负载复测。
+
+
+## 14. M8.0.1 审计收口（5be0fb4 审计后，2026-12-31）
+
+审计（5be0fb4）判定「M8-0 演练方向正确但尚不能宣布验收通过」，三 P1 + M512 一 P1 +
+三 P2 全部核实成立并修复（ELF 系 `b3e3649e`→最终复测，`checks: pass=2011 fail=0`）：
+
+| 项 | 处置 | 实测 |
+|---|---|---|
+| P1-1 消费者永不自行退出（150s 超时伪装 PASS） | producer 结束即 `xEventGroupSetBits(PT_STOP_BIT)`；消费者排空工作队列后退出；45s 未齐 dones = 退出协议缺陷判 FAIL（TIMEOUT 只取证不再伪装） | 结果在自然时间内产出，全程 **0 次 M8 TIMEOUT** |
+| P1-2 三类负向帧无效 | 真实构造：**VER 错**=改 VT 高四位+重算 CRC（仅版本非法）；**截断**=合法帧线上长度 -1（严格等式拒绝）；**非法 LEN**=LEN 字节改 65+重算 CRC（仅 LEN 非法）；**CRC 错**保持破坏字节 | job 轨迹：cat=4/5/6 均 `pr=2`（Blood parse 拒绝线上帧）与 C 一致 |
+| P1-2差分口径 | 不再预置 `c_parse_ok`：消费侧对同一线上帧**实时调用 C `lp_parse` 与 Blood parse**，要求结论一致且字段一致 | 1201/1201 |
+| P1-3 汇总未绑定 | 全部门禁绑定 `ok`：退出协议、记账恒等式 `produced=processed+dropped`、`dropped==0`、工作队列排空、`null_from_free==0`、栈 HWM≥1024 | `checks 2011/0` 且结果行 PASS 同口径 |
+| M512 fatal 释放 EventGroup | fatal 分支不再 `vEventGroupDelete(stop_eg)`（仍有存活任务 GetBits）；正常路径才删 | 代码落地 |
+| M8 任务创建失败清理 | 复用 M5.1.2.2 安全协议（记录 created、等齐才删） | 代码落地 |
+| P2-1 parse 读的是 C 帧 | `job_m8_build` 保存 `b_frame_len`；parse 改为**双向**：parse(c_frame@wire_n) 与 parse(b_frame@b_frame_len) 各存独立字段组；闭环差分③=合法类目下 Blood parse(自己的 b_frame) 必须成功且字段与 C parse 一致 | 1201/1201（pr bit1 闭环全过） |
+| P2-2 平均抖动失真 | 拆双口径：`avg_pos`=正向迟到累计/正向样本数；`avg_signed`=有符号总和/全部样本（早醒为负） | sensor avg_signed≈负值（tick 相位差），不再伪装 0 |
+| 栈水位文档 | 🔴 修正：`uxTaskGetStackHighWaterMark`=**最小剩余空闲**（Xtensa StackType_t=1B 无放大）。`11564/12288` = 剩余 11564B、**最大用量仅 ~724B**——前文档「余量 724B」解读反了；12KB 栈不偏紧，不盲目升 16KB，保留 ≥1024B 剩余门禁、整机再验证 | 文档本节为准 |
+
+**M8-0.1 结果**：`produced=1201 dropped=0 diff_ok=1201 diff_fail=0 missed=0
+exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
+`BLOOD_M8_DRILL_RESULT: PASS`（core1/p3），全程无 M8 TIMEOUT。定位仍为
+**M8-0 影子管线演练**（真实 LoRa 链路/整机 DIAG 未动），与真实固件影子集成明确区分。

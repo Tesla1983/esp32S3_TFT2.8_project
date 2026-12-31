@@ -1086,8 +1086,10 @@ typedef struct {
     TaskHandle_t owner;
     EventGroupHandle_t stop;         /* 广播式停止请求（跨核同步原语，M5.1.2.2） */
     volatile uint32_t periods, missed, worst_jitter_us;
-    volatile uint32_t neg_wakes;     /* 早于绝对节拍表唤醒的次数（理论不可能，出现即异常） */
-    uint64_t sum_jitter_us;          /* 平均抖动分子（分母 = periods；uint64 防溢出） */
+    volatile uint32_t neg_wakes;     /* 早于绝对节拍表唤醒的次数（tick 相位差） */
+    uint64_t sum_jitter_us;          /* 正向迟到累计（分母 = 正向样本数） */
+    volatile uint32_t pos_n;         /* 正向抖动样本数 */
+    int64_t sum_signed;              /* 有符号抖动总和（含负，µs） */
 } pt_ctx_t;
 
 static void pt_task(void *arg)
@@ -1111,12 +1113,13 @@ static void pt_task(void *arg)
         }
         int64_t jitter = esp_timer_get_time() - next; /* 理论 ≥0，晚起 µs（含 tick 量化） */
         if (jitter < 0) {
-            /* 绝对节拍表下早醒不可能；出现即统计（诊断用，不进 sum） */
-            c->neg_wakes++;
+            c->neg_wakes++;              /* tick 相位差：早醒至多 1 tick */
         } else {
             if (jitter > (int64_t)c->worst_jitter_us) c->worst_jitter_us = (uint32_t)jitter;
             c->sum_jitter_us += (uint64_t)jitter;
+            c->pos_n++;
         }
+        c->sum_signed += jitter;         /* P2-2：有符号口径（早醒为负） */
         if (jitter >= period_us) c->missed += (uint32_t)(jitter / period_us); /* 错过的整拍数 */
         c->periods++;
         /* 模拟一拍的固定工作量（IMU 批量/GUI 提交等的 CPU 占用） */
@@ -1238,11 +1241,12 @@ static int test_executor_product_load(void)
             if (d2 == (uint32_t)created) {
                 vSemaphoreDelete(bus);
                 blood_executor_test_shutdown();
+                vEventGroupDelete(stop_eg);
             } else {
-                fatal = 1; /* 宁可保留现场报 FAIL，也不释放仍被使用的对象 */
+                fatal = 1; /* 宁可保留现场报 FAIL，也不释放仍被使用的对象
+                             （含 EventGroup：未退出任务仍在 GetBits，M5.1.2.2 审计 P1） */
                 ok = 0;
             }
-            vEventGroupDelete(stop_eg);
             if (fatal) return 0;
             blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
                                           BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
@@ -1261,9 +1265,8 @@ static int test_executor_product_load(void)
         ck(dones == 5, "m512_workers_done", dones, 5);
         if (fatal) {
             ck(0, "m512_fatal_cleanup_skipped", dones, 5);
-            vEventGroupDelete(stop_eg);
             ok = 0;
-            return 0; /* 保留现场：不删 bus/Executor，不进下一组合 */
+            return 0; /* 保留现场：不删 bus/Executor/EventGroup（仍有存活任务引用） */
         }
         vTaskDelay(pdMS_TO_TICKS(60)); /* 等 IDLE 回收 */
         int no_leak = (uxTaskGetNumberOfTasks() == tb);
@@ -1293,12 +1296,15 @@ static int test_executor_product_load(void)
                (unsigned long)st_after.stack_hwm_bytes, (unsigned long)st_after.traps);
         /* P2-3：per-task 独立量化（worst/avg/periods/missed），定位受影响任务 */
         for (int i = 0; i < 3; i++) {
-            uint64_t avg = pt[i].periods ? pt[i].sum_jitter_us / pt[i].periods : 0;
-            printf("M512   task %-7s periods=%lu missed=%lu worst=%luus avg=%lluus neg_wakes=%lu\n",
+            uint64_t avg_pos = pt[i].pos_n ? pt[i].sum_jitter_us / pt[i].pos_n : 0;
+            int64_t avg_sig = pt[i].periods ? pt[i].sum_signed / (int64_t)pt[i].periods : 0;
+            printf("M512   task %-7s periods=%lu missed=%lu worst=%luus "
+                   "avg_pos=%lluus avg_signed=%lldus neg_wakes=%lu\n",
                    cfgs[i].name, (unsigned long)pt[i].periods,
                    (unsigned long)pt[i].missed,
                    (unsigned long)pt[i].worst_jitter_us,
-                   (unsigned long long)avg,
+                   (unsigned long long)avg_pos,
+                   (long long)avg_sig,
                    (unsigned long)pt[i].neg_wakes);
         }
         char nm[40];
@@ -1863,34 +1869,44 @@ typedef struct {
     uint32_t len;
     uint8_t type, src, dst;
     uint16_t seq;
-    uint8_t corrupt;        /* 位0=ver错 位1=CRC错 位2=LEN错 位3=截断 */
-    /* C 权威期望（生产者用 C lora_proto 算好） */
-    uint32_t c_frame_len;
+    uint8_t cat;            /* 帧类别（0..6） */
+    /* 线上帧（C 权威 build 产出，负向类已按 M8.0.1 修正构造） */
+    uint32_t c_frame_len;   /* build 输出长度（0 = build 拒绝） */
+    uint32_t wire_n;        /* 交给 parse 的「线上长度」（截断类 = c_frame_len-1） */
     uint8_t c_frame[80];
-    lp_frame_t c_pf;
-    int c_parse_ok;
     /* Blood 输出（Executor 任务里由垫片函数填） */
-    uint32_t b_frame_len;
+    uint32_t b_frame_len;   /* Blood build 返回长度（闭环用） */
     uint8_t b_frame[80];
-    uint8_t bver, btyp, src2, dst2;
-    uint16_t bseq;
-    uint8_t bpd[64];
-    uint32_t bparse;
+    /* parse(c_frame@wire_n) 字段 */
+    uint8_t pver, ptyp, psrc, pdst;
+    uint16_t pseq;
+    uint8_t ppd[64];
+    /* parse(b_frame@b_frame_len) 字段（闭环） */
+    uint8_t qver, qtyp, qsrc, qdst;
+    uint16_t qseq;
+    uint8_t qpd[64];
 } m8_job_t;
 
 static int job_m8_build(void *arg)
 {
     m8_job_t *j = (m8_job_t *)arg;
-    return (int)blood_lp_build(j->type, j->src, j->dst, j->seq,
-                               j->data, j->len, j->b_frame, sizeof(j->b_frame));
+    uint32_t n = blood_lp_build(j->type, j->src, j->dst, j->seq,
+                                j->data, j->len, j->b_frame, sizeof(j->b_frame));
+    j->b_frame_len = n; /* 保存实际返回长度（P2-1 闭环） */
+    return (int)n;
 }
 
+/* 解析两个方向（P2-1）：bit0 = parse(c_frame@wire_n)，bit1 = parse(b_frame@b_frame_len)。
+ * 两方向都解析到独立字段组，供消费者差分。 */
 static int job_m8_parse(void *arg)
 {
     m8_job_t *j = (m8_job_t *)arg;
-    uint32_t n = j->b_frame_len ? j->b_frame_len : (uint32_t)j->c_frame_len;
-    return (int)blood_lp_parse(j->c_frame, n, &j->bver, &j->btyp, &j->src2,
-                               &j->dst2, &j->bseq, j->bpd, sizeof(j->bpd));
+    int r = 0;
+    r |= blood_lp_parse(j->c_frame, (uint16_t)j->wire_n, &j->pver, &j->ptyp,
+                        &j->psrc, &j->pdst, &j->pseq, j->ppd, sizeof(j->ppd)) ? 1 : 0;
+    r |= blood_lp_parse(j->b_frame, (uint16_t)j->b_frame_len, &j->qver, &j->qtyp,
+                        &j->qsrc, &j->qdst, &j->qseq, j->qpd, sizeof(j->qpd)) ? 2 : 0;
+    return r;
 }
 
 typedef struct {
@@ -1923,30 +1939,43 @@ static void m8_consumer_task(void *arg)
             continue;
         }
         blood_bridge_trap_info_t ti;
-        int bl = blood_executor_run(job_m8_build, j, &ti);
-        uint32_t bfl = (ti.trapped == 0 && bl >= 0) ? (uint32_t)bl : 0xFFFFFFFFu;
-        int bp = blood_executor_run(job_m8_parse, j, &ti);
-        int ok;
-        if (ti.trapped != 0) ok = 0;
-        else if (j->c_parse_ok) {
-            /* 合法帧：build 逐字节 + parse 全字段一致 */
-            ok = (bfl == j->c_frame_len && bfl > 0 &&
-                  memcmp(j->b_frame, j->c_frame, bfl) == 0 &&
-                  bp == 1 && j->bver == j->c_pf.ver && j->btyp == j->c_pf.type &&
-                  j->src2 == j->c_pf.src && j->dst2 == j->c_pf.dst &&
-                  j->bseq == j->c_pf.seq && memcmp(j->bpd, j->c_pf.data, j->len) == 0);
-        } else {
-            /* 损坏/非法帧：两侧一致拒绝（Blood parse 返回 0） */
-            ok = (bp == 0);
+        int ok = 0;
+        int bl = blood_executor_run(job_m8_build, j, &ti);   /* 写 b_frame/b_frame_len */
+        int pr = blood_executor_run(job_m8_parse, j, &ti);   /* 双向 parse，写 p系/q系 字段 */
+        if (ti.trapped == 0) {
+            /* ── C 权威实时 parse（同一线上帧、同一线上长度）── */
+            lp_frame_t cpf;
+            memset(&cpf, 0, sizeof(cpf));
+            bool cok = lp_parse(j->c_frame, (uint16_t)j->wire_n, &cpf);
+            bool bok = (pr & 1) != 0;   /* Blood parse(c_frame@wire_n) */
+            /* 差分①：线上帧解析结论一致 */
+            ok = (cok == bok);
+            if (ok && cok) {
+                ok = (j->pver == cpf.ver && j->ptyp == cpf.type &&
+                      j->psrc == cpf.src && j->pdst == cpf.dst &&
+                      j->pseq == cpf.seq && memcmp(j->ppd, cpf.data, cpf.len) == 0);
+            }
+            /* 差分②：合法类目下 Blood build 与 C build 逐字节一致 */
+            if (ok && j->cat <= 2) {
+                ok = ((uint32_t)bl == j->c_frame_len && bl > 0 &&
+                      memcmp(j->b_frame, j->c_frame, (size_t)bl) == 0);
+            }
+            /* 差分③（P2-1 闭环）：合法类目下 Blood parse(自己的 b_frame) 必须成功
+             * 且字段与 C parse 一致 */
+            if (ok && j->cat <= 2) {
+                ok = ((pr & 2) != 0 && j->qver == cpf.ver && j->qtyp == cpf.type &&
+                      j->qsrc == cpf.src && j->qdst == cpf.dst &&
+                      j->qseq == cpf.seq && memcmp(j->qpd, cpf.data, cpf.len) == 0);
+            }
         }
         if (ok) s_m8.diff_ok++; else s_m8.diff_fail++;
         {
             uint32_t done_n = s_m8.diff_ok + s_m8.diff_fail;
             if (done_n <= 12 || done_n % 100 == 0)
-                printf("M8: job#%lu cat=%u trapped=%d bp=%lu cparse=%d ok=%d "
+                printf("M8: job#%lu cat=%u trapped=%d pr=%d ok=%d "
                        "(ok=%lu fail=%lu drop=%lu)\n",
-                       (unsigned long)done_n, (unsigned)j->corrupt,
-                       ti.trapped, (unsigned long)bp, j->c_parse_ok, ok,
+                       (unsigned long)done_n, (unsigned)j->cat,
+                       ti.trapped, pr, ok,
                        (unsigned long)s_m8.diff_ok, (unsigned long)s_m8.diff_fail,
                        (unsigned long)s_m8.dropped);
         }
@@ -1994,26 +2023,42 @@ static void m8_producer_task(void *arg)
             st = st * 1664525u + 1013904223u;
             j->data[i] = (uint8_t)(st >> 24);
         }
-        j->corrupt = (uint8_t)(cat % 7 >= 3 ? (cat % 7) - 2 : 0);
-        /* ── C 权威：build + parse 期望 ── */
-        uint8_t typ = j->type;
-        if (j->corrupt & 1) typ ^= 0x10u;              /* VER 错 */
-        if (j->corrupt & 4) { /* LEN 错：data 声称的 len 与字节不符由截断位承担 */ }
-        j->c_frame_len = lp_build(j->c_frame, sizeof(j->c_frame), typ, j->src, j->dst,
-                                  j->seq, j->data, (uint8_t)j->len);
-        memset(&j->c_pf, 0, sizeof(j->c_pf));
-        uint8_t real = (uint8_t)j->len;
-        if (j->corrupt & 4) { j->c_frame_len = 0; j->c_parse_ok = 0; }  /* 非法 LEN：C build 拒绝 */
-        else {
-            if (j->corrupt & 2 && j->c_frame_len >= 2)
-                j->c_frame[j->c_frame_len - 2] ^= 0xFFu;  /* CRC 错 */
-            if (j->corrupt & 2) j->c_parse_ok = 0;        /* CRC 错 ⇒ C 拒绝 */
-            else {
-                j->c_parse_ok = lp_parse(j->c_frame, (uint16_t)j->c_frame_len, &j->c_pf) ? 1 : 0;
+        j->cat = (uint8_t)(cat % 7);
+        /* ── C 权威 build（M8.0.1：负向类全部真实构造，构建后改字节并重算 CRC）── */
+        j->c_frame_len = lp_build(j->c_frame, sizeof(j->c_frame), j->type, j->src,
+                                  j->dst, j->seq, j->data, (uint8_t)j->len);
+        j->wire_n = j->c_frame_len;
+        switch (j->cat) {
+        case 3: { /* VER 错：改 VT 高四位（版本字段），CRC 重算 ⇒ 仅版本非法 */
+            if (j->c_frame_len >= LP_HDR_LEN + LP_CRC_LEN) {
+                j->c_frame[1] ^= 0x10u;
+                uint16_t c = lp_crc16(j->c_frame,
+                                      (uint16_t)(j->c_frame_len - LP_CRC_LEN));
+                j->c_frame[j->c_frame_len - 2] = (uint8_t)(c & 0xFFu);
+                j->c_frame[j->c_frame_len - 1] = (uint8_t)(c >> 8);
             }
+            break;
         }
-        (void)real;
-        /* 截断：C 解析拒绝；Blood 用同一 c_frame（长度在 parse 时用 c_frame_len） */
+        case 4: { /* CRC 错：破坏 CRC 首字节 */
+            if (j->c_frame_len >= LP_CRC_LEN) j->c_frame[j->c_frame_len - 2] ^= 0xFFu;
+            break;
+        }
+        case 5: { /* 截断：帧本身合法，线上长度 -1 ⇒ 严格等式校验拒绝 */
+            if (j->wire_n >= LP_MIN_FRAME) j->wire_n -= 1;
+            break;
+        }
+        case 6: { /* 非法 LEN：LEN 字节改 65（>LP_MAX_DATA），CRC 重算 ⇒ 仅 LEN 非法 */
+            if (j->c_frame_len >= LP_HDR_LEN + LP_CRC_LEN) {
+                j->c_frame[6] = LP_MAX_DATA + 1u;
+                uint16_t c = lp_crc16(j->c_frame,
+                                      (uint16_t)(j->c_frame_len - LP_CRC_LEN));
+                j->c_frame[j->c_frame_len - 2] = (uint8_t)(c & 0xFFu);
+                j->c_frame[j->c_frame_len - 1] = (uint8_t)(c >> 8);
+            }
+            break;
+        }
+        default: break; /* 0 正常 / 1 最大载荷 / 2 空载荷：合法帧 */
+        }
         if (s_m8.produced < 3)
             printf("M8: producer enqueue ptr=%p cat=%lu freeq_waiting=%lu\n",
                    (void *)j, (unsigned long)(cat % 7),
@@ -2030,6 +2075,8 @@ static void m8_producer_task(void *arg)
         cat++;
         vTaskDelay(1);
     }
+    /* P1-1：生产结束后广播停止；消费者先排空工作队列再退出 */
+    xEventGroupSetBits(s_m8.stop, PT_STOP_BIT);
     xTaskNotifyGive(s_m8.owner);
     vTaskDelete(NULL);
 }
@@ -2109,15 +2156,17 @@ static int test_m8_shadow_drill(void)
         r = xTaskCreatePinnedToCore(m8_consumer_task, "m8_cons", 6144, NULL, 3, NULL, 1);
     ck(r == pdPASS, "m8_tasks_create", (uint32_t)r, pdPASS);
 
+    /* P1-1：producer 正常结束即广播停止；消费者排空后退出 ⇒ dones 应自然到 5。
+     * 45s 内未齐 = 退出协议缺陷，判定失败（不再允许 TIMEOUT 伪装 PASS）。 */
     uint32_t dones = 0;
-    for (int w = 0; dones < 5 && w < 3000; w++)
+    for (int w = 0; dones < 5 && w < 900; w++)
         dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-    if (dones < 5) { /* 超时：取证再广播停止 */
+    int exit_proto_ok = (dones == 5);
+    if (dones < 5) { /* 超时取证：广播停止，仍等齐以便安全清理 */
         blood_executor_stats_t stx;
         blood_executor_get_stats(&stx);
-        printf("M8 TIMEOUT: produced=%lu dropped=%lu ok=%lu fail=%lu "
-               "work_waiting=%lu free_waiting=%lu exec_done=%lu traps=%lu "
-               "tasks=%lu\n",
+        printf("M8 TIMEOUT(exit proto broken): produced=%lu dropped=%lu ok=%lu fail=%lu "
+               "work_waiting=%lu free_waiting=%lu exec_done=%lu traps=%lu tasks=%lu\n",
                (unsigned long)s_m8.produced, (unsigned long)s_m8.dropped,
                (unsigned long)s_m8.diff_ok, (unsigned long)s_m8.diff_fail,
                (unsigned long)uxQueueMessagesWaiting(s_m8q),
@@ -2125,12 +2174,14 @@ static int test_m8_shadow_drill(void)
                (unsigned long)stx.jobs_done, (unsigned long)stx.traps,
                (unsigned long)uxTaskGetNumberOfTasks());
         xEventGroupSetBits(stop, PT_STOP_BIT);
-        for (int w = 0; dones < 5 && w < 3000; w++)
+        for (int w = 0; dones < 5 && w < 600; w++)
             dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+        ok = 0;
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     int no_leak = (uxTaskGetNumberOfTasks() == tb);
     ck(no_leak, "m8_no_task_leak", (uint32_t)uxTaskGetNumberOfTasks(), (uint32_t)tb);
+    if (!no_leak) ok = 0;
 
     uint32_t missed = pt[0].missed + pt[1].missed + pt[2].missed;
     blood_executor_stats_t st;
@@ -2155,8 +2206,22 @@ static int test_m8_shadow_drill(void)
     ck(st.traps == 0 && st.jobs_failed == 0, nm, st.traps, 0);
     snprintf(nm, sizeof(nm), "m8_stack");
     ck(st.stack_hwm_bytes >= 1024, nm, st.stack_hwm_bytes, 1024);
-    ok = (dones == 5 && no_leak && s_m8.diff_ok >= 1000 && s_m8.diff_fail == 0 &&
-          missed == 0 && st.traps == 0 && st.jobs_failed == 0);
+    /* P1-3：全部硬门禁统一绑定；记账恒等式 produced = processed + dropped */
+    int exit_ok = exit_proto_ok;                 /* 正常退出协议（非 TIMEOUT） */
+    int acct_ok = (s_m8.diff_ok + s_m8.diff_fail + s_m8.dropped == s_m8.produced);
+    int no_drop = (s_m8.dropped == 0);           /* 本次演练目标是证明无丢帧 */
+    int drained = (uxQueueMessagesWaiting(s_m8q) == 0);
+    int no_null = (s_m8.null_from_free == 0);
+    snprintf(nm, sizeof(nm), "m8_acct");
+    ck(acct_ok, nm, (uint32_t)s_m8.produced,
+       (uint32_t)(s_m8.diff_ok + s_m8.diff_fail + s_m8.dropped));
+    snprintf(nm, sizeof(nm), "m8_no_drop_drained_nonull");
+    ck(no_drop && drained && no_null, nm,
+       (uint32_t)(s_m8.dropped * 100 + uxQueueMessagesWaiting(s_m8q) * 2 + s_m8.null_from_free), 0);
+    if (!(exit_ok && acct_ok && no_drop && drained && no_null)) ok = 0;
+    ok = (ok && dones == 5 && no_leak && s_m8.diff_ok >= 1000 &&
+          s_m8.diff_fail == 0 && missed == 0 && st.traps == 0 &&
+          st.jobs_failed == 0 && st.stack_hwm_bytes >= 1024);
     printf("BLOOD_M8_DRILL_RESULT: %s (produced=%lu dropped=%lu diff_ok=%lu fail=%lu)\n",
            ok ? "PASS" : "FAIL", (unsigned long)s_m8.produced,
            (unsigned long)s_m8.dropped, (unsigned long)s_m8.diff_ok,
