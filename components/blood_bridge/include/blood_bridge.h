@@ -40,6 +40,12 @@ typedef struct {
 void blood_bridge_alloc_counters(blood_alloc_stats_t *out);
 void blood_bridge_alloc_counters_reset(void);
 
+/* trap 时刻的活动分配快照（M6.1.1 取证增强）：在 trap 垫片执行 longjmp 之前
+ * 捕获。区分三种情况：快照 active_blocks=0 ⇒ 资源在进入更深层前已释放；
+ * >0 且 trap 后 frees 补齐 ⇒ 资源存活到清理路径并被释放；
+ * >0 且 trap 后未补齐 ⇒ longjmp 跳过清理（泄漏）。 */
+void blood_bridge_last_trap_alloc_snapshot(blood_alloc_stats_t *out);
+
 /* ── RTOS 服务垫片（Blood extern service Rtos 绑定符号） ─────────────────── */
 void     m1_rtos_delay(uint32_t ticks);
 uint32_t m1_rtos_tick(void);
@@ -70,8 +76,20 @@ typedef struct {
     int      last_trap_kind;
 } blood_executor_stats_t;
 
-/* 创建 Executor 任务与队列；返回 0 成功，<0 失败。可重复调用（幂等）。 */
+/* 创建 Executor 任务与队列；返回 0 成功，<0 失败。可重复调用（幂等）。
+ * SMP 安全：0→创建中的状态转移在 portMUX 临界区内完成，双核并发调用
+ * 只有一个获得初始化权，其余立即返回 -5（BLOOD_EXEC_INIT_CLAIMED）。 */
 int blood_executor_init(void);
+
+/* 读取初始化状态（临界区内快照）：0=未初始化 1=完成 <0=失败码/-5=他人创建中。 */
+int blood_executor_init_state(void);
+#define BLOOD_EXEC_INIT_CLAIMED (-5)
+
+/* ── 测试钩子（M5.1.1，正式集成禁止调用）──────────────────────────────────
+ * fail_at: 1=req_q 创建失败 2=free_q 3=首个信号量 4=Executor 任务创建失败；
+ * 只影响下一次 init。reset: 把状态机归零以便重试（注入路径已回滚干净）。 */
+void blood_executor_test_fail_at(int fail_at);
+void blood_executor_test_reset(void);
 
 /* 提交一个 Blood 调用任务并阻塞等待完成（队列满时阻塞 = 背压）。
  * fn 会在 Executor 任务上下文执行。返回 fn 的返回值；info 可传 NULL。 */

@@ -122,8 +122,9 @@ def main(argv: list[str] | None = None) -> int:
         ver_out = run([str(blood), "--version"], cwd=HERE, what="blood --version").strip()
         first_line = ver_out.splitlines()[0] if ver_out else ""
         # 严格版本匹配：`blood <semver> (#<commit>, store vintage #<vintage>)`
-        m = re.match(r"blood\s+(\S+)\s+\(#([0-9a-f]+),\s*store vintage #([0-9a-f]+)\)",
-                     first_line)
+        # fullmatch：整行必须符合该格式，不接受行首前缀之外的额外内容（M3.1.1）。
+        m = re.fullmatch(r"blood\s+(\S+)\s+\(#([0-9a-f]+),\s*store vintage #([0-9a-f]+)\)",
+                         first_line.strip())
         if not m:
             raise BloodIRError(f"无法解析 blood --version 输出：{first_line!r}")
         got_ver, got_commit, got_vintage = m.group(1), m.group(2), m.group(3)
@@ -142,11 +143,17 @@ def main(argv: list[str] | None = None) -> int:
         clang_ver_full = run([clang, "--version"], cwd=HERE, what="clang --version")
         clang_tag = lock["esp_clang"]["version"]
         clang_num = clang_tag.split("_")[0].replace("esp-", "")  # "21.1.3"
+        clang_num_ver = tuple(int(x) for x in clang_num.split("."))
+        clang_tag_match = None
         if clang_tag in clang_ver_full:
             clang_tag_match = "tag"
-        elif clang_num in clang_ver_full:
-            clang_tag_match = "numeric"
         else:
+            # 数字版本逐分量精确匹配：从 "clang version X.Y.Z" 中提取并比较
+            # 三个整数，避免子串误命中（如 121.1.3 包含 21.1.3）。（M3.1.1）
+            cm = re.search(r"clang version (\d+)\.(\d+)\.(\d+)", clang_ver_full)
+            if cm and tuple(int(x) for x in cm.groups()) == clang_num_ver:
+                clang_tag_match = "numeric"
+        if not clang_tag_match:
             raise BloodIRError(
                 f"esp-clang 版本不符：期望 {clang_tag}（toolchain.lock.json），"
                 f"实际 {clang_ver_full.splitlines()[0]!r}")

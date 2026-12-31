@@ -263,7 +263,7 @@ typedef struct {
     uint32_t seed;
     uint32_t iters;
     volatile int *go;
-    volatile int done;
+    TaskHandle_t owner;   /* 完成后 xTaskNotifyGive(owner)：跨核 happens-before */
     int locked;
     SemaphoreHandle_t mtx;
     uint32_t pass;
@@ -317,7 +317,7 @@ static void conc_task(void *arg)
         if (b == cr) c->pass++;
         else c->fail++;
     }
-    c->done = 1;
+    xTaskNotifyGive(c->owner);
     vTaskDelete(NULL);
 }
 
@@ -328,8 +328,12 @@ static int run_conc_phase(const char *tag, int locked, uint32_t iters)
     go = 0;
     memset(&c0, 0, sizeof(c0));
     memset(&c1, 0, sizeof(c1));
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    /* 清掉本任务可能残留的通知计数 */
+    (void)ulTaskNotifyTake(pdTRUE, 0); (void)ulTaskNotifyTake(pdTRUE, 0);
     c0.id = 0; c0.seed = 0x12345678u; c0.iters = iters; c0.go = &go; c0.locked = locked;
     c1.id = 1; c1.seed = 0x9ABCDEF1u; c1.iters = iters; c1.go = &go; c1.locked = locked;
+    c0.owner = me; c1.owner = me;
     SemaphoreHandle_t mtx = locked ? xSemaphoreCreateMutex() : NULL;
     c0.mtx = mtx; c1.mtx = mtx;
     UBaseType_t tasks_before = uxTaskGetNumberOfTasks();
@@ -344,10 +348,9 @@ static int run_conc_phase(const char *tag, int locked, uint32_t iters)
     }
     vTaskDelay(pdMS_TO_TICKS(30));
     go = 1;
-    int waited = 0;
-    while ((!c0.done || !c1.done) && waited < 3000) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        waited++;
+    uint32_t dones = 0;
+    for (int waited = 0; dones < 2 && waited < 3000; waited++) {
+        dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
     /* 等任务自删的 TCB/栈被 idle 回收后再测堆平衡（基线在创建任务前） */
     int waited2 = 0;
@@ -358,10 +361,10 @@ static int run_conc_phase(const char *tag, int locked, uint32_t iters)
     size_t heap_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     if (mtx) vSemaphoreDelete(mtx);
     int64_t dh = (int64_t)heap_after - (int64_t)heap_before;
-    int ok = c0.done && c1.done && c0.fail == 0 && c1.fail == 0
+    int ok = dones == 2 && c0.fail == 0 && c1.fail == 0
              && dh >= -64 && dh <= 64;
-    printf("%s: done c0=%d c1=%d pass=%lu fail=%lu/%lu heap_delta=%d\n",
-           tag, c0.done, c1.done,
+    printf("%s: done=%lu pass=%lu fail=%lu/%lu heap_delta=%d\n",
+           tag, (unsigned long)dones,
            (unsigned long)(c0.pass + c1.pass),
            (unsigned long)c0.fail, (unsigned long)c1.fail,
            (int)dh);
@@ -807,7 +810,7 @@ typedef struct {
     uint32_t pass;
     uint32_t fail;
     uint32_t traps;
-    volatile int done;
+    TaskHandle_t owner;
 } m5_task_ctx_t;
 
 static void m5_worker(void *arg)
@@ -839,14 +842,118 @@ static void m5_worker(void *arg)
         else if ((uint32_t)rc == cn && (cn == 0 || memcmp(out, chex, cn) == 0)) c->pass++;
         else c->fail++;
     }
-    c->done = 1;
+    xTaskNotifyGive(c->owner);
     vTaskDelete(NULL);
+}
+
+/* M5.1.1：初始化失败注入 + 双核并发初始化。前置：Executor 尚未初始化。 */
+typedef struct { volatile int go; int rc; TaskHandle_t owner; } exec_init_ctx_t;
+
+static void exec_init_task(void *arg)
+{
+    exec_init_ctx_t *c = (exec_init_ctx_t *)arg;
+    while (!c->go) vTaskDelay(1);
+    c->rc = blood_executor_init();
+    xTaskNotifyGive(c->owner);
+    vTaskDelete(NULL);
+}
+
+static int test_executor_init_contract(void)
+{
+    int ok = 1;
+    /* (a) 4 个失败注入点：返回负错误码、状态为失败态、无残留任务/队列 */
+    static const struct { int point, want; const char *name; } inj[] = {
+        { 1, -1, "exec_inj_req_q" }, { 2, -1, "exec_inj_free_q" },
+        { 3, -2, "exec_inj_sem" },   { 4, -4, "exec_inj_task" },
+    };
+    UBaseType_t tasks_base = uxTaskGetNumberOfTasks();
+    for (int i = 0; i < 4; i++) {
+        blood_executor_test_reset();
+        blood_executor_test_fail_at(inj[i].point);
+        int rc = blood_executor_init();
+        ck(rc == inj[i].want, inj[i].name, (uint32_t)rc, (uint32_t)inj[i].want);
+        ck(blood_executor_init_state() == inj[i].want, inj[i].name, 0, 0);
+        if (blood_executor_init_state() != inj[i].want) ok = 0;
+        /* 再次调用：失败态约定一致（同错误码，不重复创建） */
+        int rc2 = blood_executor_init();
+        ck(rc2 == inj[i].want, inj[i].name, (uint32_t)rc2, (uint32_t)inj[i].want);
+        if (rc2 != inj[i].want) ok = 0;
+    }
+    ck(uxTaskGetNumberOfTasks() == tasks_base, "exec_inj_no_leak_tasks",
+       (uint32_t)uxTaskGetNumberOfTasks(), (uint32_t)tasks_base);
+    if (uxTaskGetNumberOfTasks() != tasks_base) ok = 0;
+    blood_executor_test_fail_at(-1);
+
+    /* (b) 双核并发 init + 注入点 1：胜者拿到 -1（完成创建-回滚），败者必须
+     * 拿到 -5（CLAIMED 拒绝）——证明 0→CLAIMED 转移是独占的。 */
+    blood_executor_test_reset();
+    blood_executor_test_fail_at(1);
+    static exec_init_ctx_t ic[2];
+    memset((void *)ic, 0, sizeof(ic));
+    TaskHandle_t meI = xTaskGetCurrentTaskHandle();
+    (void)ulTaskNotifyTake(pdTRUE, 0); (void)ulTaskNotifyTake(pdTRUE, 0);
+    for (int i = 0; i < 2; i++) {
+        ic[i].owner = meI;
+        if (xTaskCreatePinnedToCore(exec_init_task, "exec_init", 4096, &ic[i],
+                                    5, NULL, i) != pdPASS) return 0;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20)); /* 等两任务就绪 */
+    ic[0].go = 1; ic[1].go = 1;
+    uint32_t donesI = 0;
+    for (int w = 0; donesI < 2 && w < 1000; w++)
+        donesI += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+    ck(donesI == 2, "exec_conc_init_done", donesI, 2);
+    int a = ic[0].rc, b = ic[1].rc;
+    printf("EXEC concurrent init: rc0=%d rc1=%d state=%d\n", a, b, blood_executor_init_state());
+    int one_claimed = ((a == BLOOD_EXEC_INIT_CLAIMED) != (b == BLOOD_EXEC_INIT_CLAIMED)) ||
+                      (a == b && a < 0 && a != BLOOD_EXEC_INIT_CLAIMED);
+    /* 允许：一个 -1 另一个 -5（理想时序），或都为 -1（串行完成，亦无重复创建）。
+     * 不允许：任何 0（注入点 1 不可能成功）或两个 -5 之外的组合语义。 */
+    ck(a != 0 && b != 0 && one_claimed, "exec_conc_init_exclusive",
+       (uint32_t)a, (uint32_t)b);
+    if (!(a != 0 && b != 0 && one_claimed)) ok = 0;
+    ck(blood_executor_init_state() == -1, "exec_conc_final_state",
+       (uint32_t)blood_executor_init_state(), (uint32_t)-1);
+    blood_executor_test_fail_at(-1);
+
+    /* (c) 并发 init（无注入）：一个成功，另一个 0（幂等）或 -5（被拒）；
+     * 且只创建了一个 Executor 任务。 */
+    blood_executor_test_reset();
+    memset((void *)ic, 0, sizeof(ic));
+    UBaseType_t tasks_before_c = uxTaskGetNumberOfTasks();
+    (void)ulTaskNotifyTake(pdTRUE, 0); (void)ulTaskNotifyTake(pdTRUE, 0);
+    for (int i = 0; i < 2; i++) {
+        ic[i].owner = meI;
+        if (xTaskCreatePinnedToCore(exec_init_task, "exec_init", 4096, &ic[i],
+                                    5, NULL, i) != pdPASS) return 0;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ic[0].go = 1; ic[1].go = 1;
+    donesI = 0;
+    for (int w = 0; donesI < 2 && w < 1000; w++)
+        donesI += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+    a = ic[0].rc; b = ic[1].rc;
+    printf("EXEC concurrent init(no inject): rc0=%d rc1=%d state=%d tasks_delta=%ld\n",
+           a, b, blood_executor_init_state(),
+           (long)(uxTaskGetNumberOfTasks() - tasks_before_c));
+    ck((a == 0 && (b == 0 || b == BLOOD_EXEC_INIT_CLAIMED)) ||
+       (b == 0 && a == BLOOD_EXEC_INIT_CLAIMED), "exec_conc_init_semantics",
+       (uint32_t)a, (uint32_t)b);
+    if (!((a == 0 && (b == 0 || b == BLOOD_EXEC_INIT_CLAIMED)) ||
+          (b == 0 && a == BLOOD_EXEC_INIT_CLAIMED))) ok = 0;
+    ck(blood_executor_init_state() == 1, "exec_conc_final_ok", 0, 0);
+    /* 注入(a) 阶段创建又回滚过资源；这里成功后应恰有 1 个 executor 任务 */
+    ck(uxTaskGetNumberOfTasks() - tasks_before_c == 1, "exec_conc_single_task",
+       (uint32_t)(uxTaskGetNumberOfTasks() - tasks_before_c), 1);
+    if (uxTaskGetNumberOfTasks() - tasks_before_c != 1) ok = 0;
+    return ok;
 }
 
 static int test_executor(void)
 {
-    int ok = 1;
+    int ok = test_executor_init_contract();
     blood_bridge_trap_info_t ti;
+    /* (b) 并发测试后 Executor 已就绪（state=1），直接走原功能测试 */
     int rc = blood_executor_init();
     ck(rc == 0, "exec_init", (uint32_t)rc, 0);
     if (rc != 0) return 0;
@@ -874,7 +981,10 @@ static int test_executor(void)
     /* 三个业务任务并发提交（跨核/不同优先级/混合载荷/队列背压） */
     static m5_task_ctx_t ctx[3];
     memset(ctx, 0, sizeof(ctx));
-    for (int i = 0; i < 3; i++) { ctx[i].id = i; ctx[i].jobs = 200; }
+    TaskHandle_t me5 = xTaskGetCurrentTaskHandle();
+    (void)ulTaskNotifyTake(pdTRUE, 0); (void)ulTaskNotifyTake(pdTRUE, 0);
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    for (int i = 0; i < 3; i++) { ctx[i].id = i; ctx[i].jobs = 200; ctx[i].owner = me5; }
     blood_executor_get_stats(&s0);
     size_t hb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
     BaseType_t r0 = xTaskCreatePinnedToCore(m5_worker, "m5_w0", 8192, &ctx[0], 4, NULL, 0);
@@ -882,10 +992,9 @@ static int test_executor(void)
     BaseType_t r2 = xTaskCreatePinnedToCore(m5_worker, "m5_w2", 6144, &ctx[2], 3, NULL, 0);
     ck(r0 == pdPASS && r1 == pdPASS && r2 == pdPASS, "exec_workers_create", 0, 0);
 
-    int waited = 0;
-    while ((!ctx[0].done || !ctx[1].done || !ctx[2].done) && waited < 2000) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        waited++;
+    uint32_t dones5 = 0;
+    for (int waited = 0; dones5 < 3 && waited < 2000; waited++) {
+        dones5 += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
     vTaskDelay(pdMS_TO_TICKS(50)); /* 等 IDLE 回收 worker 栈 */
     size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -895,19 +1004,18 @@ static int test_executor(void)
     uint32_t fails = ctx[0].fail + ctx[1].fail + ctx[2].fail;
     uint32_t traps = ctx[0].traps + ctx[1].traps + ctx[2].traps;
     int64_t dh = (int64_t)ha - (int64_t)hb;
-    printf("EXEC concurrency: done=%d/%d/%d pass=%lu fail=%lu traps=%lu jobs_done_delta=%lu heap_delta=%lld stack_hwm=%lu\n",
-           ctx[0].done, ctx[1].done, ctx[2].done,
+    printf("EXEC concurrency: done=%lu/3 pass=%lu fail=%lu traps=%lu jobs_done_delta=%lu heap_delta=%lld stack_hwm=%lu\n",
+           (unsigned long)dones5,
            (unsigned long)passes, (unsigned long)fails, (unsigned long)traps,
            (unsigned long)(s1.jobs_done - s0.jobs_done), (long long)dh,
            (unsigned long)s1.stack_hwm_bytes);
-    ck(ctx[0].done && ctx[1].done && ctx[2].done, "exec_workers_done", 0, 0);
+    ck(dones5 == 3, "exec_workers_done", dones5, 3);
     ck(fails == 0 && traps == 0, "exec_workers_no_data_error", fails, traps);
     ck(passes == 3u * 200u * 2u, "exec_workers_pass_count", passes, 3u * 200u * 2u);
     ck((s1.jobs_done - s0.jobs_done) == passes, "exec_stats_jobs", (uint32_t)(s1.jobs_done - s0.jobs_done), passes);
     ck(dh >= -512 && dh <= 512, "exec_heap_balance", (uint32_t)hb, (uint32_t)ha);
     ck(s1.stack_hwm_bytes >= 1024, "exec_stack_margin", s1.stack_hwm_bytes, 1024);
-    ok = (fails == 0 && traps == 0 && passes == 3u * 200u * 2u &&
-          ctx[0].done && ctx[1].done && ctx[2].done);
+    ok = (fails == 0 && traps == 0 && passes == 3u * 200u * 2u && dones5 == 3);
     return ok;
 }
 
@@ -995,21 +1103,41 @@ static void test_m6_trap_recovery(void)
                    (unsigned long)depth, ti.trapped, ti.trap_kind, rc,
                    (unsigned long)as.allocs, sink_ok);
         }
-        int leak_ok = (leaked_blocks == 0 && heap_loss <= 64 && heap_loss >= -64) ||
-                      (leaked_blocks >= 2u * (depth + 1u) &&
-                       heap_loss >= leaked_bytes && heap_loss <= leaked_bytes + 64ll * (depth + 1ll));
+        /* M6.1.1（审计收口）：只允许零泄漏通过。旧行为「泄漏且账目相符也算
+         * PASS」会让未来 drop 退化静默通过，已删除；EXPECTED_LEAK 只打印不计 PASS。 */
+        blood_alloc_stats_t snap;
+        blood_bridge_last_trap_alloc_snapshot(&snap);
+        uint32_t snap_active = snap.allocs - snap.frees;
+        uint32_t expect_allocs = 3u * (depth + 1u); /* 每层：Vec grow + hex str + of_str */
+        int leak_ok = (as.frees <= as.allocs) &&
+                      (leaked_blocks == 0) && (leaked_bytes == 0) &&
+                      (heap_loss <= 64) && (heap_loss >= -64) &&
+                      (as.allocs == expect_allocs);
         if (!leak_ok) {
             deep_ok = 0;
-            printf("M6 deep(%lu): leak accounting mismatch leaked_blocks=%lu leaked_bytes=%lld heap_loss=%lld\n",
+            printf("M6 deep(%lu): LEAK/GATE FAIL leaked_blocks=%lu leaked_bytes=%lld "
+                   "heap_loss=%lld allocs=%lu expect=%lu frees=%lu\n",
                    (unsigned long)depth, (unsigned long)leaked_blocks,
-                   (long long)leaked_bytes, (long long)heap_loss);
+                   (long long)leaked_bytes, (long long)heap_loss,
+                   (unsigned long)as.allocs, (unsigned long)expect_allocs,
+                   (unsigned long)as.frees);
+        }
+        if (snap_active == 0) {
+            /* 审计分类一：资源在进入更深层调用前已释放（本实现即如此——每层
+             * Sink 写入后编译器急切 drop）。这是诚实结论，打印分类不计 FAIL；
+             * 若出现 snap_active>0 且事后未回收，才属于 longjmp 跳过清理。 */
+            printf("M6 deep(%lu): trap-time snapshot: resources already dropped "
+                   "eagerly before deeper calls (allocs=%lu)\n",
+                   (unsigned long)depth, (unsigned long)snap.allocs);
         }
         if (depth == 6) {
             printf("M6 deep(6): trapped=%d kind=%d allocs=%lu frees=%lu leaked_blocks=%lu "
-                   "leaked_bytes=%lld heap_loss=%lld sink_ok=%d\n",
+                   "leaked_bytes=%lld heap_loss=%lld sink_ok=%d "
+                   "snap_active=%lu snap_allocs=%lu\n",
                    ti.trapped, ti.trap_kind, (unsigned long)as.allocs,
                    (unsigned long)as.frees, (unsigned long)leaked_blocks,
-                   (long long)leaked_bytes, (long long)heap_loss, sink_ok);
+                   (long long)leaked_bytes, (long long)heap_loss, sink_ok,
+                   (unsigned long)snap_active, (unsigned long)snap.allocs);
         }
     }
     ck(deep_ok, "m6_deep_trap_recover", 0, 0);
@@ -1058,7 +1186,7 @@ typedef struct {
     uint32_t trap_jobs;
     uint32_t pass;
     uint32_t fail;
-    volatile int done;
+    TaskHandle_t owner;
 } m6_lock_ctx_t;
 
 static void m6_lock_worker(void *arg)
@@ -1091,7 +1219,7 @@ static void m6_lock_worker(void *arg)
         xSemaphoreGive(s_m6_mtx); /* 无论成败（trap 在 Executor 侧捕获）都释放 */
         vTaskDelay(1);
     }
-    c->done = 1;
+    xTaskNotifyGive(c->owner);
     vTaskDelete(NULL);
 }
 
@@ -1104,16 +1232,17 @@ static int test_m6_lock_duty(void)
 
     static m6_lock_ctx_t ctx[2];
     memset(ctx, 0, sizeof(ctx));
-    ctx[0].id = 0; ctx[0].iters = 100;
-    ctx[1].id = 1; ctx[1].iters = 100;
+    TaskHandle_t me6 = xTaskGetCurrentTaskHandle();
+    (void)ulTaskNotifyTake(pdTRUE, 0); (void)ulTaskNotifyTake(pdTRUE, 0);
+    ctx[0].id = 0; ctx[0].iters = 100; ctx[0].owner = me6;
+    ctx[1].id = 1; ctx[1].iters = 100; ctx[1].owner = me6;
     BaseType_t r0 = xTaskCreatePinnedToCore(m6_lock_worker, "m6_l0", 6144, &ctx[0], 4, NULL, 0);
     BaseType_t r1 = xTaskCreatePinnedToCore(m6_lock_worker, "m6_l1", 6144, &ctx[1], 4, NULL, 1);
     ck(r0 == pdPASS && r1 == pdPASS, "m6_lock_workers", 0, 0);
 
-    int waited = 0;
-    while ((!ctx[0].done || !ctx[1].done) && waited < 1500) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        waited++;
+    uint32_t dones6 = 0;
+    for (int waited = 0; dones6 < 2 && waited < 1500; waited++) {
+        dones6 += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
     vTaskDelay(pdMS_TO_TICKS(50));
     blood_executor_get_stats(&s1);
@@ -1121,15 +1250,15 @@ static int test_m6_lock_duty(void)
     uint32_t fail = ctx[0].fail + ctx[1].fail;
     uint32_t trap_jobs = ctx[0].trap_jobs + ctx[1].trap_jobs;
     uint32_t traps_delta = s1.traps - s0.traps;
-    printf("M6 lock duty: done=%d/%d pass=%lu fail=%lu trap_jobs=%lu traps_delta=%lu\n",
-           ctx[0].done, ctx[1].done, (unsigned long)pass, (unsigned long)fail,
+    printf("M6 lock duty: done=%lu/2 pass=%lu fail=%lu trap_jobs=%lu traps_delta=%lu\n",
+           (unsigned long)dones6, (unsigned long)pass, (unsigned long)fail,
            (unsigned long)trap_jobs, (unsigned long)traps_delta);
-    ck(ctx[0].done && ctx[1].done, "m6_lock_no_deadlock", 0, 0);
+    ck(dones6 == 2, "m6_lock_no_deadlock", dones6, 2);
     ck(fail == 0, "m6_lock_jobs_ok", fail, 0);
     ck(trap_jobs >= 20 && traps_delta == trap_jobs, "m6_lock_trap_stats", traps_delta, trap_jobs);
     vSemaphoreDelete(s_m6_mtx);
     s_m6_mtx = NULL;
-    return (ctx[0].done && ctx[1].done && fail == 0 && traps_delta == trap_jobs);
+    return (dones6 == 2 && fail == 0 && traps_delta == trap_jobs);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

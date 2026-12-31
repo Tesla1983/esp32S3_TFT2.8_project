@@ -50,13 +50,16 @@ jobs:
           "$BLOOD" --version
           echo "BLOOD_BIN=$BLOOD" >> "$GITHUB_ENV"
 
-      - name: Install esp-clang esp-21.1.3_20260408 (pinned SHA256)
+      - name: Install esp-clang esp-21.1.3_20260408 (SHA256 from toolchain.lock.json)
         shell: bash
         run: |
           set -euo pipefail
+          # 单一来源：SHA256 从 tools/blood/toolchain.lock.json 读取（M3.1.1）
+          LOCK_SHA=$(python3 -c "import json;print(json.load(open('tools/blood/toolchain.lock.json'))['esp_clang']['sha256']['linux-x86_64'])")
+          TAG=$(python3 -c "import json;print(json.load(open('tools/blood/toolchain.lock.json'))['esp_clang']['version'])")
           curl -sSL --retry 5 --retry-delay 5 -o /tmp/esp-clang.tar.xz \
-            https://github.com/espressif/llvm-project/releases/download/esp-21.1.3_20260408/clang-esp-21.1.3_20260408-x86_64-linux-gnu.tar.xz
-          echo "6e62bf1973b57b5388aad281ce1463e953e70b3d8df74ef4668c70f31fbeda63  /tmp/esp-clang.tar.xz" | sha256sum -c -
+            "https://github.com/espressif/llvm-project/releases/download/${TAG}/clang-${TAG}-x86_64-linux-gnu.tar.xz"
+          echo "${LOCK_SHA}  /tmp/esp-clang.tar.xz" | sha256sum -c -
           mkdir -p /opt/esp-clang
           # 用 Python 的 lzma 解包，避免镜像缺 xz-utils
           python3 -c "import tarfile; tarfile.open('/tmp/esp-clang.tar.xz').extractall('/opt/esp-clang')"

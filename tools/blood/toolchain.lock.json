@@ -32,7 +32,12 @@
       "-ffunction-sections",
       "-fdata-sections"
     ],
-    "notes": "IDF v6.1 配套 esp-clang；lld 不支持 xtensa triple，最终链接用 IDF 的 bfd ld"
+    "notes": "IDF v6.1 配套 esp-clang；lld 不支持 xtensa triple，最终链接用 IDF 的 bfd ld；发行包 SHA256 为单一来源（CI 从本文件读取，不在 workflow 中重复维护）",
+    "sha256": {
+      "linux-x86_64": "6e62bf1973b57b5388aad281ce1463e953e70b3d8df74ef4668c70f31fbeda63",
+      "linux-aarch64": "a25e5446ba3aa4bccfafa4328cec240c5b1ae7638978d868c26777c4ceca241b"
+    },
+    "url_template": "https://github.com/espressif/llvm-project/releases/download/{tag}/clang-{tag}-{platform}.tar.xz"
   },
   "xtensa_gcc": {
     "version": "esp-15.2.0_20251204",
@@ -55,11 +60,11 @@
       "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)",
       "M3 1838/1838 (工具链入库复验)",
       "M4 32/32 (分配器契约 + C ABI)",
-      "M5 12/12 (单一 Blood Executor, 1200 jobs fail=0)",
-      "M6 11/11 (M6.1 收口: Sink 资源存活 + 分配计数硬断言 leaked_blocks=0 + 锁责任)",
+      "M5 31/31 (Executor + 初始化失败注入 + 双核并发初始化独占权)",
+      "M6 11/11 (Sink 资源存活 + 零泄漏硬门禁 + trap 时刻快照 + 锁责任)",
       "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
-      "std.sys SleepSys/Clock 可用（WASI clock shim，仅 REALTIME/MONOTONIC）"
+      "std.sys SleepSys/Clock 可用（WASI clock shim）"
     ]
   }
 }

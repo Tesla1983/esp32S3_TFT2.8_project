@@ -25,6 +25,7 @@ static jmp_buf s_jb;
 static volatile int s_armed;   /* 1 = 已武装 setjmp，等待 trap 恢复 */
 static volatile int s_kind;
 static volatile int s_expr_id;
+static blood_alloc_stats_t s_trap_alloc_snap; /* longjmp 前的活动分配快照 */
 
 static void __attribute__((noreturn))
 trap_finish(int32_t kind, int32_t fn_id, int32_t expr_id)
@@ -34,6 +35,7 @@ trap_finish(int32_t kind, int32_t fn_id, int32_t expr_id)
     __blood_last_trap.site = (uint32_t)fn_id;
     __blood_last_trap.len = 0;
     __blood_wasm_latch = 2;
+    blood_bridge_alloc_counters(&s_trap_alloc_snap); /* longjmp 前取证 */
     if (s_armed) {
         s_armed = 0;
         s_kind = (int)kind;
@@ -52,6 +54,11 @@ void __blood_wasm_record_trap(int32_t kind, const void *site)
 {
     (void)site;
     trap_finish(kind, 0, -1);
+}
+
+void blood_bridge_last_trap_alloc_snapshot(blood_alloc_stats_t *out)
+{
+    if (out) *out = s_trap_alloc_snap;
 }
 
 int blood_bridge_call(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info)

@@ -30,13 +30,13 @@
 ```
 Blood 0.0.28  blood build m1_probe.main --emit ir --target wasm32-unknown-unknown
               (BLOOD_CPU="-mno-simd128" 关掉 std 的 wasm SIMD 内建)
-   ↓ 36→37 shard LLVM IR（32 位指针、wasm-export-name）
+   ↓ 40 shard LLVM IR（39 编译 + 1 rt；32 位指针、wasm-export-name）
 ir2xtensa.py  rewrite()：triple/datalayout→xtensa-esp32s3、去 wasm 属性、TLS→全局、
               malloc 族改绑 8 字节对齐垫片、align 64/128→16、private→internal
    ↓ esp-clang 21.1.3 --target=xtensa-esp32s3-elf -O2 -mtext-section-literals -c
-36 个 shard .o + rt_surgery.py 手术后的 rt.o
+39 个 shard .o + rt_surgery.py 手术后的 rt.o
    ↓ xtensa-esp32s3-elf-ar
-libblood.a（约 1.42 MB） → ESP-IDF v6.1 测试工程 tests/blood/esp32s3_app
+libblood.a（1,506,008 B，sha256 4d465878f3344a27…） → ESP-IDF v6.1 测试工程 tests/blood/esp32s3_app
               （运行时垫片/Executor 在 components/blood_bridge，main.c 为差分测试）
 ```
 

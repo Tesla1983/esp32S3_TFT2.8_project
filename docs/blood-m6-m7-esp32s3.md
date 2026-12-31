@@ -10,7 +10,7 @@
 
 | 探针 | 实测 |
 |---|---|
-| 多层调用 trap（`blood_trap_deep(1..6)`，每层 Vec 64B + str ~128B，深度 6 处 assert） | 每层均 `trapped=1 kind=9`，恢复后 `blood_crc_vec("123456789")` 仍 `0x29B1`；**heap_leak=0**（实测编译器在 assert 失败分支已先插 drop） |
+| 多层调用 trap（`blood_trap_deep(1..6)`） | 每层均 `trapped=1 kind=9`，恢复后 `blood_crc_vec("123456789")` 仍 `0x29B1`；泄漏判据见 §8/§9（M6.1 起 = 分配计数硬断言；M6.1.1 起只允许零泄漏通过） |
 | 回调路径 trap（`blood_trap_via_cb`：Blood→C 回调→`blood_panic_assert(0)` 再进 Blood） | `trapped=1 kind=9`，trap 跨 C 栈帧传播回最外层捕获点，`heap_delta=0`，恢复后调用正常 |
 | 恢复耐久 | 200 轮 trap+正常调用交替：全对、`heap_delta=0`（assert trap 无堆分配 ⇒ 零泄漏） |
 | **锁责任**（经 Executor） | 2 业务任务（双核）持**各自业务互斥量**提交（每 8 轮 1 个 trap job）：`done=1/1 pass=200 fail=0 trap_jobs=26 traps_delta=26`；trap 在 Executor 侧捕获，调用方无论如何释放锁，**无死锁、无跨任务 longjmp** |
@@ -111,8 +111,8 @@ IR 取证发现原 `deep_impl` 中 **allocs=0**——Vec/str 因结果未被使�
 | M6.1 恢复边界 | 维持「受控 trap 捕获」口径（非通用 unwind）；已在文档与 `blood_trap.c` 注释中明确：恢复仅限同一任务、Executor 模型内；深层 trap 经 `blood_bridge_call` 捕获，跨任务/中断禁止 | 深度 1..6 全部恢复，后续 crc `0x29B1` |
 | P1 Executor 初始化回滚/幂等 | `blood_executor_init()` 改为一次性状态机（0/1/<0），创建中并发调用直接拒绝；失败路径逆序销毁 task/信号量/队列并保持失败态 | 代码评审通过；正式集成（M5.1）时实板验证失败注入 |
 | P1 CI 路径漏 `components/blood_bridge/**` | `blood.yml` push/PR 两个触发器的 paths 均已补上 | YAML 校验通过 |
-| P2 版本子串匹配 | `build_esp32s3.py` 严格解析 `blood <ver> (#<commit>, store vintage #<vintage>)`，与 lock 的 version/commit/vintage 三元组精确比对；esp-clang 校验 `--version` 输出含 lock tag | 构建/清单实测通过 |
-| P2 清单缺 clang 版本与优化档 | manifest 新增 `blood_xt_opt`、`blood_version_parsed{version,commit,store_vintage}`、`clang_version_full` | manifest 实测：`blood_xt_opt=-O2`、`0.0.28/905363dd/b6a0044a`、`clang version 21.1.3 (…esp-21.1.3_20260408)` |
+| P2 版本子串匹配 | `build_esp32s3.py` fullmatch 解析 `blood <ver> (#<commit>, store vintage #<vintage>)`；version 与 lock 精确比对（强制），commit/vintage 为各平台构建哈希、只记录并标记 `*_matches_lock`（lock 的 SHA256 才是身份锚点）；esp-clang 按 tag 或**数值版本逐分量精确比较**（防 121.1.3 误含 21.1.3） | 构建/清单实测通过 |
+| P2 清单缺 clang 版本与优化档 | manifest 新增 `blood_xt_opt`、`blood_version_parsed{...}`、`clang_version_full`、`clang_tag_match`、`commit_matches_lock`/`vintage_matches_lock` | manifest 实测：`blood_xt_opt=-O2`、`0.0.28/905363dd/b6a0044a`、`clang version 21.1.3 (…esp-21.1.3_20260408)` |
 | P2 M6/M7 计数混用、锁责任计入 M5 | app_main 按里程碑独立统计：M6=trap 恢复+锁责任、M7=lproto、SYS=usleep/clock、M5=Executor、Map 独立 known-fail | 结果行：M5 12 / M6 11(+lock) / M7 6 / SYS 2 全 PASS |
 | P2 WASI clock ID 未收敛 | `__wasi_clock_time_get` 只接受 REALTIME(0)/MONOTONIC(1)，其余返回 `WASI_ERRNO_INVAL(28)` | 代码评审通过 |
 
@@ -124,3 +124,29 @@ IR 取证发现原 `deep_impl` 中 **allocs=0**——Vec/str 因结果未被使�
 正式接入前必须按真实任务结构重新评估 core/priority、验证 IMU 20Hz 节拍/FIFO/最大空闲块，
 且业务任务不得在持有 LVGL/SPI 等 Executor 回调路径所需锁时阻塞等待 `blood_executor_run()`。
 默认参数保持不变（测试工程结论不适用于整机），改动留待 M8 影子集成时以实测数据决定。
+
+
+## 9. M6.1.1 / M5.1.1 / M3.1.1 收口（8edf80d 审计后，2026-12-31）
+
+上游审计（8edf80d）9 项全部核实成立，逐项处置（ELF `0eaa3e1d45d4...`，`checks: pass=1920 fail=0`）：
+
+| 审计项 | 处置 | 实测 |
+|---|---|---|
+| P1 泄漏门禁第二分支会 PASS | 删除「泄漏且账目相符也算过」分支；**只允许零泄漏**：`frees<=allocs && leaked_blocks==0 && leaked_bytes==0 && |heap_loss|<=64 && allocs==预期(3×(depth+1))`；泄漏形态改为只打印 EXPECTED_LEAK 类信息不计 PASS | `deep(6): allocs=21 frees=21 leaked_blocks=0 leaked_bytes=0 heap_loss=0` ⇒ M6 11/11 PASS |
+| P1 trap 时刻分配快照 | `trap_finish()` 在 longjmp 前捕获 `blood_bridge_last_trap_alloc_snapshot()` | 实测快照 `active=0`：**Sink 写入后编译器急切 drop**（每层 alloc 6/9/…/21 递增、trap 前已回收）——即审计分类一「资源在进入更深层前已释放」，属诚实结论而非泄漏；`snap_active>0 且事后未回收` 才是跳过清理 |
+| P1 Executor init 竞态 | `0→CLAIMED(-5)` 转移移入 `portMUX` 临界区（check-and-set 原子）；资源创建不持锁，终态再进临界区发布；`blood_executor_run()` 读状态走同一临界区（`blood_executor_init_state()`） | 注入 4 失败点均 `-1/-2/-4` 且回滚后 `tasks_delta=0` |
+| P1 失败注入 | `blood_executor_test_fail_at(1..4)`（仅测试钩子）+ `blood_executor_test_reset()`；M5 增 `test_executor_init_contract()`：4 注入点、失败态幂等重入、双核并发 init（注入）独占权、双核并发 init（无注入）恰好创建 1 个 Executor 任务 | `EXEC concurrent init: rc0=-1 rc1=-1 state=-1`（注入）/ `rc0=0 rc1=0 state=1 tasks_delta=1`（无注入） |
+| P2 clang 数字子串匹配 | 从 `clang version X.Y.Z` 提取三元组逐分量与 lock 比较 | 实测 tag 命中（Windows）；CI Linux 走 numeric 分支 |
+| P2 lock 单一来源 | esp-clang linux-x86_64/aarch64 SHA256 与 URL 模板入 `toolchain.lock.json`；CI 安装步骤从 lock 读取（workflow 不再重复维护） | CI 自动验证 |
+| P2 blood 正则 | `re.match` → `re.fullmatch`（整行必须符合格式） | 已生效 |
+| 文档矛盾 | §1 旧 `heap_leak=0` 归因替换；§8 三元组描述修正（commit/vintage 非失败条件、clang 支持 numeric） | 本节即为准 |
+| 跨核 `volatile done` | M4/M5/M6 三处 worker 完成标志全部改为 `xTaskNotifyGive(owner)` + 主任务 `ulTaskNotifyTake` 计数等待（跨核 happens-before），不再轮询 volatile | `done=3/3`、`done=2/2` 稳定 |
+
+**M6.1.1 诚实结论**：本实现下资源不「存活到 trap 点」——每层 Sink 写入后即被急切 drop，
+trap 时刻无活动分配。因此 M6.1 的可声明范围是：*分配真实发生（Sink 逃逸阻止 DCE）、
+全部在 trap 前回收、零泄漏、trap 可恢复*；「跳过清理导致泄漏」形态的检测能力已由
+快照+硬断言就位，一旦未来编译器改变 drop 时机会被立即判 FAIL。
+
+### M5.1 前置条件（维持 §8 结论）
+Executor 默认 priority 6 / core 1 / 栈 12288 B 不带入整机；正式接入前按真实任务结构
+重新评估并实测 IMU 20Hz 节拍、FIFO、内部堆最大块、锁环、看门狗（见 §8 末段）。

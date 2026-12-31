@@ -72,19 +72,57 @@ static void executor_task(void *arg)
     }
 }
 
-static volatile int s_init_state; /* 0=未初始化 1=完成 <0=失败（含创建中拒绝并发） */
+/* 初始化状态机（M5.1.1，SMP 安全）：
+ *   0 = 未初始化；1 = 完成；<0 = 失败（错误码）。
+ * 0 → INIT_CLAIMED(-5) 的转移必须在 portMUX 临界区内做 check-and-set，
+ * 否则双核同时调用会双双通过 check 并重复创建资源。
+ * 资源创建不持锁（创建本身很慢且不可在中断/临界区阻塞），完成/失败时再进
+ * 临界区发布终态；init_mux 同时保证 run()/get_stats 读到的状态有一致性。 */
+#define BLOOD_EXEC_INIT_CLAIMED (-5)
+static volatile int s_init_state;
+static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* ── 测试钩子（M5.1.1 失败注入，正式集成不调用）────────────────────────── */
+static volatile int s_inject_fail_at = -1; /* 1=req_q 2=free_q 3=首个信号量 4=任务 */
+
+void blood_executor_test_fail_at(int point)
+{
+    s_inject_fail_at = point;
+}
+
+/* 仅测试用：把状态机归零以便重试（不销毁已存在资源——注入路径已回滚干净） */
+void blood_executor_test_reset(void)
+{
+    taskENTER_CRITICAL(&s_init_mux);
+    s_init_state = 0;
+    taskEXIT_CRITICAL(&s_init_mux);
+}
 
 int blood_executor_init(void)
 {
-    if (s_init_state == 1) return 0;             /* 已完成：幂等 */
-    if (s_init_state != 0) return s_init_state;  /* 失败或创建中：拒绝重复创建 */
-    s_init_state = -5;                           /* 占位：并发初始化直接拒绝 */
+    taskENTER_CRITICAL(&s_init_mux);
+    int st = s_init_state;
+    if (st == 1) {
+        taskEXIT_CRITICAL(&s_init_mux);
+        return 0;                              /* 已完成：幂等 */
+    }
+    if (st != 0) {
+        taskEXIT_CRITICAL(&s_init_mux);
+        return st;                             /* 失败或他人创建中：拒绝 */
+    }
+    s_init_state = BLOOD_EXEC_INIT_CLAIMED;    /* 独占初始化权 */
+    taskEXIT_CRITICAL(&s_init_mux);
+
     int rc = 0;
-    s_req_q = xQueueCreate(EXEC_QUEUE_LEN, sizeof(exec_req_t *));
-    s_free_q = xQueueCreate(EXEC_SLOT_NUM, sizeof(exec_req_t *));
+    s_task = NULL;
+    s_req_q = (s_inject_fail_at == 1) ? NULL
+              : xQueueCreate(EXEC_QUEUE_LEN, sizeof(exec_req_t *));
+    s_free_q = (rc == 0 && s_inject_fail_at != 2)
+               ? xQueueCreate(EXEC_SLOT_NUM, sizeof(exec_req_t *)) : NULL;
     if (!s_req_q || !s_free_q) rc = -1;
     for (int i = 0; rc == 0 && i < EXEC_SLOT_NUM; i++) {
-        s_slots[i].done = xSemaphoreCreateBinary();
+        s_slots[i].done = (i == 0 && s_inject_fail_at == 3)
+                          ? NULL : xSemaphoreCreateBinary();
         if (!s_slots[i].done) rc = -2;
     }
     if (rc == 0) {
@@ -94,15 +132,19 @@ int blood_executor_init(void)
         }
     }
     if (rc == 0) {
-        BaseType_t ok = xTaskCreatePinnedToCore(executor_task, "blood_exec",
+        BaseType_t ok = (s_inject_fail_at == 4)
+                        ? pdFAIL : xTaskCreatePinnedToCore(executor_task, "blood_exec",
                                                 BLOOD_EXECUTOR_STACK_BYTES, NULL,
                                                 BLOOD_EXECUTOR_PRIORITY, &s_task,
                                                 BLOOD_EXECUTOR_CORE);
         if (ok != pdPASS) rc = -4;
     }
+    s_inject_fail_at = -1; /* 注入只影响一次 init 调用 */
     if (rc == 0) {
         memset(&s_stats, 0, sizeof(s_stats));
+        taskENTER_CRITICAL(&s_init_mux);
         s_init_state = 1;
+        taskEXIT_CRITICAL(&s_init_mux);
         return 0;
     }
     /* 回滚：逆序销毁已创建资源，保持失败态（再次调用返回同一错误码） */
@@ -112,8 +154,18 @@ int blood_executor_init(void)
     }
     if (s_free_q) { vQueueDelete(s_free_q); s_free_q = NULL; }
     if (s_req_q) { vQueueDelete(s_req_q); s_req_q = NULL; }
+    taskENTER_CRITICAL(&s_init_mux);
     s_init_state = rc;
+    taskEXIT_CRITICAL(&s_init_mux);
     return rc;
+}
+
+int blood_executor_init_state(void)
+{
+    taskENTER_CRITICAL(&s_init_mux);
+    int st = s_init_state;
+    taskEXIT_CRITICAL(&s_init_mux);
+    return st;
 }
 
 int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info)
@@ -121,7 +173,7 @@ int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t
     blood_bridge_trap_info_t reject;
     memset(&reject, 0, sizeof(reject));
     reject.trapped = -1;
-    if (s_init_state != 1 || !fn) {
+    if (blood_executor_init_state() != 1 || !fn) {
         if (info) *info = reject;
         return 0;
     }
