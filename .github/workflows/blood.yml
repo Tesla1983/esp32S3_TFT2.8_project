@@ -48,18 +48,29 @@ jobs:
           "$BLOOD" --version
           echo "BLOOD_BIN=$BLOOD" >> "$GITHUB_ENV"
 
-      - name: Install esp-clang esp-21.1.3_20260408 (pinned SHA256) + locate xtensa ar
+      - name: Install esp-clang esp-21.1.3_20260408 (pinned SHA256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 5 --retry-delay 5 -o /tmp/esp-clang.tar.xz \
+            https://github.com/espressif/llvm-project/releases/download/esp-21.1.3_20260408/clang-esp-21.1.3_20260408-x86_64-linux-gnu.tar.xz
+          echo "6e62bf1973b57b5388aad281ce1463e953e70b3d8df74ef4668c70f31fbeda63  /tmp/esp-clang.tar.xz" | sha256sum -c -
+          mkdir -p /opt/esp-clang
+          # 用 Python 的 lzma 解包，避免镜像缺 xz-utils
+          python3 -c "import tarfile; tarfile.open('/tmp/esp-clang.tar.xz').extractall('/opt/esp-clang')"
+          du -sh /opt/esp-clang
+
+      - name: Locate esp-clang and xtensa ar
         shell: bash
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh"
-          mkdir -p /opt/esp-clang
-          curl -sSL --retry 5 --retry-delay 5 -o /tmp/esp-clang.tar.xz \
-            https://github.com/espressif/llvm-project/releases/download/esp-21.1.3_20260408/clang-esp-21.1.3_20260408-x86_64-linux-gnu.tar.xz
-          echo "6e62bf1973b57b5388aad281ce1463e953e70b3d8df74ef4668c70f31fbeda63  /tmp/esp-clang.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/esp-clang.tar.xz -C /opt/esp-clang
-          CLANG=$(find /opt/esp-clang -type f -path '*/bin/clang' | head -1)
-          AR=$(command -v xtensa-esp32s3-elf-ar)
+          # Linux 包里的 bin/clang 可能是符号链接，find 不能只匹配 -type f
+          CLANG=$(find /opt/esp-clang -path '*/bin/clang' \( -type f -o -type l \) | head -1)
+          AR=$(command -v xtensa-esp32s3-elf-ar || true)
+          if [ -z "${AR:-}" ]; then
+            AR=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -type f -name 'xtensa-esp32s3-elf-ar' 2>/dev/null | head -1 || true)
+          fi
           echo "AR=$AR"; echo "CLANG=$CLANG"
           test -n "$AR"; test -n "$CLANG"
           "$CLANG" --version | head -1
