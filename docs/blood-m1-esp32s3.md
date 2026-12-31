@@ -84,6 +84,9 @@ BLOOD_M1_RESULT: PASS (pass=1822 fail=0)
   （双核 2 任务 4000 轮 = 16000 项差分，堆 delta=0）。TLS→全局降级意味着仍是单执行上下文，
   真·多任务并发（每任务独立 TLS）未实现。
 - **中断/DMA/ISR**：未验证（`@c_fn signal_safe` 等）。
-- **std 范围**：已验证分配器/str/Vec/`std.enc`/drop 胶水；`Map`/`std.sys`/`std.tasks`/线程与 panic unwind 未验证。
+- **std 范围**：已验证分配器/str/Vec/`std.enc`/drop 胶水（M1）；`std.tasks`（`par_map`/`scope`/`all`，
+  wasm32 内联 PoolTasks）、FFI 回调（`@indirect`、C→Blood 函数指针、回调内重入）与 panic unwind
+  （trap kind 9/4 经 C `setjmp/longjmp` 恢复）已在 M2 实板验证，见 `docs/blood-port-verification.md`。
+  `Map`/`std.sys` 仍未验证。
 - **工具链缺口**：Bridge 脚本（IR 改写 + rt 手术）目前在本机 `.workbuddy/blood/m0/`，若要长期使用应整理成
   可复现的工具链脚本并锁定 Blood `0.0.28`。
