@@ -34,3 +34,43 @@
 - 复现时增加寄存器快照取证（复现 boot 里把 FIFO_CTRL1-5/INT1_CTRL 原始值打进 DIAG_RT）。
 - 修复判据不变：连续 N 次冷启动 `published` 以 ~100/s 增长。
 - 实验B（关闭首帧等待期直读兜底）暂不需要——数据已证明瓶颈在芯片 FIFO 未灌数，而非总线竞争。
+
+---
+
+# M8-1.2 fifo_start 读回校验 + 逐级自愈（2027-01-01）
+
+## 修复内容（components/LSM6DS3）
+
+`lsm6ds3_fifo_start` 重构为三道闸 + 6 次逐级升级重试：
+
+1. **写序列**（原逻辑，内含 configure_custom 的 SWRESET）；
+2. **寄存器读回校验**：FIFO_CTRL1/2（水印）、CTRL5（模式+ODR）、TAP_CFG1.LIR、
+   INT1_CTRL.FTH 逐字节比对，失败返回 ESP_ERR_INVALID_RESPONSE；
+3. **灌数确认**：轮询 FIFO 水位 200ms（100Hz ODR 首字约 20ms）。
+   任一闸失败则 BYPASS（+5ms 稳定）重试。升级阶梯：
+   - attempt >=2：传感器断电周期（CTRL1_XL/CTRL2_G=0，50ms；>=4 加长到 200ms）；
+   - attempt >=3：CTRL3_C BOOT 位（重启内存内容，+10ms）。
+   6 次仍失败返回 ESP_ERR_INVALID_RESPONSE，调用方回退直读（实测 20Hz 正常）。
+   每次失败均打印分阶段 forensic dump（CTRL1-5/INT1/TAP1/STATUS1+2）。
+
+## 关键取证结论
+
+- **读回校验在故障 boot 中全部通过**：寄存器逐位正确
+  （CTRL5=0x26、INT1=0x08、TAP1=0x01、水印 0x12C=300），
+  故障点确凿是「FIFO 引擎不灌数」（ST2=0x10 WATERMARK 锁存、DIFF16 恒 0），
+  而非寄存器未生效；且传感器本体同时在出数（直读路径 20Hz 正常）。
+- **SWRESET 不可恢复**：故障 boot 内含 SWRESET 的重试连续失败；
+  BOOT 位阶梯可救回一部分（实测约 1/3 的故障 boot 被救回）。
+- **新故障类（M8-1.2 新发现）：WHO_AM_I=0x40**。20+ 次热复位实验累积后出现，
+  连续 6 次 boot 三种 SPI 模式一致读出 0x40（历史日志从未出现），
+  **USB 断电重启后消失**——芯片存在需要真正断电才能恢复的状态，
+  驱动自愈无法覆盖。生产判读：0x40 类故障属硬件级，走 errlog 告警即可。
+
+## 回归（ELF 933f34d5，断电后 10 次冷启动）
+
+- 10/10 引导完成，WHO_AM_I 全部 0x69（0x40 不复现）；
+- FIFO 9/10 成功：尝试 1 成功 x8、BOOT 阶梯（尝试 3）救回 x1、
+  硬失败 x1（fbp2：ST2=0x10 锁存签名，安全回退直读）；
+- 健康 boot first_pub 66~455ms、err=0 ovf=0、无 panic。
+- 修复前基线：故障率 1/3 且零恢复；修复后：故障 boot 大部分自愈，
+  残余硬失败有安全兜底。

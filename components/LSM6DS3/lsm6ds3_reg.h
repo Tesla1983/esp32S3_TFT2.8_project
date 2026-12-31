@@ -134,6 +134,7 @@ extern "C" {
 
 /* ---------------- CTRL3_C : 基本控制 ---------------- */
 #define LSM6DS3_CTRL3_SW_RESET     0x01u
+#define LSM6DS3_CTRL3_BOOT         0x80u   /* 重启内存内容（NVM→寄存器），SWRESET 无效时的更深复位 */
 
 /* ---------------- CTRL10_C : 嵌入式功能总开关 ---------------- */
 #define LSM6DS3_CTRL10_SIGN_MOTION_EN  0x01u
