@@ -43,5 +43,6 @@ Package {
         "blood_map_probe",
         "blood_sys_usleep",
         "blood_sys_clock_now",
+        "m1_sink_write",
     ] }
 }

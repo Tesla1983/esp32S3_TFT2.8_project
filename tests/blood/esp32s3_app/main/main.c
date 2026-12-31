@@ -911,6 +911,38 @@ static int test_executor(void)
     return ok;
 }
 
+/* ── M6.1 Sink：Blood deep_impl 每层把 Vec/str 内容落到 C 静态缓冲 ─────────────
+ * 数据经 FFI 逃逸到 C ⇒ 编译器无法把分配 DCE 掉；trap 后逐层校验内容即可证明
+ * 「资源确实存活到 trap 点」。 */
+#define M6_SINK_SLOTS 16
+#define M6_SINK_CAP   160
+static uint8_t g_sink[M6_SINK_SLOTS][M6_SINK_CAP];
+static uint32_t g_sink_len[M6_SINK_SLOTS];
+
+void m1_sink_write(uint32_t slot, const uint8_t *data, uint32_t len)
+{
+    if (slot < M6_SINK_SLOTS && data && len <= M6_SINK_CAP) {
+        memcpy(g_sink[slot], data, len);
+        g_sink_len[slot] = len;
+    } else if (slot < M6_SINK_SLOTS) {
+        g_sink_len[slot] = 0xFFFFFFFFu; /* 标记非法写入 */
+    }
+}
+
+/* 逐层校验：槽 2n = Vec 内容 ((n+i)%256)×64B；槽 2n+1 = 其大写 hex（128 字符） */
+static int m6_verify_sink(uint32_t depth)
+{
+    uint8_t raw[64];
+    char hex[160];
+    for (uint32_t n = 0; n <= depth; n++) {
+        for (int i = 0; i < 64; i++) raw[i] = (uint8_t)((n + (uint32_t)i) % 256u);
+        (void)lp_to_hex(raw, 64, hex, (uint16_t)sizeof(hex));
+        if (g_sink_len[2 * n] != 64u || memcmp(g_sink[2 * n], raw, 64) != 0) return 0;
+        if (g_sink_len[2 * n + 1] != 128u || memcmp(g_sink[2 * n + 1], hex, 128) != 0) return 0;
+    }
+    return 1;
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
  * M6：trap 恢复专项（多层调用 / 回调路径 / 锁责任）
  * ══════════════════════════════════════════════════════════════════════════ */
@@ -938,21 +970,46 @@ static void test_m6_trap_recovery(void)
     blood_bridge_trap_info_t ti;
     const uint8_t v[] = "123456789";
 
-    /* 多层调用 trap：深度 1..6，每层 Vec(64B)+str(~128B)。trap 后必须恢复。 */
+    /* M6.1 多层调用 trap：深度 1..6，每层 Vec(64B)+str(128 hex) 经 Sink 落地 C 缓冲。
+     * 三个硬断言：① trap 前确有堆分配（杜绝 DCE 空转）；② 逐层内容与期望一致
+     * （证明资源存活到 trap 点）；③ 泄漏量由分配器计数与堆差值交叉核对
+     * （drop 被跳过 ⇒ 有泄漏且有界；drop 已前置 ⇒ 零泄漏；两种都判为已知行为）。 */
     int deep_ok = 1;
     for (uint32_t depth = 1; depth <= 6; depth++) {
-        m6_deep_arg_t a = { .n = depth };
+        memset(g_sink, 0, sizeof(g_sink));
+        memset(g_sink_len, 0, sizeof(g_sink_len));
+        blood_bridge_alloc_counters_reset();
         size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        m6_deep_arg_t a = { .n = depth };
         int rc = blood_bridge_call(wrap_trap_deep, &a, &ti);
         size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-        if (!(ti.trapped == 1 && ti.trap_kind == 9)) {
+        blood_alloc_stats_t as;
+        blood_bridge_alloc_counters(&as);
+        uint32_t leaked_blocks = as.allocs - as.frees;
+        int64_t leaked_bytes = (int64_t)as.alloc_bytes - (int64_t)as.free_bytes;
+        int64_t heap_loss = (int64_t)h0 - (int64_t)h1;
+        int sink_ok = m6_verify_sink(depth);
+        if (!(ti.trapped == 1 && ti.trap_kind == 9 && as.allocs > 0 && sink_ok)) {
             deep_ok = 0;
-            printf("M6 deep(%lu): trapped=%d kind=%d rc=%d\n",
-                   (unsigned long)depth, ti.trapped, ti.trap_kind, rc);
+            printf("M6 deep(%lu): trapped=%d kind=%d rc=%d allocs=%lu sink_ok=%d\n",
+                   (unsigned long)depth, ti.trapped, ti.trap_kind, rc,
+                   (unsigned long)as.allocs, sink_ok);
+        }
+        int leak_ok = (leaked_blocks == 0 && heap_loss <= 64 && heap_loss >= -64) ||
+                      (leaked_blocks >= 2u * (depth + 1u) &&
+                       heap_loss >= leaked_bytes && heap_loss <= leaked_bytes + 64ll * (depth + 1ll));
+        if (!leak_ok) {
+            deep_ok = 0;
+            printf("M6 deep(%lu): leak accounting mismatch leaked_blocks=%lu leaked_bytes=%lld heap_loss=%lld\n",
+                   (unsigned long)depth, (unsigned long)leaked_blocks,
+                   (long long)leaked_bytes, (long long)heap_loss);
         }
         if (depth == 6) {
-            printf("M6 deep(6): trapped=%d kind=%d heap_leak=%d B（longjmp 跳过中间帧 drop，文档化限制）\n",
-                   ti.trapped, ti.trap_kind, (int)((int64_t)h0 - (int64_t)h1));
+            printf("M6 deep(6): trapped=%d kind=%d allocs=%lu frees=%lu leaked_blocks=%lu "
+                   "leaked_bytes=%lld heap_loss=%lld sink_ok=%d\n",
+                   ti.trapped, ti.trap_kind, (unsigned long)as.allocs,
+                   (unsigned long)as.frees, (unsigned long)leaked_blocks,
+                   (long long)leaked_bytes, (long long)heap_loss, sink_ok);
         }
     }
     ck(deep_ok, "m6_deep_trap_recover", 0, 0);
@@ -1297,7 +1354,7 @@ static uint64_t map_probe_model(uint32_t n)
     return sum;
 }
 
-static void test_map_and_sys(void)
+static void test_map_probes(void)
 {
     const uint32_t ns[] = { 1, 2, 5, 64, 200 };
     int map_ok = 1;
@@ -1324,6 +1381,11 @@ static void test_map_and_sys(void)
      * 失效，n>=5 trap kind=5，n>=500 连 trap 桥都无法恢复 ⇒ 不再继续探测）。
      * 结论与复现步骤见 docs/blood-m6-m7-esp32s3.md；升级 Blood 版本后须重测。 */
 
+}
+
+/* std.sys 验证（usleep / clock），独立统计 */
+static void test_std_sys(void)
+{
     /* std.sys.SleepSys：usleep 绑定 C usleep（IDF esp_libc，vTaskDelay 实现） */
     uint32_t tick0 = (uint32_t)xTaskGetTickCount();
     int32_t rc = blood_sys_usleep(60 * 1000); /* 60 ms */
@@ -1372,17 +1434,32 @@ void app_main(void)
     test_alloc_oom();
     int m4_pass = s_pass - p4, m4_fail = s_fail - f4;
 
+    /* M6：trap 恢复专项（直接调用部分） */
     int p6 = s_pass, f6 = s_fail;
     test_m6_trap_recovery();
-    test_lproto_full();
-    test_map_and_sys();
-    test_lproto_perf();
     int m6_pass = s_pass - p6, m6_fail = s_fail - f6;
 
+    /* M7：lora_proto 全量 Blood 化差分 + 公平性能 */
+    int p7 = s_pass, f7 = s_fail;
+    test_lproto_full();
+    test_lproto_perf();
+    int m7_pass = s_pass - p7, m7_fail = s_fail - f7;
+
+    /* std.sys（usleep/clock）与 std.Map（已知缺陷独立 verdict） */
+    int ps = s_pass, fs = s_fail;
+    test_map_probes();
+    test_std_sys();
+    int sys_pass = s_pass - ps, sys_fail = s_fail - fs;
+
+    /* M5：Executor；M6 锁责任（需 Executor，统计归 M6） */
     int p5 = s_pass, f5 = s_fail;
     int exec_ok = test_executor();
-    int m6_lock_ok = test_m6_lock_duty();
     int m5_pass = s_pass - p5, m5_fail = s_fail - f5;
+
+    int p6b = s_pass, f6b = s_fail;
+    int m6_lock_ok = test_m6_lock_duty();
+    m6_pass += s_pass - p6b;
+    m6_fail += s_fail - f6b;
 
     printf("checks: pass=%d fail=%d\n", s_pass, s_fail);
     printf("BLOOD_M2_RESULT: %s (pass=%d fail=%d conc_locked=%s)\n",
@@ -1395,8 +1472,10 @@ void app_main(void)
     printf("BLOOD_M6_RESULT: %s (pass=%d fail=%d lock_ok=%d)\n",
            (m6_fail == 0 && m6_lock_ok) ? "PASS" : "FAIL", m6_pass, m6_fail, m6_lock_ok);
     printf("BLOOD_M7_RESULT: %s (pass=%d fail=%d)\n",
-           (m6_fail == 0) ? "PASS" : "FAIL", m6_pass, m6_fail);
-    printf("BLOOD_MAP_RESULT: %s (known_fail=%d，VM 引擎对照通过)\n",
+           (m7_fail == 0) ? "PASS" : "FAIL", m7_pass, m7_fail);
+    printf("BLOOD_SYS_RESULT: %s (pass=%d fail=%d)\n",
+           (sys_fail == 0) ? "PASS" : "FAIL", sys_pass, sys_fail);
+    printf("BLOOD_MAP_RESULT: %s (known_fail=%d，VM 引擎对照通过；桥接缺陷待上游复核)\n",
            s_map_known_fail ? "FAIL" : "PASS", s_map_known_fail);
     fflush(stdout);
 

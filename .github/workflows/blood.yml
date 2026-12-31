@@ -5,12 +5,14 @@ on:
     branches: [ master ]
     paths:
       - 'tools/blood/**'
+      - 'components/blood_bridge/**'
       - 'tests/blood/**'
       - '.github/workflows/blood.yml'
   pull_request:
     branches: [ master ]
     paths:
       - 'tools/blood/**'
+      - 'components/blood_bridge/**'
       - 'tests/blood/**'
       - '.github/workflows/blood.yml'
   workflow_dispatch:

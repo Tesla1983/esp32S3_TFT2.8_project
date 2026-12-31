@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -120,10 +121,28 @@ def main(argv: list[str] | None = None) -> int:
 
         ver_out = run([str(blood), "--version"], cwd=HERE, what="blood --version").strip()
         first_line = ver_out.splitlines()[0] if ver_out else ""
-        if expected not in ver_out and not args.allow_version_mismatch:
+        # 严格版本匹配：`blood <semver> (#<commit>, store vintage #<vintage>)`
+        m = re.match(r"blood\s+(\S+)\s+\(#([0-9a-f]+),\s*store vintage #([0-9a-f]+)\)",
+                     first_line)
+        if not m:
+            raise BloodIRError(f"无法解析 blood --version 输出：{first_line!r}")
+        got_ver, got_commit, got_vintage = m.group(1), m.group(2), m.group(3)
+        lock_blood = lock["blood"]
+        if got_ver != expected and not args.allow_version_mismatch:
             raise BloodIRError(
-                f"Blood 版本不符：期望 {expected}（toolchain.lock.json），实际 {first_line!r}；"
-                "升级 Blood 必须先重新审计 IR 改写规则")
+                f"Blood 版本不符：期望 {expected}（toolchain.lock.json），实际 {got_ver!r}；"
+                "升级 Blood 必须先重新审计 IR 改写规则并重跑 M0–M7 实板验证")
+        if got_commit != lock_blood.get("commit") or got_vintage != lock_blood.get("store_vintage"):
+            raise BloodIRError(
+                f"Blood commit/vintage 不符：期望 {lock_blood.get('commit')}/"
+                f"{lock_blood.get('store_vintage')}，实际 {got_commit}/{got_vintage}")
+        # clang 版本核验（esp-clang --version 含 tag，如 esp-21.1.3_20260408）
+        clang_ver_full = run([clang, "--version"], cwd=HERE, what="clang --version")
+        clang_tag = lock["esp_clang"]["version"]
+        if clang_tag not in clang_ver_full and not args.allow_version_mismatch:
+            raise BloodIRError(
+                f"esp-clang 版本不符：期望包含 {clang_tag}（toolchain.lock.json），"
+                f"实际 {clang_ver_full.splitlines()[0]!r}")
 
         # ── 1. blood check ──────────────────────────────────────────────────
         run([str(blood), "check"], cwd=args.package, what="blood check")
@@ -176,6 +195,10 @@ def main(argv: list[str] | None = None) -> int:
             "entry": args.entry,
             "target": "wasm32-unknown-unknown -> xtensa-esp32s3-unknown-elf",
             "blood_cpu": "-mno-simd128",
+            "blood_xt_opt": os.environ.get("BLOOD_XT_OPT", "-O2"),
+            "blood_version_parsed": {"version": got_ver, "commit": got_commit,
+                                     "store_vintage": got_vintage},
+            "clang_version_full": clang_ver_full.strip().splitlines(),
             "shards": {
                 "total_ir": len(ir_files),
                 "compiled": len(objs),

@@ -1,6 +1,10 @@
 namespace m1_probe
 
 // FreeRTOS C ABI 通过 extern service 暴露给 Blood（符号在 package.blood 的 ffi 中登记）
+extern service Sink {
+    fn sink_write(slot: u32, data: [u8]) = "m1_sink_write"
+}
+
 extern service Rtos {
     fn delay_ticks(ticks: u32) = "m1_rtos_delay"
     fn tick_count() -> u32 = "m1_rtos_tick"
@@ -83,7 +87,7 @@ pub fn panic_after_alloc(data: [u8], x: u32) -> u32 {
 
 // --emit ir 需要唯一构建入口 main；它只负责让导出函数可达（板上不运行该 main）
 pub fn main() -> u8 {
-    provide { Rtos, std.sys.SleepSys } {
+    provide { Rtos, Sink, std.sys.SleepSys } {
         let b = [1u8, 2, 3]
         let out = [0u8, 0, 0, 0, 0, 0, 0, 0]
         let n = hex_encode(b, mut out)
@@ -353,13 +357,18 @@ pub fn abi_vec_sum(n: u32) -> u32 {
 // ══════════════════════════════════════════════════════════════════════════
 
 // 递归 n 层，每层持有 Vec(64B) + str(128 hex 字符，需堆)，到 0 层 assert trap。
-// longjmp 跳过所有中间帧 ⇒ 这些临时量的 drop 被跳过（泄漏量由 C 侧测量，文档化限制）。
-fn deep_impl(n: u32) -> u32 {
+// M6.1：每层把 Vec/str 内容经 Sink 回调落到 C 侧静态缓冲（数据逃逸 ⇒ 编译器无法
+// DCE 掉分配），trap 后由 C 逐层校验缓冲内容，证明资源确实存活到 trap 点；
+// drop 是否被跳过由分配器计数与堆差值硬断言判定（不再只是打印）。
+fn deep_impl(n: u32) -> u32 needs { Sink } {
     let v = Vec<u8>.with_capacity(64)
     for i in 0..64 {
         v.push(((n.to_u64() + i) % 256).to_u8())
     }
     let s = std.enc.hex_str_in(v.view_of(), std.enc.Case.Upper)
+    let sb = std.bytes.of_str(s)
+    Sink.sink_write(n * 2, v.view_of())
+    Sink.sink_write(n * 2 + 1, sb.view_of())
     if n == 0 {
         assert false
     }
@@ -367,7 +376,7 @@ fn deep_impl(n: u32) -> u32 {
 }
 
 @export("blood_trap_deep")
-pub fn trap_deep(n: u32) -> u32 {
+pub fn trap_deep(n: u32) -> u32 needs { Sink } {
     deep_impl(n)
 }
 

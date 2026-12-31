@@ -46,7 +46,6 @@ static exec_req_t s_slots[EXEC_SLOT_NUM];
 static TaskHandle_t s_task;
 static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
 static blood_executor_stats_t s_stats;
-static volatile int s_inited;
 
 static void executor_task(void *arg)
 {
@@ -73,25 +72,48 @@ static void executor_task(void *arg)
     }
 }
 
+static volatile int s_init_state; /* 0=未初始化 1=完成 <0=失败（含创建中拒绝并发） */
+
 int blood_executor_init(void)
 {
-    if (s_inited) return 0;
+    if (s_init_state == 1) return 0;             /* 已完成：幂等 */
+    if (s_init_state != 0) return s_init_state;  /* 失败或创建中：拒绝重复创建 */
+    s_init_state = -5;                           /* 占位：并发初始化直接拒绝 */
+    int rc = 0;
     s_req_q = xQueueCreate(EXEC_QUEUE_LEN, sizeof(exec_req_t *));
     s_free_q = xQueueCreate(EXEC_SLOT_NUM, sizeof(exec_req_t *));
-    if (!s_req_q || !s_free_q) return -1;
-    memset(&s_stats, 0, sizeof(s_stats));
-    for (int i = 0; i < EXEC_SLOT_NUM; i++) {
+    if (!s_req_q || !s_free_q) rc = -1;
+    for (int i = 0; rc == 0 && i < EXEC_SLOT_NUM; i++) {
         s_slots[i].done = xSemaphoreCreateBinary();
-        if (!s_slots[i].done) return -2;
-        exec_req_t *p = &s_slots[i];
-        if (xQueueSend(s_free_q, &p, 0) != pdTRUE) return -3;
+        if (!s_slots[i].done) rc = -2;
     }
-    BaseType_t ok = xTaskCreatePinnedToCore(executor_task, "blood_exec", BLOOD_EXECUTOR_STACK_BYTES,
-                                            NULL, BLOOD_EXECUTOR_PRIORITY, &s_task,
-                                            BLOOD_EXECUTOR_CORE);
-    if (ok != pdPASS) return -4;
-    s_inited = 1;
-    return 0;
+    if (rc == 0) {
+        for (int i = 0; i < EXEC_SLOT_NUM; i++) {
+            exec_req_t *p = &s_slots[i];
+            if (xQueueSend(s_free_q, &p, 0) != pdTRUE) { rc = -3; break; }
+        }
+    }
+    if (rc == 0) {
+        BaseType_t ok = xTaskCreatePinnedToCore(executor_task, "blood_exec",
+                                                BLOOD_EXECUTOR_STACK_BYTES, NULL,
+                                                BLOOD_EXECUTOR_PRIORITY, &s_task,
+                                                BLOOD_EXECUTOR_CORE);
+        if (ok != pdPASS) rc = -4;
+    }
+    if (rc == 0) {
+        memset(&s_stats, 0, sizeof(s_stats));
+        s_init_state = 1;
+        return 0;
+    }
+    /* 回滚：逆序销毁已创建资源，保持失败态（再次调用返回同一错误码） */
+    if (s_task) { vTaskDelete(s_task); s_task = NULL; }
+    for (int i = 0; i < EXEC_SLOT_NUM; i++) {
+        if (s_slots[i].done) { vSemaphoreDelete(s_slots[i].done); s_slots[i].done = NULL; }
+    }
+    if (s_free_q) { vQueueDelete(s_free_q); s_free_q = NULL; }
+    if (s_req_q) { vQueueDelete(s_req_q); s_req_q = NULL; }
+    s_init_state = rc;
+    return rc;
 }
 
 int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info)
@@ -99,7 +121,7 @@ int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t
     blood_bridge_trap_info_t reject;
     memset(&reject, 0, sizeof(reject));
     reject.trapped = -1;
-    if (!s_inited || !fn) {
+    if (s_init_state != 1 || !fn) {
         if (info) *info = reject;
         return 0;
     }

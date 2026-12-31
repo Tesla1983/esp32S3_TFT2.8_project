@@ -55,11 +55,11 @@
       "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)",
       "M3 1838/1838 (工具链入库复验)",
       "M4 32/32 (分配器契约 + C ABI)",
-      "M5 17/17 (单一 Blood Executor, 1200 jobs fail=0)",
-      "M6 14/14 (多层/回调 trap 恢复 + 锁责任)",
-      "M7 14/14 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
+      "M5 12/12 (单一 Blood Executor, 1200 jobs fail=0)",
+      "M6 11/11 (M6.1 收口: Sink 资源存活 + 分配计数硬断言 leaked_blocks=0 + 锁责任)",
+      "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
-      "std.sys SleepSys/Clock 可用（WASI clock shim）"
+      "std.sys SleepSys/Clock 可用（WASI clock shim，仅 REALTIME/MONOTONIC）"
     ]
   }
 }

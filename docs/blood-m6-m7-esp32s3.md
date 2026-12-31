@@ -94,3 +94,33 @@ BLOOD_MAP_RESULT: FAIL (known_fail=1，VM 引擎对照通过)
 4. `std.sys` 仅 `SleepSys`（usleep）与 `Clock`（经 WASI shim）可用；Process/Fs/Env 不适用。
 5. 性能：Blood 在 Xtensa 上比同优化等级 C 慢 4–7.5×（crc/build/parse 实测）；按互操作收益而非性能决策。
 6. 小结构体 C ABI 走指针；40 B 以上大结构体 byval/sret 与 C 一致（M4）。
+
+
+## 8. M6.1 收口与审计响应（3036937 审计后，2026-12-31）
+
+上游审计判定「M6 暂缓关闭：深层 trap 的资源回收证据不足」。复核后**成立且比审计更严重**：
+IR 取证发现原 `deep_impl` 中 **allocs=0**——Vec/str 因结果未被使用被编译器整体 DCE 掉，
+"资源跨越 trap 点"的前提不成立，`heap_leak=0` 只是空转测试的副产品。
+
+### 修复（全部实板复验，ELF `a8f9cf7f35e0...`，`checks: pass=1901 fail=0`）
+
+| 审计项 | 处置 | 实测 |
+|---|---|---|
+| M6.1 资源存活验证 | `deep_impl` 每层把 Vec/str 内容经新增 `Sink` extern service（`m1_sink_write`）落到 C 侧静态缓冲（数据逃逸 ⇒ 无法 DCE）；trap 后逐层校验 7 层 ×（64B 原始 + 128 字符大写 hex）内容 | `sink_ok=1`，`allocs=21`（7 层 × Vec grow + str + of_str） |
+| M6.1 资源回收验证 | `blood_bridge` 分配器增加活动计数（`blood_bridge_alloc_counters[_reset]`：次数+字节数）；泄漏判据改为**硬断言**：`drop 跳过 ⇒ leaked_blocks ≥ 2(depth+1) 且 heap_loss ∈ [leaked_bytes, leaked_bytes+64×(depth+1)]`；`drop 前置 ⇒ 零泄漏`。两种都判定，不再只打印 | `allocs=21 frees=21 leaked_blocks=0 leaked_bytes=0 heap_loss=0` ⇒ **drop 全部入账，零泄漏（计数证明，非推断）** |
+| M6.1 恢复边界 | 维持「受控 trap 捕获」口径（非通用 unwind）；已在文档与 `blood_trap.c` 注释中明确：恢复仅限同一任务、Executor 模型内；深层 trap 经 `blood_bridge_call` 捕获，跨任务/中断禁止 | 深度 1..6 全部恢复，后续 crc `0x29B1` |
+| P1 Executor 初始化回滚/幂等 | `blood_executor_init()` 改为一次性状态机（0/1/<0），创建中并发调用直接拒绝；失败路径逆序销毁 task/信号量/队列并保持失败态 | 代码评审通过；正式集成（M5.1）时实板验证失败注入 |
+| P1 CI 路径漏 `components/blood_bridge/**` | `blood.yml` push/PR 两个触发器的 paths 均已补上 | YAML 校验通过 |
+| P2 版本子串匹配 | `build_esp32s3.py` 严格解析 `blood <ver> (#<commit>, store vintage #<vintage>)`，与 lock 的 version/commit/vintage 三元组精确比对；esp-clang 校验 `--version` 输出含 lock tag | 构建/清单实测通过 |
+| P2 清单缺 clang 版本与优化档 | manifest 新增 `blood_xt_opt`、`blood_version_parsed{version,commit,store_vintage}`、`clang_version_full` | manifest 实测：`blood_xt_opt=-O2`、`0.0.28/905363dd/b6a0044a`、`clang version 21.1.3 (…esp-21.1.3_20260408)` |
+| P2 M6/M7 计数混用、锁责任计入 M5 | app_main 按里程碑独立统计：M6=trap 恢复+锁责任、M7=lproto、SYS=usleep/clock、M5=Executor、Map 独立 known-fail | 结果行：M5 12 / M6 11(+lock) / M7 6 / SYS 2 全 PASS |
+| P2 WASI clock ID 未收敛 | `__wasi_clock_time_get` 只接受 REALTIME(0)/MONOTONIC(1)，其余返回 `WASI_ERRNO_INVAL(28)` | 代码评审通过 |
+
+### Executor 调度适配（M5.1，正式集成前必须完成，本轮仅记录不动默认值）
+
+审计指出的调度冲突成立：Executor 默认 priority 6 / core 1，高于主线 `sensor_display_task`(core1,p3)
+与 `imu_source_task`(core1,p2)；且主线内部堆稳态仅 88 KB/最大块 31 KB，Executor 12 KB 栈 +
+队列/信号量目前为动态创建。**约束已写入 `components/blood_bridge/include/blood_bridge.h` 与本节**：
+正式接入前必须按真实任务结构重新评估 core/priority、验证 IMU 20Hz 节拍/FIFO/最大空闲块，
+且业务任务不得在持有 LVGL/SPI 等 Executor 回调路径所需锁时阻塞等待 `blood_executor_run()`。
+默认参数保持不变（测试工程结论不适用于整机），改动留待 M8 影子集成时以实测数据决定。

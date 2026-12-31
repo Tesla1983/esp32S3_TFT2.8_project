@@ -20,7 +20,7 @@
 | M3 | 桥接工具链入库（`tools/blood/`）+ 探针包/测试工程入库（`tests/blood/`）+ `toolchain.lock.json` + CI；用仓库内统一入口重建 `libblood.a` 并实板复跑 M2 | **1838 / 1838 PASS**（同一探针 + 新工具链版本自检） | `e720dc4f88...` |
 | M4 | 分配器契约（8 字节对齐/calloc 溢出/realloc 失败保旧指针/混合尺寸碎片/OOM→trap kind=7 可恢复）+ C ABI（i64/u64、f32/f64、struct 指针与 40B 大结构体 byval/sret、`@repr(C,u8)` enum、slice/hex/Vec 边界）；垫片迁入 `components/blood_bridge` | **M4 32 / 32 PASS**（`BLOOD_M4_RESULT: PASS`） | `b75495824b...` |
 | M5 | 单一 Blood Executor（FreeRTOS 单任务 + 8 深请求队列 + 静态槽位，`blood_bridge_call` 捕获 trap）：3 业务任务 1200 次提交 CRC/hex 差分、trap job（kind=9）恢复、统计与栈高水位 | **M5 12 / 12 PASS**，1200/1200 `fail=0 traps=0 heap_delta=0`，栈高水位 8508/12288 B | 同上 |
-| M6 | trap 恢复专项：多层调用（深 1..6，每层 Vec+str）trap、回调路径 trap（Blood→C→Blood）、200 轮恢复耐久、锁责任（双核业务任务持锁提交含 trap job，调用方释放锁） | **M6 PASS**（deep/via_cb kind=9 全捕获恢复，endurance heap_delta=0；lock duty 200 项 `fail=0 traps_delta=26` 无死锁） | `41b8fe081c...` |
+| M6 | trap 恢复专项（M6.1 收口）：多层调用（深 1..6，每层 Vec+str 经 Sink 落地 C 缓冲阻止 DCE，逐层内容校验证明资源存活）、回调路径 trap、200 轮耐久、锁责任；泄漏判据为分配器计数+堆差值**硬断言** | **M6 PASS**：`deep(6) allocs=21 frees=21 leaked_blocks=0 heap_loss=0 sink_ok=1`（drop 全部入账，计数证明零泄漏）；via_cb kind=9；lock duty 200 项 `fail=0 traps_delta=26` 无死锁 | `a8f9cf7f35...` |
 | M7 | `lora_proto` 全量 Blood 化（crc16/build/parse/seq_newer/to_hex/from_hex）随机帧+损坏帧+回绕差分；**同 `-O2` 公平性能对比** | **M7 PASS**（1500 帧 build/parse 逐位一致、损坏帧一致拒绝、回绕表一致）；性能：C 2/4/5 µs vs Blood 15/19/20 µs（crc/build/parse，**Blood 慢 4–7.5×**） | 同上 |
 | Map | `std.Map<u64,u64>` 插入/查找/删除/len/contains | **桥接缺陷，不可用**：VM 引擎全过，实板 insert 后 len 正确但 lookup/find 失效，n≥5 trap kind=5，n≥500 连 trap 桥都无法恢复（-O2/-O1 均复现）；禁用并待上游复核 | 同上 |
 | std.sys | `SleepSys`（usleep）与 `Clock.Live`（经 WASI clock shim） | 可用：usleep 60ms→tick+7；clock 单调 Δ≈99.88ms/100ms（ns）；Process/Fs/Env 不适用裸机 | 同上 |

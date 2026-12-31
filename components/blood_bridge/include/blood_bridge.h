@@ -28,6 +28,18 @@ void  m1_blood_free8(void *p);
  * -1 = 关闭。仅用于 OOM / realloc 失败路径测试。 */
 void blood_bridge_alloc_fail_after(int n);
 
+/* 分配器活动计数（M6.1 资源回收验收）：成功分配/释放的次数与字节数。
+ * realloc 记为 1 alloc + 1 free（内部走 malloc8+free8）。 */
+typedef struct {
+    uint32_t allocs;
+    uint32_t frees;
+    uint64_t alloc_bytes;
+    uint64_t free_bytes;
+} blood_alloc_stats_t;
+
+void blood_bridge_alloc_counters(blood_alloc_stats_t *out);
+void blood_bridge_alloc_counters_reset(void);
+
 /* ── RTOS 服务垫片（Blood extern service Rtos 绑定符号） ─────────────────── */
 void     m1_rtos_delay(uint32_t ticks);
 uint32_t m1_rtos_tick(void);

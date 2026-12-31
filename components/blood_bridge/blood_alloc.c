@@ -14,6 +14,27 @@
 /* 故障注入：-1 = 关闭；>=0 = 允许 n 次成功后，之后持续失败（测试用） */
 static volatile int s_fail_after = -1;
 
+/* 活动计数（M6.1）：成功分配/释放的次数与字节数；单 Blood 执行上下文内无需加锁 */
+static volatile uint32_t s_alloc_cnt, s_free_cnt;
+static volatile uint64_t s_alloc_bytes, s_free_bytes;
+
+void blood_bridge_alloc_counters(blood_alloc_stats_t *out)
+{
+    if (!out) return;
+    out->allocs = s_alloc_cnt;
+    out->frees = s_free_cnt;
+    out->alloc_bytes = s_alloc_bytes;
+    out->free_bytes = s_free_bytes;
+}
+
+void blood_bridge_alloc_counters_reset(void)
+{
+    s_alloc_cnt = 0;
+    s_free_cnt = 0;
+    s_alloc_bytes = 0;
+    s_free_bytes = 0;
+}
+
 static bool alloc_should_fail(void)
 {
     int n = s_fail_after;
@@ -33,25 +54,42 @@ void *m1_blood_alloc(uint32_t size, uint32_t align)
     if (align < 8u) align = 8u;
     if ((align & (align - 1u)) != 0u) align = 8u; /* 非 2 的幂退化到硬约束最小值 */
     if (alloc_should_fail()) return NULL;
-    return heap_caps_aligned_alloc((size_t)align, (size_t)(size ? size : 1u),
-                                   MALLOC_CAP_8BIT);
+    void *p = heap_caps_aligned_alloc((size_t)align, (size_t)(size ? size : 1u),
+                                      MALLOC_CAP_8BIT);
+    if (p) {
+        s_alloc_cnt++;
+        s_alloc_bytes += size ? size : 1u;
+    }
+    return p;
 }
 
 void m1_blood_free(void *p, uint32_t size)
 {
-    (void)size;
-    if (p) heap_caps_free(p);
+    if (p) {
+        s_free_cnt++;
+        s_free_bytes += size;
+        heap_caps_free(p);
+    }
 }
 
 void *m1_blood_malloc8(uint32_t size)
 {
     if (alloc_should_fail()) return NULL;
-    return heap_caps_aligned_alloc(8, size ? (size_t)size : 1u, MALLOC_CAP_8BIT);
+    void *p = heap_caps_aligned_alloc(8, size ? (size_t)size : 1u, MALLOC_CAP_8BIT);
+    if (p) {
+        s_alloc_cnt++;
+        s_alloc_bytes += size ? size : 1u;
+    }
+    return p;
 }
 
 void m1_blood_free8(void *p)
 {
-    if (p) heap_caps_free(p);
+    if (p) {
+        s_free_cnt++;
+        s_free_bytes += heap_caps_get_allocated_size(p);
+        heap_caps_free(p);
+    }
 }
 
 void *m1_blood_calloc8(uint32_t n, uint32_t size)

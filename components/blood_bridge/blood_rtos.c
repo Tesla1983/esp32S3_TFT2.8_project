@@ -35,10 +35,14 @@ int32_t __wasi_clock_time_get(uint32_t clock_id, uint64_t precision, uint64_t *o
 {
     (void)precision;
     if (!out) return 28; /* WASI_ERRNO_INVAL */
+    /* 只接受 REALTIME(0)/MONOTONIC(1)；PROCESS_CPUTIME(2)/THREAD_CPUTIME(3) 等
+     * 裸机上无语义，明确拒绝而不是静默给出错误时间。 */
     if (clock_id == 0u) {
         *out = (uint64_t)time(NULL) * 1000000000ull;
-    } else {
+    } else if (clock_id == 1u) {
         *out = (uint64_t)esp_timer_get_time() * 1000ull;
+    } else {
+        return 28; /* WASI_ERRNO_INVAL */
     }
     return 0;
 }
