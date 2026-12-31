@@ -1,0 +1,24 @@
+Package {
+    name: "m1_probe"
+    version: "0.1.0"
+    ffi: Ffi { symbols: [
+        "blood_hex_encode",
+        "blood_crc_vec",
+        "blood_rtos_task",
+        "blood_rtos_tick",
+        "blood_rtos_delay",
+        "m1_rtos_delay",
+        "m1_rtos_tick",
+        "m1_rtos_sem_take",
+        "m1_rtos_sem_give",
+        "@indirect",
+        "blood_tasks_par_sum",
+        "blood_tasks_scope",
+        "blood_tasks_all",
+        "blood_call_cb",
+        "blood_cb_target",
+        "blood_panic_assert",
+        "blood_panic_bounds",
+        "blood_panic_after_alloc",
+    ] }
+}

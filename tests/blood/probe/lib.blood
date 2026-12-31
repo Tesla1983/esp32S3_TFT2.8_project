@@ -1,0 +1,200 @@
+namespace m1_probe
+
+// FreeRTOS C ABI 通过 extern service 暴露给 Blood（符号在 package.blood 的 ffi 中登记）
+extern service Rtos {
+    fn delay_ticks(ticks: u32) = "m1_rtos_delay"
+    fn tick_count() -> u32 = "m1_rtos_tick"
+    fn sem_take(handle: u32, ticks: u32) -> i32 = "m1_rtos_sem_take"
+    fn sem_give(handle: u32) -> i32 = "m1_rtos_sem_give"
+}
+
+// ── std：str 分配（std.enc.hex_str）+ 写入调用方缓冲 ───────────────────────────
+@export("blood_hex_encode")
+pub fn hex_encode(data: [u8], mut out: [u8]) -> u32 {
+    let s = std.enc.hex_str_in(data, std.enc.Case.Upper)
+    let n = s.len()
+    if n > out.len() {
+        return 0
+    }
+    for i in 0..n {
+        out[i] = s.byte(i)
+    }
+    n.to_u32()
+}
+
+// ── std：Vec<u8> 堆分配 + CRC ────────────────────────────────────────────────
+@export("blood_crc_vec")
+pub fn crc_vec(data: [u8]) -> u16 {
+    let v = Vec<u8>.with_capacity(data.len() + 8)
+    for i in 0..data.len() {
+        v.push(data[i])
+    }
+    let crc: u16 = 0xFFFF
+    for i in 0..v.len() {
+        crc ^= (v[i].to_u16() << 8)
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+// ── RTOS：FreeRTOS tick/延时/二值信号量（在 C 创建的 FreeRTOS 任务里运行）──────
+@export("blood_rtos_tick")
+pub fn rtos_tick() -> u32 needs { Rtos } {
+    Rtos.tick_count()
+}
+
+@export("blood_rtos_delay")
+pub fn rtos_delay(ticks: u32) needs { Rtos } {
+    Rtos.delay_ticks(ticks)
+}
+
+@export("blood_rtos_task")
+pub fn rtos_task(loops: u32, sem: u32, mut ticks_out: [u32]) -> u32 needs { Rtos } {
+    let done: u32 = 0
+    for i in 0..loops.to_u64() {
+        if Rtos.sem_take(sem, 0xFFFFFFFF) != 1 {
+            break
+        }
+        Rtos.delay_ticks(10)
+        if i < ticks_out.len() {
+            ticks_out[i] = Rtos.tick_count()
+        }
+        if Rtos.sem_give(sem) != 1 {
+            break
+        }
+        done += 1
+    }
+    done
+}
+
+
+@export("blood_panic_after_alloc")
+pub fn panic_after_alloc(data: [u8], x: u32) -> u32 {
+    let s = std.enc.hex_str_in(data, std.enc.Case.Upper)
+    assert x != 0
+    s.len().to_u32()
+}
+
+// --emit ir 需要唯一构建入口 main；它只负责让导出函数可达（板上不运行该 main）
+pub fn main() -> u8 {
+    provide { Rtos } {
+        let b = [1u8, 2, 3]
+        let out = [0u8, 0, 0, 0, 0, 0, 0, 0]
+        let n = hex_encode(b, mut out)
+        let c = crc_vec(b)
+        let t = [0u32, 0, 0, 0]
+        let d = rtos_task(1, 0, mut t)
+        let tk = rtos_tick()
+        rtos_delay(1)
+        let s1 = tasks_par_sum(b)
+        let s2 = tasks_scope(1)
+        let s3 = tasks_all(1)
+        let cb = call_cb(0, 1)
+        let ct = cb_target(2)
+        let pa = panic_assert(1)
+        let pb = panic_bounds(0)
+        let p2 = panic_after_alloc(b, 1)
+        ((n + c.to_u32() + d + tk + s1.to_u32() + s2 + s3 + cb + ct + pa + pb + p2) & 1).to_u8()
+    }
+}
+
+test "hex encode matches std" {
+    let b = [0xDEu8, 0xAD, 0xBE, 0xEF]
+    let out = [0u8, 0, 0, 0, 0, 0, 0, 0]
+    assert hex_encode(b, mut out) == 8
+    assert out[0] == 0x44u8
+    assert out[1] == 0x45u8
+}
+
+test "crc over Vec" {
+    let b = [0x31u8, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
+    assert crc_vec(b) == 0x29B1
+}
+
+// ── std.tasks：结构化并发（wasm32 目标下 PoolTasks 内联、width()==1）────────────
+fn popcount8(b: u8) -> u64 {
+    let v = b.to_u64()
+    let c = 0
+    for bit in 0..8 {
+        if (v >> bit) % 2 == 1 { c += 1 }
+    }
+    c
+}
+
+fn tasks_sum_impl(data: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let counts = std.tasks.par_map(data, popcount8)
+    let sum = 0
+    for c in counts { sum += c }
+    sum
+}
+
+@export("blood_tasks_par_sum")
+pub fn tasks_par_sum(data: [u8]) -> u64 {
+    provide { std.tasks.PoolTasks } {
+        tasks_sum_impl(data)
+    }
+}
+
+fn tasks_scope_impl(x: u32) -> u32 needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { x * 2 }
+        let v = std.tasks.Task.join_ok(move t)
+        v + 1
+    }
+}
+
+@export("blood_tasks_scope")
+pub fn tasks_scope(x: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        tasks_scope_impl(x)
+    }
+}
+
+fn tasks_all_impl(x: u32) -> u32 needs { std.tasks.Tasks } {
+    let (a, b) = all { x * 2, x + 3 }
+    a + b
+}
+
+@export("blood_tasks_all")
+pub fn tasks_all(x: u32) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        tasks_all_impl(x)
+    }
+}
+
+// ── 回调：Blood 通过 @indirect 调用 C 函数指针 ────────────────────────────────
+extern service CbIndirect {
+    @indirect fn call_fn(fp: u64, x: u32) -> u32
+}
+
+@export("blood_call_cb")
+pub fn call_cb(fp: u64, x: u32) -> u32 {
+    provide { std.Unsafe, CbIndirect } {
+        CbIndirect.call_fn(fp, x)
+    }
+}
+
+// ── 回调：C 直接取 Blood 导出符号地址当函数指针调用 ────────────────────────────
+@export("blood_cb_target")
+pub fn cb_target(x: u32) -> u32 {
+    x * 3 + 1
+}
+
+// ── trap 探针：assert / 越界 ────────────────────────────────────────────────
+@export("blood_panic_assert")
+pub fn panic_assert(x: u32) -> u32 {
+    assert x != 0
+    x
+}
+
+@export("blood_panic_bounds")
+pub fn panic_bounds(i: u64) -> u32 {
+    let a = [10u32, 20, 30]
+    a[i]
+}

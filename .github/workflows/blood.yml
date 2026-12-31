@@ -1,0 +1,103 @@
+name: Blood Bridge (ESP32-S3)
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'tools/blood/**'
+      - 'tests/blood/**'
+      - '.github/workflows/blood.yml'
+  pull_request:
+    branches: [ master ]
+    paths:
+      - 'tools/blood/**'
+      - 'tests/blood/**'
+      - '.github/workflows/blood.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ── Blood 0.0.28 → wasm32 IR → Xtensa → ESP-IDF 固件（只构建，不烧录）──────
+  blood-build:
+    name: Blood 0.0.28 → libblood.a → ESP32-S3 test firmware
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28 (pinned SHA256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/blood
+          curl -sSL --retry 5 --retry-delay 5 \
+            -o /tmp/blood-0.0.28-linux-x86_64.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood-0.0.28-linux-x86_64.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood-0.0.28-linux-x86_64.tar.gz -C /opt/blood
+          BLOOD=$(find /opt/blood -type f -name blood -perm -u+x | head -1)
+          test -n "$BLOOD"
+          "$BLOOD" --version
+          echo "BLOOD_BIN=$BLOOD" >> "$GITHUB_ENV"
+
+      - name: Locate esp-clang and xtensa ar
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          AR=$(command -v xtensa-esp32s3-elf-ar)
+          CLANG=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -maxdepth 8 -type f -path "*esp-clang*/bin/clang" 2>/dev/null | head -1 || true)
+          if [ -z "$CLANG" ]; then
+            echo "esp-clang not found in image, installing via idf_tools.py ..."
+            python "$IDF_PATH/tools/idf_tools.py" install esp-clang
+            CLANG=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -maxdepth 8 -type f -path "*esp-clang*/bin/clang" 2>/dev/null | head -1 || true)
+          fi
+          echo "AR=$AR"; echo "CLANG=$CLANG"
+          test -n "$AR"; test -n "$CLANG"
+          echo "XTENSA_AR=$AR" >> "$GITHUB_ENV"
+          echo "ESP_CLANG=$CLANG" >> "$GITHUB_ENV"
+
+      - name: Build libblood.a (strict IR rewrite + rt surgery)
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          python tools/blood/build_esp32s3.py \
+            --blood "$BLOOD_BIN" \
+            --package tests/blood/probe \
+            --entry m1_probe.main \
+            --work .workbuddy/blood/build \
+            --out tests/blood/esp32s3_app/blood/libblood.a \
+            --clang "$ESP_CLANG" \
+            --ar "$XTENSA_AR"
+          cp .workbuddy/blood/build/build_manifest.json dist_blood_build_manifest.json
+
+      - name: Build ESP32-S3 Blood test firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          cd tests/blood/esp32s3_app
+          idf.py set-target esp32s3 build
+          ls -la build/blood_m1_test.bin build/blood_m1_test.elf
+          python -m esptool --chip esp32s3 image-info build/blood_m1_test.bin \
+            | grep -E '^(Project name|App version|ELF file SHA256):' > identity.txt || true
+
+      - name: Upload Blood build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-esp32s3-${{ github.sha }}
+          retention-days: 30
+          path: |
+            tests/blood/esp32s3_app/blood/libblood.a
+            tests/blood/esp32s3_app/build/blood_m1_test.bin
+            tests/blood/esp32s3_app/identity.txt
+            dist_blood_build_manifest.json

@@ -99,8 +99,11 @@ conc_task(main.c:329) ← vPortTaskWrapper`，与 `__blood_wasm_latch` 重入闸
 ## 5. 集成约束（写进任何 Blood 使用处）
 
 1. **所有 Blood 导出函数调用必须经同一把全局互斥量串行化**（在 C 包装层取/放锁）；不能两个任务
-   同时进入 Blood 代码。Blood 内部若通过 FFI 回调 C 再回调 Blood 导出，同样会被 latch trap
-   （`__blood_wasm_enter` 重入即 trap），属运行时既有语义，不额外支持。
+   同时进入 Blood 代码。**单层 FFI 回调重入已在 M2 复核**：Blood 经 `@indirect` 调 C 函数指针，
+   C 回调内再调 Blood 导出走 `__blood_wasm_host_enter/leave` 嵌套语义，实测通过（`CALLBACKS:
+   reenter_crc=4504`）。注意区分：**两个任务各自同时进入 Blood 导出**仍触发 latch trap，
+   必须互斥量串行；多层嵌套回调 / 回调重入路径上发生 trap / 多任务同时回调未验证
+   （见 `docs/blood-port-verification.md`）。
 2. 不能在 ISR 中调用 Blood（latch + 互斥量都不允许）。
 3. 降级的 TLS 全局 = 单 Blood 执行上下文；若要真·多任务并发，需要恢复每任务 TLS（或把全局改成
    按任务切换的上下文），当前未实现。
@@ -108,6 +111,8 @@ conc_task(main.c:329) ← vPortTaskWrapper`，与 `__blood_wasm_latch` 重入闸
 
 ## 6. 遗留（未验证）
 
-- `std.tasks`、回调、panic unwind、`Map`、`std.sys`。
-- 中断/DMA 场景。
+- M2 已复核：`std.tasks`（wasm32 内联 `PoolTasks`，`width()==1`）、单层 FFI 回调重入、
+  **受控 trap 捕获/返回**（C 侧 `setjmp/longjmp`；非通用 panic unwind）。仍未验证：`Map`、
+  `std.sys`、`@c_fn signal_safe`、多层回调嵌套/重入路径上的 trap 清理、trap 恢复后的锁/资源责任。
+- 中断/DMA 场景（ISR 禁止进入 Blood）。
 - 真并发（每任务独立 TLS 上下文）未实现，仅验证了「全局锁串行化」这一可用形态。

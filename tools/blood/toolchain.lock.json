@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "note": "Blood → ESP32-S3 桥接工具链锁（实测版本，升级任意一项前须重跑 M0/M1/M2/M3 实板验证）",
+  "blood": {
+    "version": "0.0.28",
+    "commit": "905363dd",
+    "store_vintage": "b6a0044a",
+    "release_url": "https://github.com/anomalyco/blood/releases/download/v0.0.28/",
+    "artifacts": {
+      "windows-x86_64": {
+        "file": "blood-0.0.28-windows-x86_64.zip",
+        "sha256": "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+      },
+      "linux-x86_64": {
+        "file": "blood-0.0.28-linux-x86_64.tar.gz",
+        "sha256": "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+      },
+      "macos-arm64": {
+        "file": "blood-0.0.28-macos-arm64.tar.gz",
+        "sha256": "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+      }
+    }
+  },
+  "esp_clang": {
+    "version": "esp-21.1.3_20260408",
+    "target": "xtensa-esp32s3-elf",
+    "triple": "xtensa-esp32s3-unknown-elf",
+    "datalayout": "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32",
+    "flags": ["-O2", "-mtext-section-literals", "-ffunction-sections", "-fdata-sections"],
+    "notes": "IDF v6.1 配套 esp-clang；lld 不支持 xtensa triple，最终链接用 IDF 的 bfd ld"
+  },
+  "xtensa_gcc": {
+    "version": "esp-15.2.0_20251204",
+    "ar": "xtensa-esp32s3-elf-ar",
+    "nm": "xtensa-esp32s3-elf-nm"
+  },
+  "esp_idf": {
+    "version": "v6.1",
+    "docker_image": "espressif/idf:v6.1"
+  },
+  "verified_with": {
+    "probe_package": "tests/blood/probe (m1_probe, entry m1_probe.main)",
+    "ir_shards": 36,
+    "compiled_shards": 35,
+    "rt_shards": 1,
+    "tests": ["M0 5757/5757", "M1 1822/1822", "M1 并发 16000/16000 (互斥量串行)",
+              "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)"]
+  }
+}

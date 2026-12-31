@@ -2,9 +2,11 @@
 
 > 结论：**Blood 0.0.28 的代码可以在 ESP32-S3（ESP-IDF v6.1）上编译、链接并实板运行**——
 > 纯函数（M0）、`std` 堆分配 + FreeRTOS（M1）、受限并发（全局锁）、`std.tasks`、FFI 回调、
-> trap 可恢复（panic unwind）全部实板差分通过。路径是「Blood 出 wasm32 LLVM IR → 离线改写 →
-> esp-clang 编 Xtensa 对象 → IDF 链接」；**Blood 官方无 Xtensa 目标**，全程未改 Blood 编译器、
-> 未改 IDF、未改主线固件源码（`d3d6644` / ELF `b1d8bcfda...` 保持原样，16 MB 整片备份已恢复）。
+> 受控 trap 捕获/返回（C 侧 `setjmp/longjmp`，**非通用 panic unwind**）全部实板差分通过。
+> 路径是「Blood 出 wasm32 LLVM IR → 离线改写 → esp-clang 编 Xtensa 对象 → IDF 链接」；
+> **Blood 官方无 Xtensa 目标**，全程未改 Blood 编译器、未改 IDF、未改主线固件源码
+> （`d3d6644` / ELF `b1d8bcfda...` 保持原样）。桥接工具链已入库：
+> `tools/blood/`（构建）+ `tests/blood/`（探针包与最小测试工程），详见第 2.1 节。
 
 ## 1. 验证矩阵（全部实板，串口实测）
 
@@ -13,7 +15,8 @@
 | M0 | `lora_proto` 纯函数（`blood_probe_add` / `blood_lp_crc16`，与 C 参照逐位差分） | **5757 / 5757 PASS**，`BLOOD_M0_RESULT: PASS` | `698e2e25c0...` |
 | M1 | `std.enc.hex_str_in`（str 堆分配）、`Vec<u8>` 堆分配/释放；FreeRTOS tick/delay/信号量/任务 | **1822 / 1822 PASS**，200 轮堆 delta=0，`BLOOD_M1_RESULT: PASS` | `3adcff246a...` |
 | M1 并发 | TLS 已降级为全局：无锁双核并发 **启动即 `IllegalInstruction` panic**（`__blood_wasm_latch` 重入闸）；加全局互斥量串行化每次导出调用 | **16000 / 16000 PASS**，fail=0，heap_delta=0 | 同上 |
-| M2 | `std.tasks`（`par_map`/`scope`+`fork`/`all`）；FFI 回调（`@indirect` C 函数指针、C 回调内再进 Blood、C 取导出符号地址）；panic unwind（`assert` trap kind=9、越界 trap kind=4，经 `setjmp/longjmp` 回 C 后继续调用） | **1838 / 1838 PASS**，`BLOOD_M2_RESULT: PASS` | `e51f42521a...` |
+| M2 | `std.tasks`（`par_map`/`scope`+`fork`/`all`）；FFI 回调（`@indirect` C 函数指针、C 回调内再进 Blood、C 取导出符号地址）；受控 trap 捕获/返回（`assert` trap kind=9、越界 trap kind=4，经 `setjmp/longjmp` 回 C 后继续调用） | **1838 / 1838 PASS**，`BLOOD_M2_RESULT: PASS` | `e51f42521a...` |
+| M3 | 桥接工具链入库（`tools/blood/`）+ 探针包/测试工程入库（`tests/blood/`）+ `toolchain.lock.json` + CI；用仓库内统一入口重建 `libblood.a` 并实板复跑 M2 | **1838 / 1838 PASS**（同一探针 + 新工具链版本自检） | `e720dc4f88...` |
 
 ## 2. 工具链链路
 
@@ -29,8 +32,40 @@ ir2xtensa.py  rewrite()：triple/datalayout→xtensa-esp32s3、去 wasm 属性�
 libblood.a（约 1.42 MB） → ESP-IDF v6.1 最小测试工程 esp32s3_m1_test（main.c 提供 C 垫片）
 ```
 
-脚本与工程均在 `.workbuddy/blood/m0/`（不入库）；M0/M1 各自的详细记录见
+M0/M1 各自的详细记录见
 `docs/blood-m0-esp32s3.md`、`docs/blood-m1-esp32s3.md`、`docs/blood-m1-concurrency-esp32s3.md`。
+
+### 2.1 M3：桥接工具链已入库（2026-12-31 收口）
+
+| 仓库路径 | 内容 |
+|---|---|
+| `tools/blood/build_esp32s3.py` | 统一构建入口：`blood check` → `blood build --emit ir`（`-mno-simd128`）→ 编译 shards → rt 手术 → `ar rcs` → `build_manifest.json`（输入/输出 SHA256、工具版本） |
+| `tools/blood/ir2xtensa.py` | IR 改写 + **严格门禁**（未知 intrinsic / 属性组 / wasm 残留一律报错，不静默放行） |
+| `tools/blood/rt_surgery.py` | rt 手术（libc 冲突改 declare、`blood_alloc/free`、trap 记录垫片、`grow_to` 桩化） |
+| `tools/blood/build_shards.py` | 批量编译非 rt 分片 |
+| `tools/blood/toolchain.lock.json` | Blood 0.0.28 各平台包 SHA256、esp-clang `esp-21.1.3_20260408`、IDF v6.1、Xtensa 工具链 |
+| `tests/blood/probe/` | Blood 探针包（`m1_probe`，M0/M1/M2 导出） |
+| `tests/blood/esp32s3_app/` | 独立 ESP-IDF 最小测试工程（`main.c` 含 C 垫片与差分测试） |
+| `.github/workflows/blood.yml` | CI：下载并校验 Blood 0.0.28 Linux 包 → `build_esp32s3.py` → `idf.py build` 测试固件（只构建，不烧录） |
+
+统一构建命令（Blood 二进制不入库，按 `toolchain.lock.json` 校验后本地安装）：
+
+```bash
+python tools/blood/build_esp32s3.py \
+  --blood <blood 可执行文件> --package tests/blood/probe --entry m1_probe.main \
+  --work .workbuddy/blood/build --out tests/blood/esp32s3_app/blood/libblood.a
+cd tests/blood/esp32s3_app && idf.py set-target esp32s3 build
+```
+
+**M3 实板复验**：用入库工具链重建 `libblood.a`（1,412,096 B，sha256 `27c1086607783df7…`）
+并烧录独立测试固件（ELF `e720dc4f88a2...`）：
+`checks: pass=1838 fail=0`、`BLOOD_M2_RESULT: PASS`；含 `CONC_LOCKED 16000/16000`。
+测后已从 16 MB 备份恢复正式固件：`ELF file SHA256: b1d8bcfda...`、引导完成正常。
+
+> 入库整理时顺手修掉一个旧脚本缺陷：原 `rt_surgery.py` 在 `rewrite()` 把 `define private`
+> 改成 `define internal` 之后，仍用 `define private` 正则去替换 `__blood_wasm_grow_to`，
+> 正则失配导致**桩化实际未生效**（旧构建靠 `-O2` 内联后该函数不可达侥幸通过）；现改为匹配
+> `define internal`，替换失败即报错，并在手术后断言 `@llvm.wasm.*` 零残留。
 
 ## 3. 移植中发现并绕过的 9 个实际问题
 
@@ -77,20 +112,29 @@ BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)
 1. **单 Blood 执行上下文**：`TLS→全局` + 运行时原生 `__blood_wasm_latch` 重入闸。所有 Blood
    导出调用必须由 C 包装层用**同一把全局互斥量**串行化；无锁多任务并发会 `ill.n` panic；
    ISR 中不得调用 Blood；Blood 经 FFI 回调再进导出需经 host_enter/leave 嵌套语义（已实测单层 OK）。
-2. **panic unwind 需要 C 侧配合**：只有调用方先 `setjmp` 武装、trap 垫片才会 `longjmp` 回 C；
-   未武装时仍退回 `__builtin_trap()`（panic 重启）。恢复后需把 `__blood_wasm_latch` 清 0。
+2. **受控 trap 捕获/返回（非通用 panic unwind）**：只有调用方先 `setjmp` 武装、trap 垫片才会
+   `longjmp` 回 C；未武装时仍退回 `__builtin_trap()`（panic 重启）。`longjmp` 会跳过中间 Blood
+   栈帧，**未证明**任意深层调用栈上的 `str`/`Vec` 局部资源、锁、外部互斥量都已被释放
+   （`after_alloc` 探针的 `leak=0` 只说明该路径编译器已在 trap 前插入 drop）；恢复后需把
+   `__blood_wasm_latch` 清 0。禁止跨任务/跨中断 `longjmp`。集成时应把「可恢复 trap」限制在
+   无持有资源的浅层边界，否则让其 panic 重启。
 3. **std.tasks 无真并行**：仅在 wasm32 目标下走内联 `PoolTasks`（width=1），未验证真 OS 线程/
    多核调度；`std.sys`、`Map`、`@c_fn signal_safe` 信号处理、中断/DMA 上下文未验证。
 4. **堆对齐**：Blood 堆分配必须经 `m1_blood_*8` 垫片（≥8 字节）；这是 IDF `malloc`(4 字节) 与
    Blood std 假设之间的硬约束，新增模块沿用同一套垫片即可。
-5. **Blood 0.0.28 为 pre-alpha**；桥接脚本未入库（在 `.workbuddy/blood/m0/`），长期使用需整理
-   成可复现工具链并锁定版本；测试固件均为独立最小工程，不改主线固件。
+5. **Blood 0.0.28 为 pre-alpha**；桥接工具链已入库（`tools/blood/`、`tests/blood/`），
+   Blood 二进制不入库、按 `toolchain.lock.json` 校验 SHA256 后本地安装；测试固件均为独立最小
+   工程，不改主线固件。CI 的 Blood Job 只证明「可编译链接」，不等于实板验证通过。
+6. **性能口径**：M0 报告中 C 参照为 IDF 默认 Debug（`-Og`），Blood 对象为 `-O2`，**不可**据此
+   说 Blood 更快；同优化等级（均 `-O2`）对比未做。
+7. **正式固件尚未接入 Blood**：主线仍是 C 实现（`d3d6644` / ELF `b1d8bcfda...`）；16.33 h 采集
+   记录对应的是该 C 固件，不能作为未来 Blood 集成固件的稳定性证据。
 
 ## 6. 相关记录
 
 - `docs/blood-m0-esp32s3.md`（M0：lora_proto 纯函数 + 工具链起点）
 - `docs/blood-m1-esp32s3.md`（M1：std + FreeRTOS + 移植缺陷表）
 - `docs/blood-m1-concurrency-esp32s3.md`（并发验证 + 8 字节对齐发现）
-- 本轮实现与遗留：`.workbuddy/blood/m0/`（`ir2xtensa.py`、`rt_surgery.py`、`build_shards.py`、
-  `m1_probe/`、`esp32s3_m1_test/`）；串口日志 `m0_board.log`、`m1_board.log`、`m1_conc_final.log`、
-  `m2_board.log`、`m2_board2.log`、`m2_board3.log`。
+- 入库实现：`tools/blood/`（构建脚本/锁文件/README）、`tests/blood/probe/`、`tests/blood/esp32s3_app/`
+- 过程产物：`.workbuddy/blood/m0/`（早期脚本与日志 `m0_board.log`、`m1_board.log`、
+  `m1_conc_final.log`、`m2_board3.log` 等）；M3 复验日志 `.workbuddy/blood/m0/m3_board.log`。
