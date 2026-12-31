@@ -48,20 +48,21 @@ jobs:
           "$BLOOD" --version
           echo "BLOOD_BIN=$BLOOD" >> "$GITHUB_ENV"
 
-      - name: Locate esp-clang and xtensa ar
+      - name: Install esp-clang esp-21.1.3_20260408 (pinned SHA256) + locate xtensa ar
         shell: bash
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh"
+          mkdir -p /opt/esp-clang
+          curl -sSL --retry 5 --retry-delay 5 -o /tmp/esp-clang.tar.xz \
+            https://github.com/espressif/llvm-project/releases/download/esp-21.1.3_20260408/clang-esp-21.1.3_20260408-x86_64-linux-gnu.tar.xz
+          echo "6e62bf1973b57b5388aad281ce1463e953e70b3d8df74ef4668c70f31fbeda63  /tmp/esp-clang.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/esp-clang.tar.xz -C /opt/esp-clang
+          CLANG=$(find /opt/esp-clang -type f -path '*/bin/clang' | head -1)
           AR=$(command -v xtensa-esp32s3-elf-ar)
-          CLANG=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -maxdepth 8 -type f -path "*esp-clang*/bin/clang" 2>/dev/null | head -1 || true)
-          if [ -z "$CLANG" ]; then
-            echo "esp-clang not found in image, installing via idf_tools.py ..."
-            python "$IDF_PATH/tools/idf_tools.py" install esp-clang
-            CLANG=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -maxdepth 8 -type f -path "*esp-clang*/bin/clang" 2>/dev/null | head -1 || true)
-          fi
           echo "AR=$AR"; echo "CLANG=$CLANG"
           test -n "$AR"; test -n "$CLANG"
+          "$CLANG" --version | head -1
           echo "XTENSA_AR=$AR" >> "$GITHUB_ENV"
           echo "ESP_CLANG=$CLANG" >> "$GITHUB_ENV"
 
