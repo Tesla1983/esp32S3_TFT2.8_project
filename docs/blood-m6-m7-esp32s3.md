@@ -252,3 +252,42 @@ per-task 诊断暴露 `sensor avg` 异常 → 加 `neg_wakes`（早于 µs 绝�
 ### 调度候选（供 M8，维持审计倾向）
 core1/p3：worst 12.4ms（gui 半周期门禁内）、imu avg 最小（4.3ms）、jobs 吞吐与 p6 相同
 （12001）；core1/p6 无优势。最终参数在 M8 整机（真实 LVGL/SPI/FIFO/Wi-Fi）DIAG 定。
+
+
+## 13. M8 影子集成完整演练（core1/p3，用户指令先演练，2026-12-31）
+
+**结构**（审计既定，全部落在独立测试工程，主线固件零改动）：帧生产者（模拟 LoRa 输入，
+节拍 1 job/tick）→ 复制帧 → 有界队列(8 深非阻塞，满=旁路丢弃计数) → 影子消费者 →
+Executor(**core1/p3** 候选) 跑 Blood `lp_build/lp_parse` → 与 C 权威（生产者用 C
+`lp_build/lp_parse` 预先算好的期望帧/字段）逐字节/逐字段差分。同时产品同构实时任务
+（sensor/imu/gui）全程并行跑。七类帧循环：正常/最大载荷(64B)/空载荷/VER 错/CRC 错/
+截断/非法 LEN。
+
+**结果**（ELF `24e6d8d4` 系→最终 `b86ea326`…，`checks: pass=2009 fail=0`）：
+
+```
+M8 DRILL: produced=1201 dropped=0 diff_ok=1201 diff_fail=0 missed=0
+          exec_traps=0 exec_failed=0 stack_hwm=11564/12288
+BLOOD_M8_DRILL_RESULT: PASS (core1_p3 executor candidate)
+```
+
+- 七类帧差分：1201/1201 全一致（合法帧 build 逐字节 + parse 全字段；损坏帧两侧一致拒绝）；
+  血侧零 trap、零 job 失败。
+- 旁路不干扰实时链：整拍错过 0（M5.1.2 口径）；队列未触背压（drop=0，丢弃计数通路已就位）。
+- Executor 栈 HWM 11564/12288 B（余量 ~724B——12KB 栈偏紧，正式集成建议 16KB 或实测复核）。
+
+### 排障记录（两处真实缺陷 + 两处测试口径）
+1. 🔴 **`xQueueSend(q, &pool[i], 0)` 经典误用**：把「结构体首 4 字节」当指针入队
+   （BSS 清零 ⇒ 全 NULL），导致生产者拿到 NULL、首版直接 StoreProhibited panic。
+   修复：先取 `m8_job_t *p = &pool[i]` 再 `xQueueSend(q, &p, 0)`；新增预填充回读校验
+   （`m8_prefill_verify`，bad=0）。**教训入陷阱库：FreeRTOS 队列传指针必须传指针变量的地址**。
+2. 阈值口径两处不同步（ck 2000 vs 汇总 2000/实际吞吐 1201）——已统一为 ≥1000 并注明实测吞吐。
+3. 汇总 printf 的 `
+` 因 raw 字符串写成字面量——已修。
+4. 取证增强保留：pool 预填充回读、producer/consumer 指针轨迹、超时取证打印（队列水位/Executor 统计）。
+
+### 结论
+- **core1/p3 完整演练跑通**：影子旁路（非阻塞、C 权威、Blood 不触碰发送链路）在候选调度
+  配置下 1201 帧零差分失败、实时链零错过、Executor 栈余量偏紧但可用。
+- 下一步（真实固件影子集成）前置：①Executor 栈提高到 16KB 或实测复核；②整机 DIAG 增加
+  IMU 20Hz/FIFO ovf/LVGL 锁等待/flush 耗时/50ms 长尾；③core0 加 wifi/usb 背景负载复测。

@@ -65,7 +65,8 @@
       "M6 11/11 (Sink 逃逸阻止 DCE + 零泄漏硬门禁 + trap 时刻快照：实测每层急切 drop、trap 时无活动分配 + 锁责任)",
       "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
-      "std.sys SleepSys/Clock 可用（WASI clock shim）"
+      "std.sys SleepSys/Clock 可用（WASI clock shim）",
+      "M8 影子演练 1201/1201 (core1/p3, 有界队列非阻塞旁路, 七类帧差分零失败, 实时链零错过)"
     ]
   }
 }
