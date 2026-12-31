@@ -21,7 +21,8 @@
 > **当前固件基线（2026-12-30）**：`master` 提交 `d3d6644`，正式固件 ELF
 > `b1d8bcfd…` / BIN `250714f9…`（演练开关全 0）。Wi-Fi 核心架构已冻结
 > （见 `docs/firmware-architecture.md` v1.25）；整机稳定性验收进展、已完成项与待办项见
-> **`docs/stability-acceptance.md`**。旧版鲁棒性评估已标为历史基线（`docs/robustness-assessment.md`）。
+> **`docs/stability-acceptance.md`**（其中 §3.3 记录 2026-12-31 的 16.33 h 挂接采集旁证，
+> 详 `docs/soak-attach-16h-20261231.md`）。旧版鲁棒性评估已标为历史基线（`docs/robustness-assessment.md`）。
 
 | 层级         | 机制                                          | 作用                      |
 | ---------- | ------------------------------------------- | ----------------------- |
