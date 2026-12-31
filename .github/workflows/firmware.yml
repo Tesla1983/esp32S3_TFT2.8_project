@@ -1,0 +1,150 @@
+name: Firmware Build & Release
+
+on:
+  push:
+    branches: [ master ]
+    tags: [ 'v*', 'fw-*' ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：发布 Release 的标签（如 v0.0.1 或 fw-20261231）。留空 = 只构建并上传 Artifact'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ── 轻量门禁：判据/采集脚本离线自检（不需要 ESP-IDF）─────────────────────
+  tool-selftest:
+    name: Tool selftest (soak_check / soak_24h)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: soak_check.py --selftest
+        run: python tools/soak_check.py --selftest
+      - name: soak_24h.py --selftest
+        run: python tools/soak_24h.py --selftest
+
+  # ── 固件构建（ESP-IDF v6.1 官方容器，与本地验证工具链一致）───────────────
+  build:
+    name: Build ESP32-S3 firmware
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+      options: --user root
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare placeholder credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 仓库只入库模板；凭据头永不进 git（.gitignore 精确忽略）。
+          # CI 用占位值编译公开固件（APP_MQTT_REPORT=0 时 mqtt_secret.h 不参与编译，
+          # 但仍按规范补齐文件，保证 clone 即可构建）。
+          cp main/password.h.example main/password.h
+          cp main/mqtt_secret.h.example main/mqtt_secret.h
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          # 构建开关与仓库当前交付固件配置一致：
+          #   ③ EC11 测试屏 + ④ LoRa 信息屏开启；AUTOSHOW/MQTT/基准默认关闭
+          #   （见 main/CMakeLists.txt 顶部说明）
+          idf.py \
+            -DAPP_EC11_TEST=1 \
+            -DAPP_EC11_AUTOSHOW=0 \
+            -DAPP_LORA_TEST=1 \
+            -DAPP_MQTT_REPORT=0 \
+            -DAPP_RUN_LVGL_BENCHMARK=0 \
+            build
+
+      - name: Package firmware artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          VERSION="${GITHUB_REF_NAME}"
+          SAFE_VERSION="$(printf '%s' "$VERSION" | tr '/ ' '__')"
+          mkdir -p dist
+          cd build
+          # 整包合并镜像（可直接 write_flash 0x0），与 build/flash_args 的分区布局一致
+          python -m esptool --chip esp32s3 merge-bin \
+            -o "../dist/esp32S3_TFT2.8_project-${SAFE_VERSION}-merged.bin" @flash_args
+          cd ..
+          cp build/esp32S3_TFT2.8_project.bin "dist/esp32S3_TFT2.8_project-${SAFE_VERSION}-app.bin"
+          cp build/bootloader/bootloader.bin dist/bootloader.bin
+          cp build/partition_table/partition-table.bin dist/partition-table.bin
+          gzip -c build/esp32S3_TFT2.8_project.elf > "dist/esp32S3_TFT2.8_project-${SAFE_VERSION}.elf.gz"
+          python -m esptool --chip esp32s3 image-info build/esp32S3_TFT2.8_project.bin \
+            | grep -E '^(Project name|App version|ELF file SHA256):' > dist/identity.txt || true
+          cat > dist/BUILD_INFO.txt <<EOF
+          commit=${GITHUB_SHA}
+          ref=${GITHUB_REF}
+          run_id=${GITHUB_RUN_ID}
+          built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          idf_version=v6.1 (espressif/idf:v6.1)
+          flags=APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0
+          credentials=placeholder (password.h.example / mqtt_secret.h.example)
+          flash=python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 esp32S3_TFT2.8_project-${SAFE_VERSION}-merged.bin
+          EOF
+          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32s3-firmware-${{ github.sha }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          name: Firmware ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          body: |
+            ## ESP32-S3 固件（自动构建）
+
+            - 构建提交：`${{ github.sha }}`
+            - 工具链：`espressif/idf:v6.1`（ESP-IDF v6.1）
+            - 构建开关：`APP_EC11_TEST=1` `APP_EC11_AUTOSHOW=0` `APP_LORA_TEST=1` `APP_MQTT_REPORT=0`
+            - 凭据：使用 `password.h.example` / `mqtt_secret.h.example` 占位值（不含真实 WiFi / MQTT 凭据）
+
+            ### 拉取与烧录
+            1. 下载本 Release 的 `*-merged.bin`（整包合并镜像，含 bootloader / 分区表 / 应用）。
+            2. 烧录（板载 USB-serial-JTAG，需先接 USB 并确认串口号）：
+               ```bash
+               python -m esptool --chip esp32s3 -p COM3 -b 921600 write_flash 0x0 <merged.bin>
+               ```
+            3. 校验：所有产物见 `SHA256SUMS.txt`；固件身份见 `identity.txt`（`ELF file SHA256` / `App version`）。
+
+            ### 工程源码
+            本 Release 对应源码可通过 GitHub 自动生成的 Source code (zip/tar.gz) 下载，或：
+            ```bash
+            git clone https://github.com/${{ github.repository }}.git
+            git checkout ${{ github.sha }}
+            ```
+
+            > 说明：CI 构建用于可复现的固件发布与公网留档；**整机稳定性验收状态**以
+            > `docs/stability-acceptance.md`（及 `docs/soak-attach-16h-20261231.md`）为准，
+            > CI 绿灯不代表 24 h 整机验收通过。

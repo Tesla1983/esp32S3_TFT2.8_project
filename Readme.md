@@ -24,6 +24,17 @@
 > **`docs/stability-acceptance.md`**（其中 §3.3 记录 2026-12-31 的 16.33 h 挂接采集旁证，
 > 详 `docs/soak-attach-16h-20261231.md`）。旧版鲁棒性评估已标为历史基线（`docs/robustness-assessment.md`）。
 
+### 📦 固件自动构建与发布（GitHub Actions / Releases）
+
+- `.github/workflows/firmware.yml`：push `master` / PR 时在 `espressif/idf:v6.1` 容器自动编译
+  （`APP_EC11_TEST=1`、`APP_LORA_TEST=1`、`APP_EC11_AUTOSHOW=0`、`APP_MQTT_REPORT=0`，凭据用
+  `*.example` 占位），产物（`*-merged.bin` 整包、app bin、bootloader、分区表、ELF.gz、
+  `identity.txt`、`SHA256SUMS.txt`）作为 Actions Artifact 上传。
+- 推送 `v*` / `fw-*` 标签（或在 Actions 页面 `workflow_dispatch` 填写 `release_tag`）会创建
+  GitHub Release，可直接下载固件整包（烧录 `write_flash 0x0 <merged.bin>`）与源码包；
+  同一工作流还会跑 `soak_check.py --selftest` 与 `soak_24h.py --selftest` 离线自检。
+- CI 产物使用占位凭据（不含真实 WiFi/MQTT 凭据），仅用于公开可复现构建；CI 绿灯不代表整机稳定性验收通过。
+
 | 层级         | 机制                                          | 作用                      |
 | ---------- | ------------------------------------------- | ----------------------- |
 | L1 任务级     | 三个业务任务订阅任务看门狗（TWDT，5 s 超时）                  | 任务级"还在转吗"               |
