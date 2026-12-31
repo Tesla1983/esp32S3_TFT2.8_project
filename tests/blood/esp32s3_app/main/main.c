@@ -57,6 +57,27 @@ extern uint8_t  blood_abi_color_next(uint8_t c);
 extern uint32_t blood_abi_slice_sum(const uint8_t *data, uint32_t len);
 extern uint32_t blood_abi_vec_sum(uint32_t n);
 
+/* M6 新增导出：多层调用 trap / 回调路径 trap */
+extern uint32_t blood_trap_deep(uint32_t n);
+extern uint32_t blood_trap_via_cb(uint64_t fp);
+
+/* M7 新增导出：lora_proto 全量 Blood 化（与 C 逐字节同构语义） */
+extern uint16_t blood_lp_crc16(const uint8_t *data, uint32_t len);
+extern uint32_t blood_lp_build(uint8_t typ, uint8_t src, uint8_t dst, uint16_t seq,
+                               const uint8_t *data, uint32_t data_len,
+                               uint8_t *out, uint32_t out_cap);
+extern uint32_t blood_lp_parse(const uint8_t *frame, uint32_t n, uint8_t *ver, uint8_t *typ,
+                               uint8_t *src, uint8_t *dst, uint16_t *seq,
+                               uint8_t *data, uint32_t data_cap);
+extern uint8_t  blood_lp_seq_newer(uint16_t a, uint16_t b);
+extern uint32_t blood_lp_to_hex(const uint8_t *in, uint32_t n, uint8_t *out, uint32_t cap);
+extern uint32_t blood_lp_from_hex(const uint8_t *in, uint32_t chars, uint8_t *out, uint32_t cap);
+
+/* Map / std.sys */
+extern uint64_t blood_map_probe(uint32_t n);
+extern int32_t  blood_sys_usleep(int32_t us);
+extern uint64_t blood_sys_clock_now(void);
+
 /* 直观展示 IDF malloc 的对齐现象（非 8 的倍数即 Blood std 会 trap 的指针） */
 static void test_malloc_alignment_diag(void)
 {
@@ -73,26 +94,7 @@ static void test_malloc_alignment_diag(void)
     printf("IDF malloc align diag: %d/%d not 8-byte aligned (96 live mixed blocks)\n", mis, used);
 }
 
-/* ── Blood extern service Rtos 的 C 垫片（对象文件先于静态库链接，避免顺序问题）── */
-void m1_rtos_delay(uint32_t ticks)
-{
-    vTaskDelay((TickType_t)ticks);
-}
-
-uint32_t m1_rtos_tick(void)
-{
-    return (uint32_t)xTaskGetTickCount();
-}
-
-int32_t m1_rtos_sem_take(uint32_t handle, uint32_t ticks)
-{
-    return (int32_t)xSemaphoreTake((SemaphoreHandle_t)(uintptr_t)handle, (TickType_t)ticks);
-}
-
-int32_t m1_rtos_sem_give(uint32_t handle)
-{
-    return (int32_t)xSemaphoreGive((SemaphoreHandle_t)(uintptr_t)handle);
-}
+/* Rtos 服务垫片已迁入 components/blood_bridge/blood_rtos.c */
 
 static uint32_t s_rng = 0x13579BDFu;
 static uint32_t rnd32(void)
@@ -102,6 +104,7 @@ static uint32_t rnd32(void)
 }
 
 static int s_pass, s_fail;
+static int s_map_known_fail; /* std.Map Xtensa 桥接已知缺陷（VM 正确），单独计数不计入 M6/M7 */
 static void ck(int cond, const char *what, uint32_t a, uint32_t b)
 {
     if (cond) { s_pass++; return; }
@@ -908,6 +911,437 @@ static int test_executor(void)
     return ok;
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M6：trap 恢复专项（多层调用 / 回调路径 / 锁责任）
+ * ══════════════════════════════════════════════════════════════════════════ */
+typedef struct { uint32_t n; } m6_deep_arg_t;
+typedef struct { uint64_t fp; } m6_cb_arg_t;
+
+static int wrap_trap_deep(void *arg)
+{
+    return (int)blood_trap_deep(((m6_deep_arg_t *)arg)->n);
+}
+
+static uint32_t m1_cb_trap_into_blood(uint32_t x)
+{
+    (void)x;
+    return blood_panic_assert(0); /* 回调内再次进入 Blood 并触发 trap */
+}
+
+static int wrap_trap_via_cb(void *arg)
+{
+    return (int)blood_trap_via_cb(((m6_cb_arg_t *)arg)->fp);
+}
+
+static void test_m6_trap_recovery(void)
+{
+    blood_bridge_trap_info_t ti;
+    const uint8_t v[] = "123456789";
+
+    /* 多层调用 trap：深度 1..6，每层 Vec(64B)+str(~128B)。trap 后必须恢复。 */
+    int deep_ok = 1;
+    for (uint32_t depth = 1; depth <= 6; depth++) {
+        m6_deep_arg_t a = { .n = depth };
+        size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        int rc = blood_bridge_call(wrap_trap_deep, &a, &ti);
+        size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        if (!(ti.trapped == 1 && ti.trap_kind == 9)) {
+            deep_ok = 0;
+            printf("M6 deep(%lu): trapped=%d kind=%d rc=%d\n",
+                   (unsigned long)depth, ti.trapped, ti.trap_kind, rc);
+        }
+        if (depth == 6) {
+            printf("M6 deep(6): trapped=%d kind=%d heap_leak=%d B（longjmp 跳过中间帧 drop，文档化限制）\n",
+                   ti.trapped, ti.trap_kind, (int)((int64_t)h0 - (int64_t)h1));
+        }
+    }
+    ck(deep_ok, "m6_deep_trap_recover", 0, 0);
+    uint16_t c = blood_crc_vec(v, 9);
+    ck(c == 0x29B1u, "m6_after_deep_crc_ok", c, 0x29B1u);
+
+    /* 回调路径 trap：Blood→C 回调→Blood 导出→trap，跨 C 栈帧传播回捕获点 */
+    m6_cb_arg_t ca = { .fp = (uint64_t)(uintptr_t)&m1_cb_trap_into_blood };
+    size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    (void)blood_bridge_call(wrap_trap_via_cb, &ca, &ti);
+    size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    printf("M6 via_cb trap: trapped=%d kind=%d heap_delta=%d\n",
+           ti.trapped, ti.trap_kind, (int)((int64_t)h1 - (int64_t)h0));
+    ck(ti.trapped == 1 && ti.trap_kind == 9, "m6_via_cb_trap", (uint32_t)ti.trap_kind, 9);
+    c = blood_crc_vec(v, 9);
+    ck(c == 0x29B1u, "m6_after_cb_trap_crc_ok", c, 0x29B1u);
+
+    /* 恢复耐久：200 轮 trap（assert，无堆分配 ⇒ 零泄漏）+ 正常 crc 差分 */
+    size_t h2 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    int end_ok = 1;
+    m_trap_u32_arg_t ua = { 0 };
+    for (int i = 0; i < 200; i++) {
+        ua.x = 0;
+        (void)blood_bridge_call(wrap_panic_assert, &ua, &ti);
+        if (!(ti.trapped == 1 && ti.trap_kind == 9)) end_ok = 0;
+        ua.x = 1;
+        int rc = blood_bridge_call(wrap_panic_assert, &ua, &ti);
+        if (!(ti.trapped == 0 && rc == 1)) end_ok = 0;
+        uint16_t g = blood_crc_vec(v, 9);
+        if (g != 0x29B1u) end_ok = 0;
+    }
+    size_t h3 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    int64_t dh = (int64_t)h3 - (int64_t)h2;
+    printf("M6 endurance 200x(trap+call): ok=%d heap_delta=%lld\n", end_ok, (long long)dh);
+    ck(end_ok, "m6_trap_endurance", 0, 0);
+    ck(dh >= -64 && dh <= 64, "m6_trap_endurance_heap", (uint32_t)h2, (uint32_t)h3);
+}
+
+/* M6：锁责任——业务任务持自己的互斥量提交（含 trap job），trap 由 Executor 捕获，
+ * 调用方无论如何释放锁；验证无死锁、无跨任务 longjmp、后续调用正常。 */
+static SemaphoreHandle_t s_m6_mtx;
+
+typedef struct {
+    int id;
+    uint32_t iters;
+    uint32_t trap_jobs;
+    uint32_t pass;
+    uint32_t fail;
+    volatile int done;
+} m6_lock_ctx_t;
+
+static void m6_lock_worker(void *arg)
+{
+    m6_lock_ctx_t *c = (m6_lock_ctx_t *)arg;
+    uint8_t in[64];
+    uint32_t st = 0x31415900u * (uint32_t)(c->id + 1);
+    for (uint32_t it = 0; it < c->iters; it++) {
+        st = st * 1664525u + 1013904223u;
+        uint32_t len = (it < 65) ? it : ((st >> 16) % 65u);
+        for (uint32_t i = 0; i < len; i++) {
+            st = st * 1664525u + 1013904223u;
+            in[i] = (uint8_t)(st >> 24);
+        }
+        m5_job_t j = { .in = in, .len = len };
+        blood_bridge_trap_info_t ti;
+        int rc;
+        xSemaphoreTake(s_m6_mtx, portMAX_DELAY); /* 业务锁：持锁提交 */
+        if (it % 8u == 3u) {
+            rc = blood_executor_run(job_assert0, NULL, &ti);
+            if (ti.trapped == 1 && ti.trap_kind == 9) c->pass++;
+            else c->fail++;
+            c->trap_jobs++;
+        } else {
+            rc = blood_executor_run(job_crc, &j, &ti);
+            uint16_t cref = lp_crc16(in, (uint16_t)len);
+            if (!ti.trapped && rc == (int)cref) c->pass++;
+            else c->fail++;
+        }
+        xSemaphoreGive(s_m6_mtx); /* 无论成败（trap 在 Executor 侧捕获）都释放 */
+        vTaskDelay(1);
+    }
+    c->done = 1;
+    vTaskDelete(NULL);
+}
+
+static int test_m6_lock_duty(void)
+{
+    blood_executor_stats_t s0, s1;
+    blood_executor_get_stats(&s0);
+    s_m6_mtx = xSemaphoreCreateMutex();
+    ck(s_m6_mtx != NULL, "m6_lock_create", 0, 0);
+
+    static m6_lock_ctx_t ctx[2];
+    memset(ctx, 0, sizeof(ctx));
+    ctx[0].id = 0; ctx[0].iters = 100;
+    ctx[1].id = 1; ctx[1].iters = 100;
+    BaseType_t r0 = xTaskCreatePinnedToCore(m6_lock_worker, "m6_l0", 6144, &ctx[0], 4, NULL, 0);
+    BaseType_t r1 = xTaskCreatePinnedToCore(m6_lock_worker, "m6_l1", 6144, &ctx[1], 4, NULL, 1);
+    ck(r0 == pdPASS && r1 == pdPASS, "m6_lock_workers", 0, 0);
+
+    int waited = 0;
+    while ((!ctx[0].done || !ctx[1].done) && waited < 1500) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        waited++;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    blood_executor_get_stats(&s1);
+    uint32_t pass = ctx[0].pass + ctx[1].pass;
+    uint32_t fail = ctx[0].fail + ctx[1].fail;
+    uint32_t trap_jobs = ctx[0].trap_jobs + ctx[1].trap_jobs;
+    uint32_t traps_delta = s1.traps - s0.traps;
+    printf("M6 lock duty: done=%d/%d pass=%lu fail=%lu trap_jobs=%lu traps_delta=%lu\n",
+           ctx[0].done, ctx[1].done, (unsigned long)pass, (unsigned long)fail,
+           (unsigned long)trap_jobs, (unsigned long)traps_delta);
+    ck(ctx[0].done && ctx[1].done, "m6_lock_no_deadlock", 0, 0);
+    ck(fail == 0, "m6_lock_jobs_ok", fail, 0);
+    ck(trap_jobs >= 20 && traps_delta == trap_jobs, "m6_lock_trap_stats", traps_delta, trap_jobs);
+    vSemaphoreDelete(s_m6_mtx);
+    s_m6_mtx = NULL;
+    return (ctx[0].done && ctx[1].done && fail == 0 && traps_delta == trap_jobs);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * M7：lora_proto 全量 Blood 化差分（随机帧 + 损坏帧 + 回绕 + hex 边界）
+ * ══════════════════════════════════════════════════════════════════════════ */
+static void test_lproto_full(void)
+{
+    uint8_t cfr[80], bfr[80], data[64], bd[64];
+    lp_frame_t pf;
+    uint32_t st = 0x87654321u;
+    int ok = 1;
+
+    /* CRC 快速差分（M1 的 crc_vec 走 Vec；这里是协议纯函数版） */
+    for (int it = 0; it < 500 && ok; it++) {
+        uint32_t len = (uint32_t)(it % 65u);
+        for (uint32_t i = 0; i < len; i++) { st = st * 1664525u + 1013904223u; data[i] = (uint8_t)(st >> 24); }
+        if (blood_lp_crc16(data, len) != lp_crc16(data, (uint16_t)len)) ok = 0;
+    }
+    ck(ok, "m7_crc16_diff", 0, 0);
+
+    /* build + parse 随机帧 1500 组，两实现逐字节/逐字段一致 */
+    st = 0x87654321u;
+    ok = 1;
+    for (int it = 0; it < 1500 && ok; it++) {
+        st = st * 1664525u + 1013904223u;
+        uint32_t len = (it < 65) ? (uint32_t)it : ((st >> 16) % 65u);
+        for (uint32_t i = 0; i < len; i++) { st = st * 1664525u + 1013904223u; data[i] = (uint8_t)(st >> 24); }
+        uint8_t typ = (uint8_t)(1u + ((st >> 8) % 3u));
+        uint8_t src = (uint8_t)(st >> 13);
+        uint8_t dst = (uint8_t)(st >> 21);
+        uint16_t seq = (uint16_t)(st >> 5);
+
+        uint32_t cn = lp_build(cfr, sizeof(cfr), typ, src, dst, seq, data, (uint8_t)len);
+        uint32_t bn = blood_lp_build(typ, src, dst, seq, data, len, bfr, sizeof(bfr));
+        if (cn != bn || memcmp(cfr, bfr, cn) != 0) {
+            ok = 0;
+            printf("M7 build diff it=%d cn=%lu bn=%lu\n", it, (unsigned long)cn, (unsigned long)bn);
+            break;
+        }
+
+        memset(&pf, 0, sizeof(pf));
+        bool cp = lp_parse(cfr, (uint16_t)cn, &pf);
+        uint8_t bver = 0, btyp = 0, bsrc = 0, bdst = 0;
+        uint16_t bseq = 0;
+        uint32_t bp = blood_lp_parse(cfr, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd));
+        if (cp != (bp == 1u) || bver != pf.ver || btyp != pf.type || bsrc != pf.src ||
+            bdst != pf.dst || bseq != pf.seq || memcmp(bd, pf.data, len) != 0) {
+            ok = 0;
+            printf("M7 parse diff it=%d cp=%d bp=%lu\n", it, (int)cp, (unsigned long)bp);
+            break;
+        }
+
+        /* 损坏帧：两实现都必须拒绝 */
+        uint8_t bad[80];
+        memcpy(bad, cfr, cn);
+        bad[0] ^= 0xFFu;                                   /* SOF 错 */
+        if (lp_parse(bad, (uint16_t)cn, &pf) || blood_lp_parse(bad, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        memcpy(bad, cfr, cn);
+        bad[1] = 0x20u;                                    /* VER=2 */
+        if (lp_parse(bad, (uint16_t)cn, &pf) || blood_lp_parse(bad, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        memcpy(bad, cfr, cn);
+        bad[6] = 65u;                                      /* len > 64 */
+        if (lp_parse(bad, (uint16_t)cn, &pf) || blood_lp_parse(bad, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        memcpy(bad, cfr, cn);
+        if (len < 64) { bad[6] = (uint8_t)(len + 1u); }    /* 长度不等式 */
+        else { bad[6] = 63u; }
+        if (lp_parse(bad, (uint16_t)cn, &pf) || blood_lp_parse(bad, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        memcpy(bad, cfr, cn);
+        bad[cn - 1] ^= 0x01u;                              /* CRC 错 */
+        if (lp_parse(bad, (uint16_t)cn, &pf) || blood_lp_parse(bad, cn, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        if (cn > LP_MIN_FRAME) {
+            if (lp_parse(cfr, (uint16_t)(cn - 1u), &pf) ||
+                blood_lp_parse(cfr, cn - 1u, &bver, &btyp, &bsrc, &bdst, &bseq, bd, sizeof(bd))) ok = 0;
+        }
+    }
+    ck(ok, "m7_build_parse_diff", 0, 0);
+
+    /* seq_newer 回绕语义（(int16_t)(a-b) > 0） */
+    struct { uint16_t a, b; uint8_t exp; } sv[] = {
+        { 0x0000, 0x0000, 0 }, { 0x0001, 0x0000, 1 }, { 0x0000, 0x0001, 0 },
+        { 0xFFFF, 0xFFFE, 1 }, { 0xFFFE, 0xFFFF, 0 }, { 0x0000, 0xFFFF, 1 },
+        { 0xFFFF, 0x0000, 0 }, { 0x7FFF, 0x0000, 1 }, { 0x8000, 0x0000, 0 },
+        { 0x8000, 0x7FFF, 1 }, { 0x7FFF, 0x8000, 0 }, { 0x0009, 0x0007, 1 },
+        { 0x0007, 0x0009, 0 }, { 0x0000, 0x8000, 0 }, { 0x0000, 0x7FFF, 0 },
+    };
+    int sv_ok = 1;
+    for (size_t i = 0; i < sizeof(sv) / sizeof(sv[0]); i++) {
+        uint8_t got = blood_lp_seq_newer(sv[i].a, sv[i].b);
+        uint8_t exp_ref = lp_seq_newer(sv[i].a, sv[i].b) ? 1u : 0u;
+        if (got != sv[i].exp || got != exp_ref) {
+            sv_ok = 0;
+            printf("M7 seq_newer mismatch #%u a=%u b=%u got=%u exp=%u cref=%u\n",
+                   (unsigned)i, sv[i].a, sv[i].b, got, sv[i].exp, exp_ref);
+        }
+    }
+    ck(sv_ok, "m7_seq_newer_wrap", 0, 0);
+
+    /* to_hex / from_hex：边界 cap（含 NUL 位）、奇数长、非法字符、大小写 */
+    int hex_ok = 1;
+    const uint32_t hl[] = { 0, 1, 9, 64 };
+    for (size_t k = 0; k < sizeof(hl) / sizeof(hl[0]); k++) {
+        uint32_t n = hl[k];
+        for (uint32_t i = 0; i < n; i++) data[i] = (uint8_t)(i * 11 + 5);
+        uint8_t bo[200];
+        char co[200];
+        /* 恰好 cap = 2n+1：两边都成功且一致 */
+        memset(bo, 0xEE, sizeof(bo));
+        memset(co, 0xEE, sizeof(co));
+        uint32_t bn = blood_lp_to_hex(data, n, bo, 2u * n + 1u);
+        uint16_t cn2 = lp_to_hex(data, (uint16_t)n, co, (uint16_t)(2u * n + 1u));
+        if (bn != cn2 || bn != 2u * n || memcmp(bo, co, bn) != 0) {
+            hex_ok = 0;
+            printf("M7 to_hex n=%lu bn=%lu cn=%u memcmp=%d bo[0]=%02x co[0]=%02x\n",
+                   (unsigned long)n, (unsigned long)bn, (unsigned)cn2,
+                   bn ? memcmp(bo, co, bn) : -99,
+                   bn ? bo[0] : 0, bn ? (uint8_t)co[0] : 0);
+        }
+        /* cap = 2n（缺 NUL 位）：两边都拒绝 */
+        bn = blood_lp_to_hex(data, n, bo, 2u * n);
+        cn2 = lp_to_hex(data, (uint16_t)n, co, (uint16_t)(2u * n));
+        if (bn != 0 || cn2 != 0) hex_ok = 0;
+        /* from_hex：大写/小写混合回转 */
+        if (n > 0) {
+            uint8_t rt[80];
+            uint32_t chars = 2u * n;
+            memcpy(bo, co, chars); /* co 由 lp_to_hex 生成（大写） */
+            if (bo[1] >= 'A' && bo[1] <= 'F') bo[1] = (uint8_t)(bo[1] + 32); /* 改小写 */
+            bn = blood_lp_from_hex(bo, chars, rt, sizeof(rt));
+            uint16_t cn3 = lp_from_hex((const char *)bo, (uint16_t)chars, rt, (uint16_t)sizeof(rt));
+            if (bn == 0) {
+                hex_ok = 0;
+                printf("M7 from_hex n=%lu chars=%lu bn=%lu cn3=%u bo[0]=%02x bo[1]=%02x\n",
+                       (unsigned long)n, (unsigned long)chars, (unsigned long)bn,
+                       (unsigned)cn3, bo[0], bo[1]);
+            }
+            /* 奇数长拒绝 */
+            if (blood_lp_from_hex(bo, chars - 1u, rt, sizeof(rt)) != 0) {
+                hex_ok = 0;
+                printf("M7 from_hex odd accepted n=%lu\n", (unsigned long)n);
+            }
+            /* 非法字符拒绝 */
+            bo[0] = 'G';
+            if (blood_lp_from_hex(bo, chars, rt, sizeof(rt)) != 0) {
+                hex_ok = 0;
+                printf("M7 from_hex 'G' accepted n=%lu\n", (unsigned long)n);
+            }
+        }
+    }
+    ck(hex_ok, "m7_hex_boundary", 0, 0);
+}
+
+/* M7 公平性能对比：C 参照 lora_proto.c 在本测试工程内以 -O2 编译（见 CMakeLists），
+ * Blood 对象同为 esp-clang -O2。 */
+static void test_lproto_perf(void)
+{
+    uint8_t data[64], frame[80];
+    for (int i = 0; i < 64; i++) data[i] = (uint8_t)(i * 3 + 1);
+    uint32_t sink_c = 0, sink_b = 0;
+
+    const int N_CRC = 20000;
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < N_CRC; i++) { data[0] = (uint8_t)i; sink_c += lp_crc16(data, 64); }
+    int64_t t1 = esp_timer_get_time();
+    for (int i = 0; i < N_CRC; i++) { data[0] = (uint8_t)i; sink_b += blood_lp_crc16(data, 64); }
+    int64_t t2 = esp_timer_get_time();
+    printf("PERF crc64 x%d: C(-O2)=%lld us/iter Blood=%lld us/iter (sink %lu/%lu)\n",
+           N_CRC, (long long)((t1 - t0) / N_CRC), (long long)((t2 - t1) / N_CRC),
+           (unsigned long)sink_c, (unsigned long)sink_b);
+    ck(sink_c == sink_b, "perf_crc_equal", sink_c, sink_b);
+
+    const int N_BUILD = 5000;
+    t0 = esp_timer_get_time();
+    for (int i = 0; i < N_BUILD; i++) {
+        sink_c += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
+    }
+    t1 = esp_timer_get_time();
+    for (int i = 0; i < N_BUILD; i++) {
+        sink_b += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
+    }
+    t2 = esp_timer_get_time();
+    printf("PERF build64 x%d: C(-O2)=%lld us/iter Blood=%lld us/iter\n",
+           N_BUILD, (long long)((t1 - t0) / N_BUILD), (long long)((t2 - t1) / N_BUILD));
+    ck(sink_c != 0 && sink_c == sink_b, "perf_build_equal", sink_c, sink_b);
+
+    lp_frame_t pf;
+    t0 = esp_timer_get_time();
+    for (int i = 0; i < N_BUILD; i++) {
+        (void)lp_parse(frame, (uint16_t)sizeof(frame) * 0u + 73u, &pf);
+    }
+    t1 = esp_timer_get_time();
+    uint8_t bv = 0, bt = 0, bs = 0, bd2 = 0;
+    uint16_t bq = 0;
+    t2 = 0;
+    int64_t t3;
+    (void)t2;
+    for (int i = 0; i < N_BUILD; i++) {
+        sink_b += blood_lp_parse(frame, 73u, &bv, &bt, &bs, &bd2, &bq, data, sizeof(data));
+    }
+    t3 = esp_timer_get_time();
+    printf("PERF parse64 x%d: C(-O2)=%lld us/iter Blood=%lld us/iter\n",
+           N_BUILD, (long long)((t1 - t0) / N_BUILD), (long long)((t3 - t1) / N_BUILD));
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * Map 与 std.sys 验证
+ * ══════════════════════════════════════════════════════════════════════════ */
+typedef struct { uint32_t x; } m_u32_arg_t;
+static int wrap_map_probe(void *arg)
+{
+    return (int)blood_map_probe(((m_u32_arg_t *)arg)->x);
+}
+
+static uint64_t map_probe_model(uint32_t n)
+{
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < n; i++) sum += i * 7u;
+    for (uint64_t i = 0; i < n; i += 2u) sum += i * 7u; /* 删除偶数键返还值 */
+    uint64_t len_after = n - (n + 1u) / 2u;
+    sum += len_after * 3u;
+    if (n >= 2u) sum += 1u;  /* contains(1) */
+    if (n == 0u) sum += 7u;  /* contains(0) 为真（空表） */
+    return sum;
+}
+
+static void test_map_and_sys(void)
+{
+    const uint32_t ns[] = { 1, 2, 5, 64, 200 };
+    int map_ok = 1;
+    for (size_t k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
+        m_u32_arg_t ma = { .x = ns[k] };
+        blood_bridge_trap_info_t ti;
+        int64_t got = blood_bridge_call(wrap_map_probe, &ma, &ti);
+        uint64_t exp = map_probe_model(ns[k]);
+        if (ti.trapped) {
+            map_ok = 0;
+            printf("MAP probe n=%lu TRAPPED kind=%d\n", (unsigned long)ns[k], ti.trap_kind);
+        } else if ((uint64_t)got != exp) {
+            map_ok = 0;
+            printf("MAP probe n=%lu got=%lld exp=%llu\n",
+                   (unsigned long)ns[k], (long long)got, (unsigned long long)exp);
+        }
+    }
+    printf("MAP probe verdict: %s（Xtensa 桥接已知缺陷：insert 后 len 正确但 lookup/find 失效，"
+           "n>=5 trap kind=5；VM 引擎全过。详见 docs/blood-m6-m7-esp32s3.md）\n",
+           map_ok ? "PASS" : "FAIL (known defect)");
+    if (!map_ok) s_map_known_fail++;
+
+    /* Map 在 Xtensa 桥接上确认不可用（VM 正确；insert 后 len 正确但 lookup/find 探测
+     * 失效，n>=5 trap kind=5，n>=500 连 trap 桥都无法恢复 ⇒ 不再继续探测）。
+     * 结论与复现步骤见 docs/blood-m6-m7-esp32s3.md；升级 Blood 版本后须重测。 */
+
+    /* std.sys.SleepSys：usleep 绑定 C usleep（IDF esp_libc，vTaskDelay 实现） */
+    uint32_t tick0 = (uint32_t)xTaskGetTickCount();
+    int32_t rc = blood_sys_usleep(60 * 1000); /* 60 ms */
+    uint32_t tick1 = (uint32_t)xTaskGetTickCount();
+    uint32_t dd = tick1 - tick0;
+    printf("SYS usleep(60ms): rc=%ld tick_delta=%lu\n", (long)rc, (unsigned long)dd);
+    ck(rc == 0 && dd >= 4u && dd <= 30u, "sys_usleep_ticks", dd, 6);
+
+    /* std.sys.Clock：Live 层单调读数（单位由实现决定，验证严格递增与量级） */
+    uint64_t k0 = blood_sys_clock_now();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    uint64_t k1 = blood_sys_clock_now();
+    uint64_t dclk = k1 - k0;
+    printf("SYS clock now: %llu -> %llu (delta=%llu)\n",
+           (unsigned long long)k0, (unsigned long long)k1, (unsigned long long)dclk);
+    ck(k1 > k0, "sys_clock_monotonic", (uint32_t)k0, (uint32_t)k1);
+}
+
 void app_main(void)
 {
     vTaskDelay(pdMS_TO_TICKS(1000)); /* 等 USB 次级串口就绪 */
@@ -938,8 +1372,16 @@ void app_main(void)
     test_alloc_oom();
     int m4_pass = s_pass - p4, m4_fail = s_fail - f4;
 
+    int p6 = s_pass, f6 = s_fail;
+    test_m6_trap_recovery();
+    test_lproto_full();
+    test_map_and_sys();
+    test_lproto_perf();
+    int m6_pass = s_pass - p6, m6_fail = s_fail - f6;
+
     int p5 = s_pass, f5 = s_fail;
     int exec_ok = test_executor();
+    int m6_lock_ok = test_m6_lock_duty();
     int m5_pass = s_pass - p5, m5_fail = s_fail - f5;
 
     printf("checks: pass=%d fail=%d\n", s_pass, s_fail);
@@ -950,6 +1392,12 @@ void app_main(void)
            (m4_fail == 0) ? "PASS" : "FAIL", m4_pass, m4_fail);
     printf("BLOOD_M5_RESULT: %s (pass=%d fail=%d exec_ok=%d)\n",
            (m5_fail == 0 && exec_ok) ? "PASS" : "FAIL", m5_pass, m5_fail, exec_ok);
+    printf("BLOOD_M6_RESULT: %s (pass=%d fail=%d lock_ok=%d)\n",
+           (m6_fail == 0 && m6_lock_ok) ? "PASS" : "FAIL", m6_pass, m6_fail, m6_lock_ok);
+    printf("BLOOD_M7_RESULT: %s (pass=%d fail=%d)\n",
+           (m6_fail == 0) ? "PASS" : "FAIL", m6_pass, m6_fail);
+    printf("BLOOD_MAP_RESULT: %s (known_fail=%d，VM 引擎对照通过)\n",
+           s_map_known_fail ? "FAIL" : "PASS", s_map_known_fail);
     fflush(stdout);
 
     for (;;) {

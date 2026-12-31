@@ -5,6 +5,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_timer.h"
+#include <time.h>
 
 void m1_rtos_delay(uint32_t ticks)
 {
@@ -24,4 +26,19 @@ int32_t m1_rtos_sem_take(uint32_t handle, uint32_t ticks)
 int32_t m1_rtos_sem_give(uint32_t handle)
 {
     return (int32_t)xSemaphoreGive((SemaphoreHandle_t)(uintptr_t)handle);
+}
+
+/* ── std.sys.Clock.Live 的最小 WASI shim（wasm32 目标经 WASI clock 取时间）────
+ * 签名：i32 __wasi_clock_time_get(i32 clock_id, i64 precision, ptr out)。
+ * 单调钟用 esp_timer（µs→ns）；实时钟用 time()。返回 0 = WASI errno 成功。 */
+int32_t __wasi_clock_time_get(uint32_t clock_id, uint64_t precision, uint64_t *out)
+{
+    (void)precision;
+    if (!out) return 28; /* WASI_ERRNO_INVAL */
+    if (clock_id == 0u) {
+        *out = (uint64_t)time(NULL) * 1000000000ull;
+    } else {
+        *out = (uint64_t)esp_timer_get_time() * 1000ull;
+    }
+    return 0;
 }

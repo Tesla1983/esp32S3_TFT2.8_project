@@ -83,7 +83,7 @@ pub fn panic_after_alloc(data: [u8], x: u32) -> u32 {
 
 // --emit ir 需要唯一构建入口 main；它只负责让导出函数可达（板上不运行该 main）
 pub fn main() -> u8 {
-    provide { Rtos } {
+    provide { Rtos, std.sys.SleepSys } {
         let b = [1u8, 2, 3]
         let out = [0u8, 0, 0, 0, 0, 0, 0, 0]
         let n = hex_encode(b, mut out)
@@ -117,9 +117,27 @@ pub fn main() -> u8 {
         let cv = match cn { .Red => 1u32, .Green => 2, .Blue => 3 }
         let sl = abi_slice_sum(b)
         let vs = abi_vec_sum(2)
+        let t6 = trap_deep(1)
+        let t7 = trap_via_cb(0)
+        let m7 = map_probe(2)
+        let u7 = sys_usleep(1000)
+        let k7 = sys_clock_now()
+        let l1 = lp_crc16_x(b)
+        let l2 = lp_build_x(1, 2, 3, 4, b, mut out)
+        let v1 = 0u8
+        let v2 = 0u8
+        let v3 = 0u8
+        let v4 = 0u8
+        let v5 = 0u16
+        let l3 = lp_parse_x(b, mut v1, mut v2, mut v3, mut v4, mut v5, mut out)
+        let l4 = lp_seq_newer_x(1, 2)
+        let l5 = lp_to_hex_x(b, mut out)
+        let l6 = lp_from_hex_x(b, mut out)
         ((n + c.to_u32() + d + tk + s1.to_u32() + s2 + s3 + cb + ct + pa + pb + p2
           + i6.to_u32() + dm.to_u32() + f32v + f64v + ps + pp2.a + wm.to_u32()
-          + bs.to_u32() + bm.e.to_u32() + cv + sl + vs) & 1).to_u8()
+          + bs.to_u32() + bm.e.to_u32() + cv + sl + vs
+          + t6 + t7 + m7.to_u32() + u7.to_u32() + k7.to_u32() + l1.to_u32()
+          + l2 + l3 + l4.to_u32() + l5 + l6) & 1).to_u8()
     }
 }
 
@@ -328,4 +346,257 @@ pub fn abi_vec_sum(n: u32) -> u32 {
         s += v[i].to_u32()
     }
     s
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// M6：多层调用 trap / 回调路径 trap
+// ══════════════════════════════════════════════════════════════════════════
+
+// 递归 n 层，每层持有 Vec(64B) + str(128 hex 字符，需堆)，到 0 层 assert trap。
+// longjmp 跳过所有中间帧 ⇒ 这些临时量的 drop 被跳过（泄漏量由 C 侧测量，文档化限制）。
+fn deep_impl(n: u32) -> u32 {
+    let v = Vec<u8>.with_capacity(64)
+    for i in 0..64 {
+        v.push(((n.to_u64() + i) % 256).to_u8())
+    }
+    let s = std.enc.hex_str_in(v.view_of(), std.enc.Case.Upper)
+    if n == 0 {
+        assert false
+    }
+    deep_impl(n - 1)
+}
+
+@export("blood_trap_deep")
+pub fn trap_deep(n: u32) -> u32 {
+    deep_impl(n)
+}
+
+// Blood → C 回调 → Blood 导出 → trap：trap 跨 C 栈帧传播回最外层捕获点
+@export("blood_trap_via_cb")
+pub fn trap_via_cb(fp: u64) -> u32 {
+    provide { std.Unsafe, CbIndirect } {
+        CbIndirect.call_fn(fp, 0)
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// M7：lora_proto 完整 Blood 化（与 C 逐字节同构语义）
+// ══════════════════════════════════════════════════════════════════════════
+
+fn lproto_crc16(data: [u8]) -> u16 {
+    let crc: u16 = 0xFFFF
+    for i in 0..data.len() {
+        crc ^= (data[i].to_u16() << 8)
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+@export("blood_lp_crc16")
+pub fn lp_crc16_x(data: [u8]) -> u16 {
+    lproto_crc16(data)
+}
+
+@export("blood_lp_build")
+pub fn lp_build_x(typ: u8, src: u8, dst: u8, seq: u16, data: [u8], mut out: [u8]) -> u32 {
+    let len = data.len()
+    if len > 64 {
+        return 0
+    }
+    let total = 9 + len
+    if out.len() < total {
+        return 0
+    }
+    out[0] = 0xA5
+    out[1] = 0x10 | (typ & 0x0F)
+    out[2] = src
+    out[3] = dst
+    out[4] = (seq & 0xFF).to_u8()
+    out[5] = ((seq >> 8) & 0xFF).to_u8()
+    out[6] = len.to_u8()
+    for i in 0..len {
+        out[7 + i] = data[i]
+    }
+    let crc = lproto_crc16(out[0..(7 + len)])
+    out[total - 2] = (crc & 0xFF).to_u8()
+    out[total - 1] = ((crc >> 8) & 0xFF).to_u8()
+    total.to_u32()
+}
+
+@export("blood_lp_parse")
+pub fn lp_parse_x(frame: [u8], mut ver: u8, mut typ: u8, mut src: u8, mut dst: u8,
+                  mut seq: u16, mut data: [u8]) -> u32 {
+    let flen = frame.len()
+    if flen < 9 {
+        return 0
+    }
+    if frame[0] != 0xA5 {
+        return 0
+    }
+    let v = (frame[1] >> 4) & 0x0F
+    let t = frame[1] & 0x0F
+    let len = frame[6].to_u64()
+    if v != 1 {
+        return 0
+    }
+    if len > 64 {
+        return 0
+    }
+    if flen != 9 + len {
+        return 0
+    }
+    let crc_rx = frame[flen - 2].to_u16() | ((frame[flen - 1].to_u16()) << 8)
+    let crc_calc = lproto_crc16(frame[0..(7 + len)])
+    if crc_rx != crc_calc {
+        return 0
+    }
+    if data.len() < len {
+        return 0
+    }
+    ver = v
+    typ = t
+    src = frame[2]
+    dst = frame[3]
+    seq = frame[4].to_u16() | ((frame[5].to_u16()) << 8)
+    for i in 0..len {
+        data[i] = frame[7 + i]
+    }
+    1
+}
+
+// C: (int16_t)(uint16_t)(a - b) > 0。d==0 或 d>=0x8000（即 i16 负数）都判旧。
+@export("blood_lp_seq_newer")
+pub fn lp_seq_newer_x(a: u16, b: u16) -> u8 {
+    let d = a.wrapping_sub(b)
+    if d != 0 && d < 0x8000 {
+        1
+    } else {
+        0
+    }
+}
+
+fn lproto_hex_digit(d: u8) -> u8 {
+    if d < 10 {
+        0x30 + d
+    } else {
+        0x41 + (d - 10)
+    }
+}
+
+fn lproto_hex_val(c: u8) -> i8 {
+    if c >= 0x30 && c <= 0x39 {
+        (c - 0x30).to_i8()
+    } else if c >= 0x41 && c <= 0x46 {
+        (c - 0x41).to_i8() + 10
+    } else if c >= 0x61 && c <= 0x66 {
+        (c - 0x61).to_i8() + 10
+    } else {
+        -1
+    }
+}
+
+// C 语义：cap < 2n+1 返回 0（含 NUL 位），写出 NUL
+@export("blood_lp_to_hex")
+pub fn lp_to_hex_x(data: [u8], mut out: [u8]) -> u32 {
+    let n = data.len()
+    if n * 2 + 1 > out.len() {
+        return 0
+    }
+    for i in 0..n {
+        out[2 * i] = lproto_hex_digit((data[i] >> 4) & 0x0F)
+        out[2 * i + 1] = lproto_hex_digit(data[i] & 0x0F)
+    }
+    out[n * 2] = 0
+    (n * 2).to_u32()
+}
+
+@export("blood_lp_from_hex")
+pub fn lp_from_hex_x(chars_in: [u8], mut out: [u8]) -> u32 {
+    let chars = chars_in.len()
+    if chars % 2 != 0 {
+        return 0
+    }
+    if chars / 2 > out.len() {
+        return 0
+    }
+    for i in 0..(chars / 2) {
+        let hi = lproto_hex_val(chars_in[2 * i])
+        let lo = lproto_hex_val(chars_in[2 * i + 1])
+        if hi < 0 || lo < 0 {
+            return 0
+        }
+        out[i] = ((hi.to_u8()) << 4) | (lo.to_u8())
+    }
+    (chars / 2).to_u32()
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// Map 验证（std.Map<u32,u32>：插入/查找/删除/len/contains + 堆平衡由 C 侧测）
+// ══════════════════════════════════════════════════════════════════════════
+
+@export("blood_map_probe")
+pub fn map_probe(n: u32) -> u64 {
+    let m = std.Map<u64, u64>.with_capacity(n.to_u64() + 8)
+    for i in 0..n.to_u64() {
+        std.Map.insert(mut m, i, i * 7)
+    }
+    let sum = 0
+    for i in 0..n.to_u64() {
+        sum += match std.Map.lookup(m, i) { .Some(v) => v, .None => 1000000 }
+    }
+    for i in 0..n.to_u64() {
+        if i % 2 == 0 {
+            sum += match std.Map.remove(mut m, i) { .Some(v) => v, .None => 1 }
+        }
+    }
+    let len_after = std.Map.len(m)
+    let has_one = std.Map.contains(m, 1)
+    let has_zero = std.Map.contains(m, 0)
+    sum + len_after * 3 + (if has_one { 1 } else { 0 }) + (if has_zero { 7 } else { 0 })
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// std.sys：SleepSys（extern service 绑 C usleep）与 Clock（Live 层单调读数）
+// ══════════════════════════════════════════════════════════════════════════
+
+@export("blood_sys_usleep")
+pub fn sys_usleep(us: i32) -> i32 needs { std.sys.SleepSys } {
+    std.sys.SleepSys.usleep(us)
+}
+
+@export("blood_sys_clock_now")
+pub fn sys_clock_now() -> u64 {
+    provide { std.sys.Clock.Live } {
+        std.sys.Clock.now()
+    }
+}
+
+test "map probe VM" {
+    assert map_probe(2) == 11
+    assert map_probe(1) == 0
+}
+
+test "seq newer VM" {
+    assert lp_seq_newer_x(0x0001, 0x0000) == 1
+    assert lp_seq_newer_x(0x0000, 0x0000) == 0
+    assert lp_seq_newer_x(0x0000, 0xFFFF) == 1
+    assert lp_seq_newer_x(0xFFFF, 0x0000) == 0
+    assert lp_seq_newer_x(0x8000, 0x0000) == 0
+    assert lp_seq_newer_x(0x8000, 0x7FFF) == 1
+}
+
+test "hex boundary VM" {
+    let b = [0xABu8, 0xCD]
+    let out = [0u8, 0, 0, 0, 0, 0]
+    assert lp_to_hex_x(b, mut out) == 4
+    assert out[0] == 0x41u8
+    let rt = [0u8, 0]
+    assert lp_from_hex_x(out[0..4], mut rt) == 2
+    assert rt[0] == 0xABu8
 }

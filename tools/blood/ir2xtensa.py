@@ -57,6 +57,9 @@ KNOWN_INTRINSICS = {
     # M4 ABI 探针（i64 有符号算术的 checked 溢出检查）
     "llvm.smul.with.overflow.i64",
     "llvm.ssub.with.overflow.i64",
+    # M6/M7/Map 探针（std.Map 哈希/旋转）
+    "llvm.fshr.i64",
+    "llvm.fshl.i64",
     "llvm.threadlocal.address.p0",
 }
 KNOWN_INTRINSIC_PREFIXES = (
@@ -235,8 +238,10 @@ def rewrite(ll: str, where: str = "<ir>", is_rt: bool = False) -> str:
     return ll
 
 
-def compile_ll(ll_text: str, out_o: pathlib.Path, clang: str, opt: str = "-O2") -> None:
+def compile_ll(ll_text: str, out_o: pathlib.Path, clang: str, opt: str | None = None) -> None:
     """改写后的 IR 文本 -> Xtensa 目标文件（-mtext-section-literals 解决 l32r 越界）。"""
+    if opt is None:
+        opt = os.environ.get("BLOOD_XT_OPT", "-O2")
     out_o.parent.mkdir(parents=True, exist_ok=True)
     src = out_o.with_suffix(".ll")
     src.write_text(ll_text, encoding="utf-8")

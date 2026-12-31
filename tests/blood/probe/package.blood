@@ -32,5 +32,16 @@ Package {
         "blood_abi_pair_fill",
         "blood_abi_big_sum",
         "blood_abi_big_make",
+        "blood_trap_deep",
+        "blood_trap_via_cb",
+        "blood_lp_crc16",
+        "blood_lp_build",
+        "blood_lp_parse",
+        "blood_lp_seq_newer",
+        "blood_lp_to_hex",
+        "blood_lp_from_hex",
+        "blood_map_probe",
+        "blood_sys_usleep",
+        "blood_sys_clock_now",
     ] }
 }

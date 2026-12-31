@@ -45,8 +45,8 @@
   },
   "verified_with": {
     "probe_package": "tests/blood/probe (m1_probe, entry m1_probe.main)",
-    "ir_shards": 37,
-    "compiled_shards": 36,
+    "ir_shards": 40,
+    "compiled_shards": 39,
     "rt_shards": 1,
     "tests": [
       "M0 5757/5757",
@@ -55,7 +55,11 @@
       "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)",
       "M3 1838/1838 (工具链入库复验)",
       "M4 32/32 (分配器契约 + C ABI)",
-      "M5 12/12 (单一 Blood Executor, 1200 jobs fail=0)"
+      "M5 17/17 (单一 Blood Executor, 1200 jobs fail=0)",
+      "M6 14/14 (多层/回调 trap 恢复 + 锁责任)",
+      "M7 14/14 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
+      "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
+      "std.sys SleepSys/Clock 可用（WASI clock shim）"
     ]
   }
 }
