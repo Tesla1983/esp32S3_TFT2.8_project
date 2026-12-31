@@ -34,11 +34,12 @@ C 侧（`.workbuddy/blood/m0/esp32s3_m1_test/main/main.c`）提供：
 |---|---|---|---|
 | 1 | `--target xtensa-esp32s3-elf` 被 Blood 拒绝（无此 target）；`--emit ir` 需唯一入口 `pkg.main` 且带 `-o dir` 输出分片目录 | 用 `--target wasm32-unknown-unknown`（32 位指针/小端/32 位 GEP 索引），改写 triple=`xtensa-esp32s3-unknown-elf`、datalayout=`e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32`，删 wasm `target-features` | 依赖 32 位 wasm 与 Xtensa 指针宽度一致（实测 M0 纯函数即成立） |
 | 2 | 默认 IR 的 std shard 含 wasm SIMD 内建（`llvm.wasm.bitmask/anytrue/swizzle`），Xtensa 后端崩溃 `Do not know how to split the result of this operator!` | 构建时设 `BLOOD_CPU="-mno-simd128"` 重出 IR ⇒ 27 个非 rt shard 全部编译成功 | 莫用 wasm SIMD 优化 |
-| 3 | TLS 不可用：esp-clang Xtensa 把 TLS 引用写成字面符号 `sym@TPOFF`，IDF 的 bfd ld 无法解析（`undefined reference to 'x@TPOFF'`；`esp-clang` 自带 lld 又不支持 xtensa triple） | **TLS→普通全局**：`thread_local global`→`global`，逐函数（SSA 名是函数作用域！）把 `llvm.threadlocal.address.p0(ptr @X)` 的 `%var` 替换为 `@X` | **同一时刻只能有一个 Blood 执行上下文**；本 M1 测试是「main 调 std → 再交给 Blood FreeRTOS 任务」顺序使用；多任务并发调 Blood 未验证 |
+| 3 | TLS 不可用：esp-clang Xtensa 把 TLS 引用写成字面符号 `sym@TPOFF`，IDF 的 bfd ld 无法解析（`undefined reference to 'x@TPOFF'`；`esp-clang` 自带 lld 又不支持 xtensa triple） | **TLS→普通全局**：`thread_local global`→`global`，逐函数（SSA 名是函数作用域！）把 `llvm.threadlocal.address.p0(ptr @X)` 的 `%var` 替换为 `@X` | **单 Blood 执行上下文**：无锁多任务并发会触发 `__blood_wasm_latch` 重入闸 `ill.n` panic；加全局互斥量串行化后 16000/16000 差分通过（见 `docs/blood-m1-concurrency-esp32s3.md`） |
 | 4 | Xtensa 后端把 `define private` 函数改名 `.L<name>`，调用点经 literal 池仍按 `<name>` 引用 ⇒ `undefined reference to __blood_wasm_record_trap*` | `define private`→`define internal`（保持原名；改 `hidden` 会触发 esp-clang 崩溃） | 仅链接期改名规避 |
 | 5 | `l32r` 字面量越界（`dangerous relocation: l32r: literal target out of range`） | esp-clang 加 `-mtext-section-literals`（对齐 GCC） | — |
 | 6 | `rt.ll`（wasm 运行时）定义 libc/pthread/OS 桩（`malloc/free/memcpy/strlen/strcmp`、`clock_gettime/write/pthread_*/mmap/snprintf/printf/...`）与 IDF newlib/pthread 多定义；分配器用 `llvm.wasm.memory.grow/size` | `rt_surgery.py`：删所有非 `__blood*`/`blood_*`（仅保留 128 位 `__multi3` 等 libgcc 没有的辅助）的 `define`，补 libc `declare`（由 IDF newlib 提供）；`__blood_wasm_grow_to` 改为 `ret false`；`blood_alloc/free` 改为调用 C 垫片 `m1_blood_alloc/free` | `std` 的堆分配全部走 ESP-IDF 堆；`posix_memalign` 由 IDF 提供 |
 | 7 | `xSemaphoreTake/Give` 未解析（静态库 `libblood.a` 排在 `libfreertos.a` 之后） | Blood `extern service Rtos` 符号改绑到 `main.c` 的 C 垫片 `m1_rtos_*`（对象文件总在链接前部），垫片再调 FreeRTOS API | Blood→C→FreeRTOS 两层薄封装；也证明 Blood 的 `extern service` 可调任务/信号量/延时 |
+| 8 | ESP-IDF `malloc` 只有 **4 字节对齐**（`heap_caps_base.c: UNALIGNED_MEM_ALIGNMENT_BYTES=4`），而 Blood std 假设堆指针 ≥8 字节对齐（`buf_free_sized` 的 `ptr & 7` 检查 → trap 19 → `ill.n`） | `ir2xtensa.rewrite` 把 Blood 的 `@malloc/calloc/realloc/free` 改绑 C 垫片 `m1_blood_*8`（`heap_caps_aligned_alloc(8,...)`/`heap_caps_free`）；`rt_surgery.py` 补 declare | 实测诊断 `40/96` 活块非 8 对齐；修复后加锁并发 16000/16000 稳定通过，见 `docs/blood-m1-concurrency-esp32s3.md` |
 
 > 说明：`blood_alloc/free` 的 `m1_blood_alloc` 用 `heap_caps_aligned_alloc(align, size, MALLOC_CAP_8BIT)`
 > （align<8 提升到 8），`m1_blood_free` 用 `heap_caps_free`。`__blood_alloc_arena`/`__blood_export_enter/leave`
@@ -78,8 +79,10 @@ BLOOD_M1_RESULT: PASS (pass=1822 fail=0)
 
 ## 5. 遗留与下一步（M2 候选）
 
-- **多任务并发**：当前 TLS→全局降级，仅验证单上下文；若需多任务同时调 Blood，需要给
-  esp-clang Xtensa 的 TLS 重定位换可解析的链接路径（或在每个任务用独立全局上下文传递状态）。
+- **多任务并发**：已实板验证（`docs/blood-m1-concurrency-esp32s3.md`）：无锁并发会触发运行时
+  `__blood_wasm_latch` 重入闸 `ill.n` panic；**加全局互斥量串行化每次导出调用**后可稳定通过
+  （双核 2 任务 4000 轮 = 16000 项差分，堆 delta=0）。TLS→全局降级意味着仍是单执行上下文，
+  真·多任务并发（每任务独立 TLS）未实现。
 - **中断/DMA/ISR**：未验证（`@c_fn signal_safe` 等）。
 - **std 范围**：已验证分配器/str/Vec/`std.enc`/drop 胶水；`Map`/`std.sys`/`std.tasks`/线程与 panic unwind 未验证。
 - **工具链缺口**：Bridge 脚本（IR 改写 + rt 手术）目前在本机 `.workbuddy/blood/m0/`，若要长期使用应整理成
