@@ -936,7 +936,7 @@ static void sensor_display_report_1hz(float temperature, float humidity,
 static uint32_t s_rt_cycles = 0u;
 static uint32_t s_rt_work_max_plain_us = 0u;
 static uint32_t s_rt_work_max_report_us = 0u;
-static uint32_t s_rt_overruns = 0u;
+static uint32_t s_rt_work_over_50ms = 0u;
 
 static void sensor_display_task(void *pvParameters) {
   ESP_LOGI(TAG, "Sensor/Display task started on core %d", xPortGetCoreID());
@@ -1018,7 +1018,7 @@ static void sensor_display_task(void *pvParameters) {
   /* ── M8-1 增量1（只读诊断）：单拍**实际执行耗时**，与 gap（拍间隔）分口径 ──
      gap_max 是两拍之间的间隔（含 vTaskDelayUntil 等待），不代表任务忙了多久。
      这里在每拍收尾（vTaskDelayUntil 之前）取 esp_timer 差值 = 真实执行耗时，
-     按同一 plain/report 分桶取最大值；执行 >50ms 计入 overruns（缺拍风险代理）。
+     按同一 plain/report 分桶取最大值；执行 >50ms 计入 work_over_50ms（执行>50ms 拍数；非严格漏周期，1Hz 汇聚拍必然命中；真实漏拍看 gap）。
      热路径只更新极值/计数，无打印无分配。 */
   while (1) {
     /* 【第四梯队 · R5-1】本拍与上一拍的真实间隔（未钳位），按"上一拍是否
@@ -1273,7 +1273,7 @@ static void sensor_display_task(void *pvParameters) {
          否则 I2C 的 1 s 超时叠加起来会把整拍拖长、拖垮采样率。 */
       if (!have_frame) {
 #if APP_IMU_FIFO_SOURCE
-        const bool bus_locked = imu_source_lock_bus(50u);
+        const bool bus_locked = imu_source_lock_bus_ex(50u, IMU_LOCK_CALLER_SENSOR);
         if (bus_locked) {
 #endif
           lsm6ds3_frame_t frame;
@@ -1497,7 +1497,7 @@ static void sensor_display_task(void *pvParameters) {
       } else {
         if (work_us > s_rt_work_max_plain_us) s_rt_work_max_plain_us = work_us;
       }
-      if (work_us > 50000u) s_rt_overruns++;
+      if (work_us > 50000u) s_rt_work_over_50ms++;
     }
     vTaskDelayUntil(&last_wake, period);
   }
@@ -1526,5 +1526,5 @@ void sensor_rt_get_stats(sensor_rt_stats_t *out) {
   out->cycles = s_rt_cycles;
   out->work_max_plain_us = s_rt_work_max_plain_us;
   out->work_max_report_us = s_rt_work_max_report_us;
-  out->overruns = s_rt_overruns;
+  out->work_over_50ms = s_rt_work_over_50ms;
 }

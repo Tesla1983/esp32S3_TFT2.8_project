@@ -58,9 +58,33 @@ static volatile uint32_t s_lock_hold_max_us = 0;
 static volatile uint32_t s_lock_fail_count = 0;
 static volatile uint32_t s_lock_depth = 0;
 static volatile int64_t  s_lock_acquired_us = 0;
+/* ── M8-1.1 取证：调用者分项锁统计 + FIFO 全链路计数（只增计数，热路径安全）── */
+#define IMU_LS_N 4u
+static volatile uint32_t s_lock_stats[IMU_LS_N][4]; /* [caller][try/ok/fail/wait_max] */
+static volatile uint32_t s_int1_isr_count = 0;
+static volatile uint32_t s_notify_no_task = 0;
+static volatile uint32_t s_fifo_wake_notify = 0;
+static volatile uint32_t s_fifo_wake_timeout = 0;
+static volatile uint32_t s_fifo_rounds = 0;
+static volatile uint32_t s_fifo_status_ok = 0;
+static volatile uint32_t s_fifo_level_ok = 0;
+static volatile uint32_t s_fifo_empty_poll = 0;
+static volatile uint32_t s_fifo_frames_read = 0;
+static volatile int64_t  s_first_publish_us = -1;  /* 首帧发布时刻，-1=未发布 */
+static volatile int64_t  s_init_done_us = -1;      /* init 完成时刻 */
+static volatile uint16_t s_fifo_last_status_raw = 0;
+static volatile uint16_t s_fifo_last_level_raw = 0;
 
 bool imu_source_lock_bus(uint32_t timeout_ms) {
+    return imu_source_lock_bus_ex(timeout_ms, IMU_LOCK_CALLER_UNKNOWN);
+}
+
+bool imu_source_lock_bus_ex(uint32_t timeout_ms, uint8_t caller) {
+    if (caller >= IMU_LS_N) caller = IMU_LOCK_CALLER_UNKNOWN;
+    s_lock_stats[caller][0]++;
     if (s_bus_mutex == NULL) {
+        s_lock_stats[caller][2]++;
+        s_lock_fail_count++;
         return false;
     }
     const int64_t t0 = esp_timer_get_time();
@@ -68,11 +92,14 @@ bool imu_source_lock_bus(uint32_t timeout_ms) {
                                       pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
     if (!ok) {
         s_lock_fail_count++;
+        s_lock_stats[caller][2]++;
         return false;
     }
     const int64_t t1 = esp_timer_get_time();
     const uint32_t wait = (uint32_t)((t1 - t0) / 1u); /* µs */
     if (wait > s_lock_wait_max_us) s_lock_wait_max_us = wait;
+    if (wait > s_lock_stats[caller][3]) s_lock_stats[caller][3] = wait;
+    s_lock_stats[caller][1]++;
     if (s_lock_depth == 0u) s_lock_acquired_us = t1; /* 最外层获取时刻 */
     s_lock_depth++;
     return true;
@@ -248,7 +275,11 @@ static void imu_source_task(void *arg) {
 
     while (1) {
         /* 等 INT1 通知；超时兜底见头文件说明。 */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_SOURCE_WAIT_TIMEOUT_MS));
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_SOURCE_WAIT_TIMEOUT_MS)) > 0) {
+            s_fifo_wake_notify++;
+        } else {
+            s_fifo_wake_timeout++;
+        }
 
         /* 闸门 ①：每轮唤醒最多排空这么多批，防止任何情况下的紧循环。 */
         for (uint32_t round = 0u; round < IMU_SOURCE_MAX_DRAIN_ROUNDS; round++) {
@@ -259,7 +290,7 @@ static void imu_source_task(void *arg) {
                那就本轮直接退出、等下次通知 —— 绝不阻塞排队，
                否则 FIFO 任务反而会把主循环的 SPI 访问挤在后面。
                温度是慢变量，漏读一轮毫无影响；姿态数据下一批还有。 */
-            if (!imu_source_lock_bus(0u)) {
+            if (!imu_source_lock_bus_ex(0u, IMU_LOCK_CALLER_FIFO)) {
                 break;
             }
             const int64_t batch_t0 = esp_timer_get_time(); /* M8-1：整轮排空耗时 */
@@ -273,6 +304,8 @@ static void imu_source_task(void *arg) {
                 imu_source_unlock_bus();
                 break;
             }
+            s_fifo_status_ok++;
+            s_fifo_last_status_raw = status;
             const uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
 
             if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
@@ -290,6 +323,8 @@ static void imu_source_task(void *arg) {
                 imu_source_unlock_bus();
                 break;
             }
+            s_fifo_level_ok++;
+            s_fifo_last_level_raw = level;
             s_last_level = level;
             if (level > s_max_level) {
                 s_max_level = level;
@@ -299,6 +334,7 @@ static void imu_source_task(void *arg) {
             uint16_t frames = (uint16_t)(level / IMU_SOURCE_WORDS_PER_FRAME);
             if (frames == 0u) {
                 /* 没有完整帧：说明这一轮已经排空，回去等下一次通知。 */
+                s_fifo_empty_poll++;
                 imu_source_unlock_bus();
                 break;
             }
@@ -339,6 +375,8 @@ static void imu_source_task(void *arg) {
 
                 publish_batch(words, n, temp_c);
                 s_batch_count++;
+                s_fifo_frames_read += n;
+                if (s_first_publish_us < 0) s_first_publish_us = esp_timer_get_time();
                 remaining = (uint16_t)(remaining - n);
             }
 
@@ -360,6 +398,7 @@ static void imu_source_task(void *arg) {
             if (level < IMU_SOURCE_WATERMARK_FRAMES * IMU_SOURCE_WORDS_PER_FRAME) {
                 break;
             }
+            s_fifo_rounds++; /* 完整走完一轮排空 */
         }
     }
 }
@@ -481,6 +520,7 @@ esp_err_t imu_source_init(lsm6ds3_t *dev) {
     }
 
     s_running = true;
+    s_init_done_us = esp_timer_get_time(); /* M8-1.1：首帧延迟的计时零点 */
     return ESP_OK;
 }
 
@@ -540,12 +580,31 @@ imu_source_status_t imu_source_get_status(void) {
     st.lock_wait_max_us = s_lock_wait_max_us;
     st.lock_hold_max_us = s_lock_hold_max_us;
     st.lock_fail_count = s_lock_fail_count;
+    for (unsigned c = 0u; c < IMU_LS_N; c++)
+        for (unsigned k = 0u; k < 4u; k++)
+            st.lock_stats[c][k] = s_lock_stats[c][k];
+    st.int1_isr_count = s_int1_isr_count;
+    st.notify_no_task = s_notify_no_task;
+    st.fifo_wake_notify = s_fifo_wake_notify;
+    st.fifo_wake_timeout = s_fifo_wake_timeout;
+    st.fifo_rounds = s_fifo_rounds;
+    st.fifo_status_ok = s_fifo_status_ok;
+    st.fifo_level_ok = s_fifo_level_ok;
+    st.fifo_empty_poll = s_fifo_empty_poll;
+    st.fifo_frames_read = s_fifo_frames_read;
+    st.first_publish_delay_us =
+        (s_first_publish_us < 0 || s_init_done_us < 0)
+            ? -1 : (int32_t)((s_first_publish_us - s_init_done_us) / 1u);
+    st.fifo_last_status_raw = s_fifo_last_status_raw;
+    st.fifo_last_level_raw = s_fifo_last_level_raw;
 
     return st;
 }
 
 void imu_source_notify_from_isr(int *higher_priority_task_woken) {
+    s_int1_isr_count++;              /* M8-1.1：硬件水印中断确实发生 */
     if (s_task == NULL) {
+        s_notify_no_task++;          /* 通知丢失窗口取证 */
         return;
     }
     BaseType_t woken = pdFALSE;

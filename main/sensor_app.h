@@ -114,7 +114,7 @@ typedef struct {
   uint32_t cycles;
   uint32_t work_max_plain_us;
   uint32_t work_max_report_us;
-  uint32_t overruns;
+  uint32_t work_over_50ms; /* 执行>50ms 拍数（1Hz 汇聚拍必然命中，非严格漏周期） */
 } sensor_rt_stats_t;
 
 void sensor_rt_get_stats(sensor_rt_stats_t *out);

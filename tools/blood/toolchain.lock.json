@@ -67,7 +67,8 @@
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
       "std.sys SleepSys/Clock 可用（WASI clock shim）",
       "M8-0.3 影子演练 1201/1201（M8-0 封存：fatal 真保留资源、free_send_fail 入门禁、producer 归还检查、free 队列指针完整性、队列部分创建清理; core1/p3）",
-      "M8-1 增量1 DIAG_RT 埋点上线 + 10 分钟稳态基线（sensor 19.98Hz、汇聚拍 115ms/1Hz、发现 IMU FIFO 首帧启动竞态 P0 待专项排查）"
+      "M8-1 增量1 DIAG_RT 埋点上线 + 10 分钟稳态基线（sensor 19.98Hz、汇聚拍 115ms/1Hz、发现 IMU FIFO 首帧启动竞态 P0 待专项排查）",
+      "M8-1.1 取证固件 3 次冷启动对照（A 实验）：故障签名定位——INT1 从未触发+FIFO 水位恒 0+init 报成功；机制 A/B 被数据排除；芯片侧 fifo_start 偶发未生效待读回校验"
     ]
   }
 }

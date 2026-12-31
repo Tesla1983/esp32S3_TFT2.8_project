@@ -478,17 +478,37 @@ void diag_periodic(void) {
         imu.last_publish_us ? (uint32_t)((now_us - imu.last_publish_us) / 1u) : 0u;
     ESP_LOGI("DIAG_RT",
              "sensor cycles=%lu work_max_plain=%luus work_max_report=%luus "
-             "overruns=%lu | imu batch_max=%luus lock_wait_max=%luus "
-             "lock_hold_max=%luus lock_fail=%lu ovf=%lu err=%lu pub=%lu "
-             "level=%lu age=%luus",
+             "over50=%lu | imu int1_isr=%lu notify_lost=%lu wake=n%lu/t%lu "
+             "rounds=%lu st_ok=%lu lvl_ok=%lu empty=%lu frames=%lu "
+             "first_pub=%dus st_raw=0x%04x lvl_raw=%lu | lock fifo=%lu/%lu/%lu/%luus "
+             "sensor=%lu/%lu/%lu/%luus | batch_max=%luus hold_max=%luus "
+             "ovf=%lu err=%lu pub=%lu level=%lu age=%luus",
              (unsigned long)rt.cycles,
              (unsigned long)rt.work_max_plain_us,
              (unsigned long)rt.work_max_report_us,
-             (unsigned long)rt.overruns,
+             (unsigned long)rt.work_over_50ms,
+             (unsigned long)imu.int1_isr_count,
+             (unsigned long)imu.notify_no_task,
+             (unsigned long)imu.fifo_wake_notify,
+             (unsigned long)imu.fifo_wake_timeout,
+             (unsigned long)imu.fifo_rounds,
+             (unsigned long)imu.fifo_status_ok,
+             (unsigned long)imu.fifo_level_ok,
+             (unsigned long)imu.fifo_empty_poll,
+             (unsigned long)imu.fifo_frames_read,
+             (int)imu.first_publish_delay_us,
+             (unsigned)imu.fifo_last_status_raw,
+             (unsigned long)imu.fifo_last_level_raw,
+             (unsigned long)imu.lock_stats[1][0],
+             (unsigned long)imu.lock_stats[1][1],
+             (unsigned long)imu.lock_stats[1][2],
+             (unsigned long)imu.lock_stats[1][3],
+             (unsigned long)imu.lock_stats[2][0],
+             (unsigned long)imu.lock_stats[2][1],
+             (unsigned long)imu.lock_stats[2][2],
+             (unsigned long)imu.lock_stats[2][3],
              (unsigned long)imu.batch_max_us,
-             (unsigned long)imu.lock_wait_max_us,
              (unsigned long)imu.lock_hold_max_us,
-             (unsigned long)imu.lock_fail_count,
              (unsigned long)imu.overrun_count,
              (unsigned long)imu.read_error_count,
              (unsigned long)imu.published,

@@ -275,7 +275,22 @@ typedef struct {
     uint32_t batch_max_us;       /* 单次「锁内整轮排空」最大耗时 */
     uint32_t lock_wait_max_us;   /* imu_source_lock_bus 最大等待（成功获取） */
     uint32_t lock_hold_max_us;   /* 总线锁最大持有时长（最外层 take→give） */
-    uint32_t lock_fail_count;    /* lock_bus 获取失败累计（含 timeout=0 让路） */
+    uint32_t lock_fail_count;    /* lock_bus 获取失败累计（全部调用者，M8-1.1 起另有分项） */
+    /* ── M8-1.1 取证（FIFO 首帧竞态专项）：调用者分项锁统计与全链路计数 ── */
+    uint32_t lock_stats[4][4];   /* [caller][0=尝试 1=成功 2=失败 3=等待max µs]
+                                    caller: 0=unknown 1=fifo_task 2=sensor_display 3=init */
+    uint32_t int1_isr_count;     /* INT1 ISR 进入次数（硬件水印是否发生） */
+    uint32_t notify_no_task;     /* ISR 通知时任务句柄尚为 NULL（通知丢失窗口） */
+    uint32_t fifo_wake_notify;   /* 由 INT1 通知唤醒 */
+    uint32_t fifo_wake_timeout;  /* 由 1s 超时兜底唤醒 */
+    uint32_t fifo_rounds;        /* 完成的排空轮数（走到轮尾） */
+    uint32_t fifo_status_ok;     /* FIFO_STATUS 读取成功次数 */
+    uint32_t fifo_level_ok;      /* FIFO_LEVEL 读取成功次数 */
+    uint32_t fifo_empty_poll;    /* 获取锁后水位无完整帧（empty 轮） */
+    uint32_t fifo_frames_read;   /* FIFO 读出的帧数累计 */
+    int32_t  first_publish_delay_us; /* 首帧发布距 init 完成（<0 = 尚未发布） */
+    uint16_t fifo_last_status_raw;   /* 最近一次 FIFO_STATUS 原始值 */
+    uint16_t fifo_last_level_raw;    /* 最近一次 FIFO_LEVEL 原始值 */
 } imu_source_status_t;
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -315,6 +330,14 @@ typedef struct {
  *         false = 未持锁（**不要**调用 unlock）
  */
 bool imu_source_lock_bus(uint32_t timeout_ms);
+
+/* M8-1.1 取证：带调用者标签的锁获取（统计分项）。caller:
+ * 0=unknown 1=fifo_task 2=sensor_display 3=init。行为与 lock_bus 完全一致。 */
+#define IMU_LOCK_CALLER_UNKNOWN 0u
+#define IMU_LOCK_CALLER_FIFO    1u
+#define IMU_LOCK_CALLER_SENSOR  2u
+#define IMU_LOCK_CALLER_INIT    3u
+bool imu_source_lock_bus_ex(uint32_t timeout_ms, uint8_t caller);
 
 /** @brief 释放总线锁。只能与成功的 imu_source_lock_bus() 配对调用。 */
 void imu_source_unlock_bus(void);
