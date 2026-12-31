@@ -88,7 +88,7 @@ BLOOD_M0_RESULT: PASS (pass=5757 fail=0)
 | Blood 代码可以编译成 ESP32-S3 可执行机器码并实际运行 | ✅ 已验证（5757/0 差分通过） |
 | Blood C ABI 导出可被 IDF GCC 链接调用（Xtensa windowed ABI 兼容） | ✅ 已验证 |
 | 官方目标缺 Xtensa：当前仍需「wasm32 IR → 改写 triple/datalayout/attributes → esp-clang」桥接 | ⚠️ 工程化缺口，脚本 `ir2xtensa.py` 暂存 `.workbuddy/blood/m0/` |
-| 未验证：含 std 运行时/堆分配/panic 展开/中断/FreeRTOS 集成的 Blood 模块 | ⏳ 下一阶段 |
+| 未验证：含 std 运行时/堆分配/panic 展开/中断/FreeRTOS 集成的 Blood 模块 | ✅ std+RTOS 已在 M1 实板验证，见 `docs/blood-m1-esp32s3.md`（panic unwind/中断仍未验证） |
 | 未验证：替换整个 `lora_proto.c`（build/parse/seq_newer/hex）| ⏳ M1 可扩展（同法导出更多函数或整模块） |
 
 > 可复现路径：`.workbuddy/blood/v0.0.28/bin/blood.exe` → `lp_probe` → `--emit ir --target
