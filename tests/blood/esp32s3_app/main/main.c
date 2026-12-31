@@ -11,6 +11,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -1077,13 +1078,16 @@ typedef struct {
     uint32_t busy_us;
 } pt_cfg_t;
 
+#define PT_STOP_BIT 1u
+
 typedef struct {
     const pt_cfg_t *cfg;
     uint32_t run_ms;
     TaskHandle_t owner;
-    volatile int *stop;              /* 失败清理：请求提前退出 */
+    EventGroupHandle_t stop;         /* 广播式停止请求（跨核同步原语，M5.1.2.2） */
     volatile uint32_t periods, missed, worst_jitter_us;
-    uint32_t sum_jitter_us;          /* 平均抖动分母（= periods） */
+    volatile uint32_t neg_wakes;     /* 早于绝对节拍表唤醒的次数（理论不可能，出现即异常） */
+    uint64_t sum_jitter_us;          /* 平均抖动分子（分母 = periods；uint64 防溢出） */
 } pt_ctx_t;
 
 static void pt_task(void *arg)
@@ -1096,7 +1100,8 @@ static void pt_task(void *arg)
     int64_t next = esp_timer_get_time() + period_us;
     int64_t deadline = c->run_ms * 1000ll;
     int64_t t0 = esp_timer_get_time();
-    while (!(c->stop && *c->stop) && esp_timer_get_time() - t0 < deadline) {
+    while (!(c->stop && xEventGroupGetBits(c->stop)) &&
+           esp_timer_get_time() - t0 < deadline) {
         int64_t remain = next - esp_timer_get_time();
         if (remain > 0) {
             /* ceil 到 tick：vTaskDelay(0) 只让出同优先级、不保证低优先级运行；
@@ -1104,9 +1109,14 @@ static void pt_task(void *arg)
             int64_t ticks = (remain + tick_us - 1) / tick_us;
             vTaskDelay((TickType_t)(ticks < 1 ? 1 : ticks));
         }
-        int64_t jitter = esp_timer_get_time() - next; /* ≥0，晚起多少 µs（含 tick 量化） */
-        if (jitter > (int64_t)c->worst_jitter_us) c->worst_jitter_us = (uint32_t)jitter;
-        c->sum_jitter_us += (uint32_t)jitter;
+        int64_t jitter = esp_timer_get_time() - next; /* 理论 ≥0，晚起 µs（含 tick 量化） */
+        if (jitter < 0) {
+            /* 绝对节拍表下早醒不可能；出现即统计（诊断用，不进 sum） */
+            c->neg_wakes++;
+        } else {
+            if (jitter > (int64_t)c->worst_jitter_us) c->worst_jitter_us = (uint32_t)jitter;
+            c->sum_jitter_us += (uint64_t)jitter;
+        }
         if (jitter >= period_us) c->missed += (uint32_t)(jitter / period_us); /* 错过的整拍数 */
         c->periods++;
         /* 模拟一拍的固定工作量（IMU 批量/GUI 提交等的 CPU 占用） */
@@ -1124,8 +1134,8 @@ typedef struct {
     uint32_t run_ms;
     SemaphoreHandle_t bus;   /* 模拟总线锁（LVGL/SPI）——持锁提交 */
     TaskHandle_t owner;
-    volatile int *stop;
     volatile uint32_t jobs, jobs_ok, jobs_fail;
+    EventGroupHandle_t stop;
 } pl_ctx_t;
 
 static void pl_worker(void *arg)
@@ -1136,7 +1146,8 @@ static void pl_worker(void *arg)
     for (uint32_t i = 0; i < sizeof(in); i++) in[i] = (uint8_t)(i + c->id);
     int64_t t0 = esp_timer_get_time();
     blood_bridge_trap_info_t ti;
-    while (!(c->stop && *c->stop) && esp_timer_get_time() - t0 < (int64_t)c->run_ms * 1000ll) {
+    while (!(c->stop && xEventGroupGetBits(c->stop)) &&
+           esp_timer_get_time() - t0 < (int64_t)c->run_ms * 1000ll) {
         m5_job_t j = { .in = in, .len = 64, .out = out, .out_len = sizeof(out) };
         xSemaphoreTake(c->bus, portMAX_DELAY);
         int rc = blood_executor_run(job_crc, &j, &ti);
@@ -1166,7 +1177,7 @@ static int test_executor_product_load(void)
     };
     int ok = 1;
     TaskHandle_t me = xTaskGetCurrentTaskHandle();
-    printf("M512: product-morphic load, 3 real-time tasks + 2 submitters, 5s/combo\n");
+    printf("M512: product-morphic load, 3 real-time tasks + 2 submitters, 60s/combo\n");
     printf("M512: configTICK_RATE_HZ=%d (jitter includes tick quantization)\n",
            (int)configTICK_RATE_HZ);
 
@@ -1184,11 +1195,14 @@ static int test_executor_product_load(void)
         stop_flag = 0;
         memset((void *)pt, 0, sizeof(pt));
         memset((void *)pl, 0, sizeof(pl));
+        EventGroupHandle_t stop_eg = xEventGroupCreate();
+        ck(stop_eg != NULL, "m512_stop_eg", 0, 0);
+        if (!stop_eg) return 0;
         for (int i = 0; i < 3; i++) {
-            pt[i].cfg = &cfgs[i]; pt[i].run_ms = 5000; pt[i].owner = me; pt[i].stop = &stop_flag;
+            pt[i].cfg = &cfgs[i]; pt[i].run_ms = 60000; pt[i].owner = me; pt[i].stop = stop_eg;
         }
         for (int i = 0; i < 2; i++) {
-            pl[i].id = i; pl[i].run_ms = 5000; pl[i].owner = me; pl[i].stop = &stop_flag;
+            pl[i].id = i; pl[i].run_ms = 60000; pl[i].owner = me; pl[i].stop = stop_eg;
         }
         SemaphoreHandle_t bus = xSemaphoreCreateMutex();
         for (int i = 0; i < 2; i++) pl[i].bus = bus;
@@ -1200,6 +1214,7 @@ static int test_executor_product_load(void)
 
         BaseType_t r = pdPASS;
         int created = 0; /* 已成功创建的任务数（3 实时 + 2 提交） */
+        int fatal = 0;   /* 清理不安全：禁止删资源、禁止下一组合（M5.1.2.2 P1-2） */
         for (int i = 0; i < 3 && r == pdPASS; i++) {
             r = xTaskCreatePinnedToCore(pt_task, cfgs[i].name, cfgs[i].stack,
                                         &pt[i], cfgs[i].prio, NULL, cfgs[i].core);
@@ -1212,15 +1227,23 @@ static int test_executor_product_load(void)
         }
         ck(r == pdPASS, "m512_tasks_create", (uint32_t)r, pdPASS);
         if (r != pdPASS) {
-            /* M5.1.2.1 统一失败清理：通知退出 → 等已创建任务全部结束 → 再删资源 */
-            stop_flag = 1;
+            /* M5.1.2.2：广播停止 → 必须等齐全部退出才删资源；等不齐即致命失败，
+             * 保留现场（不删仍可能被访问的对象、不进下一组合）。 */
+            xEventGroupSetBits(stop_eg, PT_STOP_BIT);
             uint32_t d2 = 0;
-            for (int w = 0; d2 < (uint32_t)created && w < 2000; w++)
+            for (int w = 0; d2 < (uint32_t)created && w < 3000; w++)
                 d2 += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             vTaskDelay(pdMS_TO_TICKS(60));
             ck(d2 == (uint32_t)created, "m512_fail_cleanup", d2, (uint32_t)created);
-            vSemaphoreDelete(bus);
-            blood_executor_test_shutdown();
+            if (d2 == (uint32_t)created) {
+                vSemaphoreDelete(bus);
+                blood_executor_test_shutdown();
+            } else {
+                fatal = 1; /* 宁可保留现场报 FAIL，也不释放仍被使用的对象 */
+                ok = 0;
+            }
+            vEventGroupDelete(stop_eg);
+            if (fatal) return 0;
             blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
                                           BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
             return 0;
@@ -1229,16 +1252,28 @@ static int test_executor_product_load(void)
         uint32_t dones = 0;
         for (int w = 0; dones < 5 && w < 3000; w++)
             dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
-        if (dones < 5) { /* 未等齐：通知退出，避免悬空任务访问已删除资源 */
-            stop_flag = 1;
-            for (int w = 0; dones < 5 && w < 2000; w++)
+        if (dones < 5) { /* 未等齐：广播停止，等齐才清理；等不齐即致命失败 */
+            xEventGroupSetBits(stop_eg, PT_STOP_BIT);
+            for (int w = 0; dones < 5 && w < 3000; w++)
                 dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            if (dones < 5) fatal = 1;
+        }
+        ck(dones == 5, "m512_workers_done", dones, 5);
+        if (fatal) {
+            ck(0, "m512_fatal_cleanup_skipped", dones, 5);
+            vEventGroupDelete(stop_eg);
+            ok = 0;
+            return 0; /* 保留现场：不删 bus/Executor，不进下一组合 */
         }
         vTaskDelay(pdMS_TO_TICKS(60)); /* 等 IDLE 回收 */
-        ck(uxTaskGetNumberOfTasks() == tb, "m512_no_task_leak",
+        int no_leak = (uxTaskGetNumberOfTasks() == tb);
+        ck(no_leak, "m512_no_task_leak",
            (uint32_t)uxTaskGetNumberOfTasks(), (uint32_t)tb);
+        if (!no_leak) ok = 0;
         size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
         size_t largest1 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        int64_t largest_delta = (int64_t)largest1 - (int64_t)largest0;
+        int largest_ok = (largest_delta >= -512 && largest_delta <= 512);
         blood_executor_get_stats(&st_after);
         uint32_t jobs = pl[0].jobs + pl[1].jobs;
         uint32_t jobs_ok = pl[0].jobs_ok + pl[1].jobs_ok;
@@ -1254,8 +1289,18 @@ static int test_executor_product_load(void)
                (unsigned long)missed, (unsigned long)worst, (unsigned long)jobs,
                (unsigned long)jobs_ok, (unsigned long)jobs_fail,
                (long long)((int64_t)ha - (int64_t)hb),
-               (long long)((int64_t)largest1 - (int64_t)largest0),
+               (long long)largest_delta,
                (unsigned long)st_after.stack_hwm_bytes, (unsigned long)st_after.traps);
+        /* P2-3：per-task 独立量化（worst/avg/periods/missed），定位受影响任务 */
+        for (int i = 0; i < 3; i++) {
+            uint64_t avg = pt[i].periods ? pt[i].sum_jitter_us / pt[i].periods : 0;
+            printf("M512   task %-7s periods=%lu missed=%lu worst=%luus avg=%lluus neg_wakes=%lu\n",
+                   cfgs[i].name, (unsigned long)pt[i].periods,
+                   (unsigned long)pt[i].missed,
+                   (unsigned long)pt[i].worst_jitter_us,
+                   (unsigned long long)avg,
+                   (unsigned long)pt[i].neg_wakes);
+        }
         char nm[40];
         snprintf(nm, sizeof(nm), "m512_%s_done", combos[ci].tag);
         ck(dones == 5, nm, dones, 5);
@@ -1276,9 +1321,11 @@ static int test_executor_product_load(void)
         snprintf(nm, sizeof(nm), "m512_%s_jobs_ok", combos[ci].tag);
         ck(jobs_fail == 0 && jobs_ok == jobs, nm, jobs_fail, 0);   /* P1-1：结果差分 */
         snprintf(nm, sizeof(nm), "m512_%s_exec_stats", combos[ci].tag);
-        ck(st_after.traps == st_before.traps && st_after.jobs_failed == st_before.jobs_failed &&
-           (st_after.jobs_done - st_before.jobs_done) == jobs_ok,
-           nm, (uint32_t)(st_after.jobs_done - st_before.jobs_done), jobs_ok);
+        int stats_ok = (st_after.traps == st_before.traps &&
+                        st_after.jobs_failed == st_before.jobs_failed &&
+                        (st_after.jobs_done - st_before.jobs_done) == jobs_ok);
+        ck(stats_ok, nm, (uint32_t)(st_after.jobs_done - st_before.jobs_done), jobs_ok);
+        if (!stats_ok) ok = 0;
         snprintf(nm, sizeof(nm), "m512_%s_jobs", combos[ci].tag);
         ck(jobs_ok >= 200, nm, jobs_ok, 200);      /* 有效吞吐（非裸循环计数） */
         snprintf(nm, sizeof(nm), "m512_%s_heap", combos[ci].tag);
@@ -1286,9 +1333,9 @@ static int test_executor_product_load(void)
         ck(ha >= hb - 512 && ha <= hb + 512, nm, (uint32_t)hb, (uint32_t)ha);
         if (!(ha >= hb - 512 && ha <= hb + 512)) ok = 0;
         snprintf(nm, sizeof(nm), "m512_%s_largest", combos[ci].tag);
-        ck(largest1 + 512 >= largest0 && largest0 <= largest1 + 512, nm,
-           (uint32_t)largest0, (uint32_t)largest1);
-        if (!(largest1 + 512 >= largest0 && largest0 <= largest1 + 512)) ok = 0;
+        /* P1-1 修复：有符号差值真双向 ±512（旧式两行写法实为同一条件） */
+        ck(largest_ok, nm, (uint32_t)largest0, (uint32_t)largest1);
+        if (!largest_ok) ok = 0;
         snprintf(nm, sizeof(nm), "m512_%s_stacks", combos[ci].tag);
         ck(st_after.stack_hwm_bytes >= 1024, nm, st_after.stack_hwm_bytes, 1024);
         if (!(dones == 5 && missed == 0 && jobs_fail == 0 && jobs_ok >= 200 &&
@@ -1298,12 +1345,13 @@ static int test_executor_product_load(void)
         blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
                                       BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
     }
-    /* 收尾：恢复默认组合并保持就绪（后续测试/结论口径） */
+    /* 收尾：恢复默认组合并保持就绪（后续测试/结论口径）；绑定到专项结果（P2-2） */
     blood_executor_test_shutdown();
     blood_executor_test_set_sched(BLOOD_EXECUTOR_DEFAULT_CORE,
                                   BLOOD_EXECUTOR_DEFAULT_PRIO, 12288);
-    ck(blood_executor_init() == 0, "m512_final_init", 0, 0);
-    return ok;
+    int fin = (blood_executor_init() == 0);
+    ck(fin, "m512_final_init", 0, 0);
+    return ok && fin;
 }
 
 

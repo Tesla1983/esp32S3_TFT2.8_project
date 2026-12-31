@@ -61,7 +61,7 @@
       "M3 1838/1838 (工具链入库复验)",
       "M4 32/32 (分配器契约 + C ABI)",
       "M5 31/31 (Executor + 初始化失败注入 + 双核并发初始化独占权)",
-      "M5.1.2 4/4 组合（M5.1.2.1 门禁加固: job 结果差分 ok=1001 fail=0、堆/最大块双向门禁 Δ=0、per-task 抖动<半周期、任务数无残留）",
+      "M5.1.2 4/4 组合×60s（M5.1.2.1 门禁加固 + M5.1.2.2 largest 真双向/EventGroup 停止/清理竞态消除/per-task 量化: jobs ok=12001 fail=0, missed=0, 堆与最大块 Δ=0, neg_wakes=tick 相位特性已取证）",
       "M6 11/11 (Sink 逃逸阻止 DCE + 零泄漏硬门禁 + trap 时刻快照：实测每层急切 drop、trap 时无活动分配 + 锁责任)",
       "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",

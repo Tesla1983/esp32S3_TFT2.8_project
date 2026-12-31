@@ -213,3 +213,42 @@ missed=0、jobs ok=1001/959 fail=0、堆与最大块 Δ=0、任务数无残留�
 **调度候选结论（供 M8 定夺，不预先锁定）**：core1/p3 抖动最小（12369µs）、
 core1/p6 与 p4 相当（~12.7ms）；审计倾向 core1/p3 的理由成立（p6 主动压制实时链），
 最终在 M8 整机（真实 LVGL/SPI/FIFO/Wi-Fi 并行）里按 DIAG 数据定。
+
+
+## 12. M5.1.2.2 清理竞态/门禁真双向修复 + 60s 四组合复测（00c6bc9 审计后，2026-12-31）
+
+审计（00c6bc9）两处 P1、三处 P2 全部核实成立并修复（ELF `b3e3649eb2ef...`，
+`checks: pass=1997 fail=0`，`BLOOD_M512_RESULT: PASS`）：
+
+| 项 | 修复 | 实测 |
+|---|---|---|
+| P1-1 largest 门禁假双向 | 旧式 `largest1+512>=largest0 && largest0<=largest1+512` 两行确为同一条件；改有符号差值 `largest_delta∈[-512,+512]`（计算上移到采样点，printf/ck/汇总共用） | 4 组合 `largest_d=0` |
+| P1-2 清理竞态 | 广播停止后**必须等齐 created 个退出才删资源**；等不齐 ⇒ `fatal=1`：保留现场（不删 bus/Executor）、报 FAIL、不进下一组合——宁可留现场也不释放仍被使用的对象 | 代码落地（正常路径未触发） |
+| P2-1 volatile 跨核 | `stop_flag` → **EventGroup 广播**（`xEventGroupSetBits/GetBits`，FreeRTOS 同步原语） | 已生效 |
+| P2-2 结果绑定 | `m512_no_task_leak`、Executor 统计一致性、`m512_final_init` 全部 `ok = ok && cond`；workers 未等齐单独 ck | 双口径一致 |
+| P2-3 时长/输出 | 每组合 **60 s**（原 5 s）；per-task 独立输出 `periods/missed/worst/avg/neg_wakes` | 1200/1200/1818 拍 |
+
+### 60 s × 4 组合量化结果
+
+| 组合 | missed | worst(global) | jobs ok/fail | sensor worst/avg | imu worst/avg | gui worst/avg |
+|---|---|---|---|---|---|---|
+| core1_p6（默认） | 0 | 12730 µs | 12001/0 | **0**/0 µs | 4969/4397 µs | 12730/4466 µs |
+| core1_p4 | 0 | 12751 µs | 12001/0 | 0/0 | 4995/4423 µs | 12751/4483 µs |
+| core1_p3 | 0 | 12364 µs | 12001/0 | 0/0 | 5177/4347 µs | 12364/4161 µs |
+| core0_p5 | 0 | 16321 µs | 11492/0 | 4353/4353 µs | 14353/9415 µs | 16321/6572 µs |
+
+### 测量口径的诚实结论（neg_wakes 取证）
+
+per-task 诊断暴露 `sensor avg` 异常 → 加 `neg_wakes`（早于 µs 绝对节拍表醒来的次数）取证：
+- **sensor neg_wakes=1200/1200**（core1 各组合，每拍必现）：FreeRTOS `vTaskDelay(n)` 按 tick
+  计数唤醒，若在 tick 中途开始延时，会相对 µs 时基**早醒至多一个 tick（10ms）**——这是
+  tick/µs 相位差的固有特性，非调度异常；sensor 忙 4ms + 50ms=整 5 tick，每拍都命中。
+- gui neg_wakes≈16%（33ms=3.3 tick，取整后部分拍早醒）；core0_p5 的 sensor/imu 无早醒
+  （该组合受跨核负载，全部晚醒）。
+- **抖动窗口的真实口径 = [-1 tick, +worst]**；missed==0（绝对 µs 表整拍错失）仍是最硬门禁，
+  worst 侧含量化已如 §11 处理。前两轮（bee987c/00c6bc9）报告的「worst_jitter」因此只反映
+  晚醒侧；本轮起 neg_wakes 一并留痕。
+
+### 调度候选（供 M8，维持审计倾向）
+core1/p3：worst 12.4ms（gui 半周期门禁内）、imu avg 最小（4.3ms）、jobs 吞吐与 p6 相同
+（12001）；core1/p6 无优势。最终参数在 M8 整机（真实 LVGL/SPI/FIFO/Wi-Fi）DIAG 定。
