@@ -2201,6 +2201,10 @@ static int test_m8_shadow_drill(void)
             vQueueDelete(s_m8q_free); s_m8q_free = NULL;
             vEventGroupDelete(stop);
             blood_executor_test_shutdown();
+            /* 🔴 M8.0.4（审计 P1）：无论清理成功与否都不得进入正常验收路径——
+             * 否则将访问已删除的队列句柄/EG（created=0 直接进统计；created>0
+             * 时退出通知已被本分支消费，后续 dones 会假性超时并 SetBits 失效 EG）。 */
+            return 0;
         } else {
             /* 🔴 fatal：等不齐 = 有已创建任务未确认退出，它们之后仍可能
              * xEventGroupGetBits(s_m8.stop)。保留全部仍可能被引用的资源
@@ -2282,19 +2286,27 @@ static int test_m8_shadow_drill(void)
     /* M8.0.3：free 队列指针完整性——取出全部，校验 = 12 个不同池地址且恰好各一次 */
     int ptr_ok = 1;
     {
-        m8_job_t *seen[M8Q_LEN + 4] = { 0 };
-        int n_seen = 0;
+        /* M8.0.4（审计 P2）：损坏指针不得做关系比较/指针减法——用 uintptr_t
+         * 做地址范围与元素对齐校验，再以位图查重复；放回必须成功并复核数量。 */
+        static bool seen_map[M8Q_LEN + 4];
+        memset(seen_map, 0, sizeof(seen_map));
+        uintptr_t base = (uintptr_t)&s_m8_pool[0];
+        uintptr_t end = base + sizeof(s_m8_pool);
+        size_t elem = sizeof(s_m8_pool[0]);
         for (int i = 0; i < M8Q_LEN + 4 && ptr_ok; i++) {
             m8_job_t *pv = NULL;
             if (xQueueReceive(s_m8q_free, &pv, 0) != pdTRUE) { ptr_ok = 0; break; }
-            if (pv < &s_m8_pool[0] || pv > &s_m8_pool[M8Q_LEN + 3] ||
-                ((pv - &s_m8_pool[0]) != (pv - s_m8_pool))) { ptr_ok = 0; }
-            for (int k = 0; k < n_seen; k++)
-                if (seen[k] == pv) { ptr_ok = 0; break; }   /* 重复指针 */
-            seen[n_seen++] = pv;
-            xQueueSend(s_m8q_free, &pv, 0); /* 校验后原样放回 */
+            uintptr_t addr = (uintptr_t)pv;
+            if (addr < base || addr >= end || (addr - base) % elem != 0u) {
+                ptr_ok = 0;
+            } else {
+                size_t idx = (size_t)((addr - base) / elem);
+                if (idx >= (size_t)(M8Q_LEN + 4) || seen_map[idx]) ptr_ok = 0;
+                else seen_map[idx] = true;
+            }
+            if (xQueueSend(s_m8q_free, &pv, 0) != pdTRUE) ptr_ok = 0;
         }
-        if (n_seen != M8Q_LEN + 4) ptr_ok = 0;
+        if (uxQueueMessagesWaiting(s_m8q_free) != (M8Q_LEN + 4)) ptr_ok = 0;
     }
     snprintf(nm, sizeof(nm), "m8_acct");
     ck(acct_ok, nm, (uint32_t)s_m8.produced,
