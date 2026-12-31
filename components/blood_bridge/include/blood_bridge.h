@@ -1,0 +1,72 @@
+#pragma once
+/* Blood → ESP32-S3 运行时桥接组件（M4 分配器/ABI 契约 + M5 单一 Blood Executor）。
+ *
+ * 约束（实测口径见 docs/blood-port-verification.md）：
+ *  - Blood 运行时按单执行上下文移植（TLS 降级为全局 + __blood_wasm_latch 重入闸）。
+ *    所有 Blood 导出调用必须串行：常规业务统一走 blood_executor_run()；
+ *    测试/初始化阶段的直接调用必须保证同一时刻只有一个调用者，且 ISR 禁止进入。
+ *  - Blood std 堆分配要求 >= 8 字节对齐（IDF malloc 只保证 4 字节），
+ *    因此运行时导出 malloc/calloc/realloc/free 已改绑到 m1_blood_*8 垫片。
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ── 分配器垫片（供 Blood 运行时/IR 改写后的调用） ───────────────────────── */
+void *m1_blood_alloc(uint32_t size, uint32_t align);
+void  m1_blood_free(void *p, uint32_t size);
+void *m1_blood_malloc8(uint32_t size);
+void *m1_blood_calloc8(uint32_t n, uint32_t size);
+void *m1_blood_realloc8(void *p, uint32_t size);
+void  m1_blood_free8(void *p);
+
+/* 故障注入（测试钩子）：>=0 表示再允许 n 次成功后，之后的分配全部失败；
+ * -1 = 关闭。仅用于 OOM / realloc 失败路径测试。 */
+void blood_bridge_alloc_fail_after(int n);
+
+/* ── RTOS 服务垫片（Blood extern service Rtos 绑定符号） ─────────────────── */
+void     m1_rtos_delay(uint32_t ticks);
+uint32_t m1_rtos_tick(void);
+int32_t  m1_rtos_sem_take(uint32_t handle, uint32_t ticks);
+int32_t  m1_rtos_sem_give(uint32_t handle);
+
+/* ── 受控 trap 捕获/返回（setjmp/longjmp 回 C 调用边界；非通用 unwind） ──── */
+typedef int (*blood_bridge_fn_t)(void *arg);
+
+typedef struct {
+    int trapped;    /* 1 = 被 trap 中断；0 = 正常返回；<0 = 调用被拒绝（重入/未初始化） */
+    int trap_kind;  /* Blood 运行时 trap kind（如 9=assert, 4=bounds, 19=bad free/alloc） */
+    int trap_expr;  /* trap 表达式/位置标识（存在时） */
+} blood_bridge_trap_info_t;
+
+/* 在调用者栈帧上建立 setjmp 上下文后执行 fn(arg)；trap 时 longjmp 回此返回，
+ * 填 info（trapped=1），并把 __blood_wasm_latch 复位为 0。
+ * 注意：不提供嵌套——s_armed 期间再次调用返回 trapped=-1。
+ * 未捕获路径（未经过本函数）直接 __builtin_trap() 保持原 panic 语义。 */
+int blood_bridge_call(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info);
+
+/* ── 单一 Blood Executor（FreeRTOS 单任务 + 请求队列） ───────────────────── */
+typedef struct {
+    uint32_t jobs_done;
+    uint32_t jobs_failed;
+    uint32_t traps;
+    uint32_t stack_hwm_bytes;  /* 最近一次采样的执行器任务栈高水位（字节） */
+    int      last_trap_kind;
+} blood_executor_stats_t;
+
+/* 创建 Executor 任务与队列；返回 0 成功，<0 失败。可重复调用（幂等）。 */
+int blood_executor_init(void);
+
+/* 提交一个 Blood 调用任务并阻塞等待完成（队列满时阻塞 = 背压）。
+ * fn 会在 Executor 任务上下文执行。返回 fn 的返回值；info 可传 NULL。 */
+int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info);
+
+void blood_executor_get_stats(blood_executor_stats_t *out);
+
+#ifdef __cplusplus
+}
+#endif

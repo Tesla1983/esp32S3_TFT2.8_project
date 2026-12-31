@@ -54,6 +54,9 @@ KNOWN_INTRINSICS = {
     "llvm.usub.with.overflow.i64",
     "llvm.umul.with.overflow.i32",
     "llvm.umul.with.overflow.i64",
+    # M4 ABI 探针（i64 有符号算术的 checked 溢出检查）
+    "llvm.smul.with.overflow.i64",
+    "llvm.ssub.with.overflow.i64",
     "llvm.threadlocal.address.p0",
 }
 KNOWN_INTRINSIC_PREFIXES = (

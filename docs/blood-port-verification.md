@@ -6,7 +6,8 @@
 > 路径是「Blood 出 wasm32 LLVM IR → 离线改写 → esp-clang 编 Xtensa 对象 → IDF 链接」；
 > **Blood 官方无 Xtensa 目标**，全程未改 Blood 编译器、未改 IDF、未改主线固件源码
 > （`d3d6644` / ELF `b1d8bcfda...` 保持原样）。桥接工具链已入库：
-> `tools/blood/`（构建）+ `tests/blood/`（探针包与最小测试工程），详见第 2.1 节。
+> `tools/blood/`（构建）+ `components/blood_bridge/`（运行时垫片/Executor）+ `tests/blood/`
+> （探针包与最小测试工程），详见第 2.1 节；M4/M5 见 `docs/blood-m4-m5-esp32s3.md`。
 
 ## 1. 验证矩阵（全部实板，串口实测）
 
@@ -17,19 +18,22 @@
 | M1 并发 | TLS 已降级为全局：无锁双核并发 **启动即 `IllegalInstruction` panic**（`__blood_wasm_latch` 重入闸）；加全局互斥量串行化每次导出调用 | **16000 / 16000 PASS**，fail=0，heap_delta=0 | 同上 |
 | M2 | `std.tasks`（`par_map`/`scope`+`fork`/`all`）；FFI 回调（`@indirect` C 函数指针、C 回调内再进 Blood、C 取导出符号地址）；受控 trap 捕获/返回（`assert` trap kind=9、越界 trap kind=4，经 `setjmp/longjmp` 回 C 后继续调用） | **1838 / 1838 PASS**，`BLOOD_M2_RESULT: PASS` | `e51f42521a...` |
 | M3 | 桥接工具链入库（`tools/blood/`）+ 探针包/测试工程入库（`tests/blood/`）+ `toolchain.lock.json` + CI；用仓库内统一入口重建 `libblood.a` 并实板复跑 M2 | **1838 / 1838 PASS**（同一探针 + 新工具链版本自检） | `e720dc4f88...` |
+| M4 | 分配器契约（8 字节对齐/calloc 溢出/realloc 失败保旧指针/混合尺寸碎片/OOM→trap kind=7 可恢复）+ C ABI（i64/u64、f32/f64、struct 指针与 40B 大结构体 byval/sret、`@repr(C,u8)` enum、slice/hex/Vec 边界）；垫片迁入 `components/blood_bridge` | **M4 32 / 32 PASS**（`BLOOD_M4_RESULT: PASS`） | `b75495824b...` |
+| M5 | 单一 Blood Executor（FreeRTOS 单任务 + 8 深请求队列 + 静态槽位，`blood_bridge_call` 捕获 trap）：3 业务任务 1200 次提交 CRC/hex 差分、trap job（kind=9）恢复、统计与栈高水位 | **M5 12 / 12 PASS**，1200/1200 `fail=0 traps=0 heap_delta=0`，栈高水位 8508/12288 B | 同上 |
 
 ## 2. 工具链链路
 
 ```
 Blood 0.0.28  blood build m1_probe.main --emit ir --target wasm32-unknown-unknown
               (BLOOD_CPU="-mno-simd128" 关掉 std 的 wasm SIMD 内建)
-   ↓ 28→36 shard LLVM IR（32 位指针、wasm-export-name）
+   ↓ 36→37 shard LLVM IR（32 位指针、wasm-export-name）
 ir2xtensa.py  rewrite()：triple/datalayout→xtensa-esp32s3、去 wasm 属性、TLS→全局、
               malloc 族改绑 8 字节对齐垫片、align 64/128→16、private→internal
    ↓ esp-clang 21.1.3 --target=xtensa-esp32s3-elf -O2 -mtext-section-literals -c
-35 个 shard .o + rt_surgery.py 手术后的 rt.o
+36 个 shard .o + rt_surgery.py 手术后的 rt.o
    ↓ xtensa-esp32s3-elf-ar
-libblood.a（约 1.42 MB） → ESP-IDF v6.1 最小测试工程 esp32s3_m1_test（main.c 提供 C 垫片）
+libblood.a（约 1.42 MB） → ESP-IDF v6.1 测试工程 tests/blood/esp32s3_app
+              （运行时垫片/Executor 在 components/blood_bridge，main.c 为差分测试）
 ```
 
 M0/M1 各自的详细记录见
@@ -44,8 +48,9 @@ M0/M1 各自的详细记录见
 | `tools/blood/rt_surgery.py` | rt 手术（libc 冲突改 declare、`blood_alloc/free`、trap 记录垫片、`grow_to` 桩化） |
 | `tools/blood/build_shards.py` | 批量编译非 rt 分片 |
 | `tools/blood/toolchain.lock.json` | Blood 0.0.28 各平台包 SHA256、esp-clang `esp-21.1.3_20260408`、IDF v6.1、Xtensa 工具链 |
-| `tests/blood/probe/` | Blood 探针包（`m1_probe`，M0/M1/M2 导出） |
-| `tests/blood/esp32s3_app/` | 独立 ESP-IDF 最小测试工程（`main.c` 含 C 垫片与差分测试） |
+| `tests/blood/probe/` | Blood 探针包（`m1_probe`，M0/M1/M2/M4 导出） |
+| `components/blood_bridge/` | 运行时桥接（M4/M5）：`blood_alloc.c`（8 字节对齐垫片 + realloc 契约 + OOM 失败注入钩子）、`blood_trap.c`（setjmp/longjmp 捕获/恢复）、`blood_rtos.c`（FreeRTOS 服务垫片）、`blood_executor.c`（单一 Blood Executor） |
+| `tests/blood/esp32s3_app/` | 独立 ESP-IDF 最小测试工程（`main.c` 为差分测试；通过 `EXTRA_COMPONENT_DIRS` 只引入 `components/blood_bridge`） |
 | `.github/workflows/blood.yml` | CI：下载并校验 Blood 0.0.28 Linux 包 → `build_esp32s3.py` → `idf.py build` 测试固件（只构建，不烧录） |
 
 统一构建命令（Blood 二进制不入库，按 `toolchain.lock.json` 校验后本地安装）：
@@ -66,6 +71,29 @@ cd tests/blood/esp32s3_app && idf.py set-target esp32s3 build
 > 改成 `define internal` 之后，仍用 `define private` 正则去替换 `__blood_wasm_grow_to`，
 > 正则失配导致**桩化实际未生效**（旧构建靠 `-O2` 内联后该函数不可达侥幸通过）；现改为匹配
 > `define internal`，替换失败即报错，并在手术后断言 `@llvm.wasm.*` 零残留。
+
+### 2.2 M4/M5：分配器/ABI 契约 + 单一 Blood Executor（2026-12-31）
+
+详细记录见 `docs/blood-m4-m5-esp32s3.md`。要点：
+
+- **M4 分配器**：`m1_blood_malloc8` 1..256 B 全对齐、`calloc8` 溢出拒绝（`0x10000×0x10000`、
+  `0xFFFFFFFF×2` → NULL）、`realloc8` 增长/缩小保内容、失败返回 NULL 且旧指针内容不变、
+  64 轮×64 块混合尺寸碎片压力 `heap_delta=0`；OOM 注入下 `hex_str_in` 分配失败走 trap
+  **kind=7**，经 `blood_bridge_call` 捕获后恢复调用正常（`heap_delta=0`）。
+- **M4 C ABI**：i64/u64（含大数与除模）、f32/f64、`@repr(C,u8)` enum、slice/hex(0..1024)/Vec
+  边界全部与 C 参照一致。🔴 **struct ABI 规则**：小结构体（8B/24B）C 侧 clang 用 `[N x iN]`
+  寄存器强制传递，与 Blood 的 `byval`/`sret` 不兼容 ⇒ **小结构体只能走指针**
+  （`p: S`→`const S*`，`mut p: S`→`S*`）；40 B `AbiBig` 按值传参与返回在 C 侧同为
+  `byval`+`sret`，实测一致。升级 Blood 后须重看 `shards/*.ll` 的 `define ccc` 签名。
+- **M5 Executor**：`components/blood_bridge/blood_executor.c` 单任务（栈 12288 B，pin core1，
+  优先级 6）+ 8 深请求队列 + 8 槽位静态池；`blood_executor_run()` 阻塞提交/背压，
+  Executor 内 `blood_bridge_call()` 捕获 trap（清 latch、记 kind、job 失败）后继续服务；
+  禁止 Executor 自提交/ISR 调用。实板：3 业务任务（core0/1、优先级 3/4/5）各 200 轮×2 调用
+  （CRC/hex，长度 0..64 随机），**1200/1200 PASS、fail=0、traps=0、heap_delta=0**；
+  `assert(0)` job → `trapped=1 kind=9`、`stats.traps+=1`，后续 job 正常；
+  Executor 栈高水位 **8508 / 12288 B**（余量约 3.7 KB）。
+- 测试固件 ELF `b75495824b22...`，`checks: pass=1882 fail=0`；测后已恢复正式固件
+  （`ELF file SHA256: b1d8bcfda...`、引导完成）。
 
 ## 3. 移植中发现并绕过的 9 个实际问题
 
@@ -109,25 +137,34 @@ BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)
 
 ## 5. 集成约束与未验证项（如实列出）
 
-1. **单 Blood 执行上下文**：`TLS→全局` + 运行时原生 `__blood_wasm_latch` 重入闸。所有 Blood
-   导出调用必须由 C 包装层用**同一把全局互斥量**串行化；无锁多任务并发会 `ill.n` panic；
-   ISR 中不得调用 Blood；Blood 经 FFI 回调再进导出需经 host_enter/leave 嵌套语义（已实测单层 OK）。
-2. **受控 trap 捕获/返回（非通用 panic unwind）**：只有调用方先 `setjmp` 武装、trap 垫片才会
-   `longjmp` 回 C；未武装时仍退回 `__builtin_trap()`（panic 重启）。`longjmp` 会跳过中间 Blood
-   栈帧，**未证明**任意深层调用栈上的 `str`/`Vec` 局部资源、锁、外部互斥量都已被释放
-   （`after_alloc` 探针的 `leak=0` 只说明该路径编译器已在 trap 前插入 drop）；恢复后需把
-   `__blood_wasm_latch` 清 0。禁止跨任务/跨中断 `longjmp`。集成时应把「可恢复 trap」限制在
-   无持有资源的浅层边界，否则让其 panic 重启。
+1. **单 Blood 执行上下文**：`TLS→全局` + 运行时原生 `__blood_wasm_latch` 重入闸。业务任务统一
+   经 `blood_executor_run()` 把调用提交给**单一 Executor 任务**（`components/blood_bridge`），
+   不再由各模块自行持锁；直接调用导出的初始化/测试路径必须保证同一时刻唯一调用者；
+   无锁多任务并发会 panic；ISR 中不得调用 Blood；单层 FFI 回调重入走 host_enter/leave 嵌套语义
+   （已实测单层 OK）。
+2. **受控 trap 捕获/返回（非通用 panic unwind）**：只有调用方先 `setjmp` 武装（现由
+   `blood_bridge_call()` / Executor 统一完成）、trap 垫片才会 `longjmp` 回 C；未武装时仍退回
+   `__builtin_trap()`（panic 重启）。`longjmp` 会跳过中间 Blood 栈帧，**未证明**任意深层调用栈
+   上的 `str`/`Vec` 局部资源、锁、外部互斥量都已被释放（`after_alloc` 探针的 `leak=0` 只说明该
+   路径编译器已在 trap 前插入 drop）；恢复后需把 `__blood_wasm_latch` 清 0（已由
+   `blood_bridge_call` 完成）。禁止跨任务/跨中断 `longjmp`。集成时应把「可恢复 trap」限制在
+   无持有资源的浅层边界，否则让其 panic 重启。已验证可捕获 trap：assert(9)、bounds(4)、
+   宿主分配失败 OOM(7)。
 3. **std.tasks 无真并行**：仅在 wasm32 目标下走内联 `PoolTasks`（width=1），未验证真 OS 线程/
    多核调度；`std.sys`、`Map`、`@c_fn signal_safe` 信号处理、中断/DMA 上下文未验证。
 4. **堆对齐**：Blood 堆分配必须经 `m1_blood_*8` 垫片（≥8 字节）；这是 IDF `malloc`(4 字节) 与
-   Blood std 假设之间的硬约束，新增模块沿用同一套垫片即可。
-5. **Blood 0.0.28 为 pre-alpha**；桥接工具链已入库（`tools/blood/`、`tests/blood/`），
-   Blood 二进制不入库、按 `toolchain.lock.json` 校验 SHA256 后本地安装；测试固件均为独立最小
-   工程，不改主线固件。CI 的 Blood Job 只证明「可编译链接」，不等于实板验证通过。
-6. **性能口径**：M0 报告中 C 参照为 IDF 默认 Debug（`-Og`），Blood 对象为 `-O2`，**不可**据此
+   Blood std 假设之间的硬约束。垫片与 realloc/calloc 契约、OOM 注入钩子已迁入
+   `components/blood_bridge/blood_alloc.c`，新增模块沿用同一组件即可。
+5. **struct C ABI 规则**：小结构体（8/24 B）按值导出与 C 侧 `[N x iN]` 强制传递不兼容 ⇒
+   小结构体参数/输出走指针（`p: S`/`mut p: S`）；大结构体（40 B 实测）按值传参与返回同 C 的
+   `byval`+`sret`，可用按值。升级 Blood 或改结构体尺寸后必须核对 `shards/*.ll` 签名。
+6. **Blood 0.0.28 为 pre-alpha**；桥接工具链已入库（`tools/blood/`、`components/blood_bridge/`、
+   `tests/blood/`），Blood 二进制不入库、按 `toolchain.lock.json` 校验 SHA256 后本地安装；
+   测试固件均为独立最小工程，不改主线固件。CI 的 Blood Job 只证明「可编译链接」，不等于实板
+   验证通过。
+7. **性能口径**：M0 报告中 C 参照为 IDF 默认 Debug（`-Og`），Blood 对象为 `-O2`，**不可**据此
    说 Blood 更快；同优化等级（均 `-O2`）对比未做。
-7. **正式固件尚未接入 Blood**：主线仍是 C 实现（`d3d6644` / ELF `b1d8bcfda...`）；16.33 h 采集
+8. **正式固件尚未接入 Blood**：主线仍是 C 实现（`d3d6644` / ELF `b1d8bcfda...`）；16.33 h 采集
    记录对应的是该 C 固件，不能作为未来 Blood 集成固件的稳定性证据。
 
 ## 6. 相关记录
@@ -135,6 +172,8 @@ BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)
 - `docs/blood-m0-esp32s3.md`（M0：lora_proto 纯函数 + 工具链起点）
 - `docs/blood-m1-esp32s3.md`（M1：std + FreeRTOS + 移植缺陷表）
 - `docs/blood-m1-concurrency-esp32s3.md`（并发验证 + 8 字节对齐发现）
-- 入库实现：`tools/blood/`（构建脚本/锁文件/README）、`tests/blood/probe/`、`tests/blood/esp32s3_app/`
+- `docs/blood-m4-m5-esp32s3.md`（M4 分配器/ABI 契约 + M5 单一 Executor）
+- 入库实现：`tools/blood/`（构建脚本/锁文件/README）、`components/blood_bridge/`（运行时垫片 +
+  Executor）、`tests/blood/probe/`、`tests/blood/esp32s3_app/`
 - 过程产物：`.workbuddy/blood/m0/`（早期脚本与日志 `m0_board.log`、`m1_board.log`、
   `m1_conc_final.log`、`m2_board3.log` 等）；M3 复验日志 `.workbuddy/blood/m0/m3_board.log`。

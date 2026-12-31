@@ -100,7 +100,26 @@ pub fn main() -> u8 {
         let pa = panic_assert(1)
         let pb = panic_bounds(0)
         let p2 = panic_after_alloc(b, 1)
-        ((n + c.to_u32() + d + tk + s1.to_u32() + s2 + s3 + cb + ct + pa + pb + p2) & 1).to_u8()
+        let i6 = abi_i64_ops(1, 2)
+        let dm = abi_u64_divmod(7, 3)
+        let f32v = if abi_f32_mix(1.0, 2.0) > 3.0 { 1u32 } else { 0u32 }
+        let f64v = if abi_f64_mix(1.0, 2.0) > 2.0 { 1u32 } else { 0u32 }
+        let pp = AbiPair { a: 1, b: 2 }
+        let ps = abi_pair_sum(pp)
+        let pp2 = AbiPair { a: 0, b: 0 }
+        abi_pair_fill(3, mut pp2)
+        let ww = AbiWide { lo: 1, hi: 2, tag: 3 }
+        let wm = abi_wide_mix(ww)
+        let bb = AbiBig { a: 1, b: 2, c: 3, d: 4, e: 5 }
+        let bs = abi_big_sum(move bb)
+        let bm = abi_big_make(3)
+        let cn = abi_color_next(.Red)
+        let cv = match cn { .Red => 1u32, .Green => 2, .Blue => 3 }
+        let sl = abi_slice_sum(b)
+        let vs = abi_vec_sum(2)
+        ((n + c.to_u32() + d + tk + s1.to_u32() + s2 + s3 + cb + ct + pa + pb + p2
+          + i6.to_u32() + dm.to_u32() + f32v + f64v + ps + pp2.a + wm.to_u32()
+          + bs.to_u32() + bm.e.to_u32() + cv + sl + vs) & 1).to_u8()
     }
 }
 
@@ -197,4 +216,116 @@ pub fn panic_assert(x: u32) -> u32 {
 pub fn panic_bounds(i: u64) -> u32 {
     let a = [10u32, 20, 30]
     a[i]
+}
+
+// ── M4 ABI 契约探针 ──────────────────────────────────────────────────────────
+// ABI 口径（esp-clang Xtensa 实测）：
+//   - @repr(C) struct 作为参数 `p: S`（借用）→ C `const S *`；`mut p: S` → `S *`；
+//   - `move p: S` 按值 → LLVM byval；小结构体（8/24B）与 C 的 `[N x iN]` 强制不同 ABI，
+//     只有大结构体（≥40B，C 侧同样 sret/byval）才与 C 按值调用一致；
+//   - 返回值按值 → LLVM sret（C 侧对大结构体同样是 sret）。
+@repr(C) @derive(Copy)
+pub struct AbiPair {
+    a: u32
+    b: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct AbiWide {
+    lo: u64
+    hi: u64
+    tag: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct AbiBig {
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+    e: u64
+}
+
+@repr(C, u8) @derive(Copy)
+pub enum AbiColor {
+    Red
+    Green
+    Blue
+}
+
+@export("blood_abi_i64_ops")
+pub fn abi_i64_ops(a: i64, b: i64) -> i64 {
+    (a * 3 - b) ^ (a << 17)
+}
+
+@export("blood_abi_u64_divmod")
+pub fn abi_u64_divmod(a: u64, b: u64) -> u64 {
+    ((a / b) << 32) ^ (a % b)
+}
+
+@export("blood_abi_f32_mix")
+pub fn abi_f32_mix(a: f32, b: f32) -> f32 {
+    a * b + 1.5
+}
+
+@export("blood_abi_f64_mix")
+pub fn abi_f64_mix(a: f64, b: f64) -> f64 {
+    a * b + 0.25
+}
+
+@export("blood_abi_pair_sum")
+pub fn abi_pair_sum(p: AbiPair) -> u32 {
+    p.a * 31 + p.b
+}
+
+@export("blood_abi_pair_fill")
+pub fn abi_pair_fill(x: u32, mut out: AbiPair) {
+    out.a = x
+    out.b = x * 2 + 1
+}
+
+@export("blood_abi_wide_mix")
+pub fn abi_wide_mix(w: AbiWide) -> u64 {
+    (w.lo ^ (w.hi << 8)) + w.tag.to_u64()
+}
+
+@export("blood_abi_big_sum")
+pub fn abi_big_sum(move b: AbiBig) -> u64 {
+    b.a + b.b * 2 + b.c * 3 + b.d * 4 + b.e * 5
+}
+
+@export("blood_abi_big_make")
+pub fn abi_big_make(x: u64) -> AbiBig {
+    AbiBig { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 }
+}
+
+@export("blood_abi_color_next")
+pub fn abi_color_next(c: AbiColor) -> AbiColor {
+    match c {
+        .Red => .Green
+        .Green => .Blue
+        .Blue => .Red
+    }
+}
+
+@export("blood_abi_slice_sum")
+pub fn abi_slice_sum(data: [u8]) -> u32 {
+    let s: u32 = 0
+    for i in 0..data.len() {
+        s += data[i].to_u32()
+    }
+    s
+}
+
+@export("blood_abi_vec_sum")
+pub fn abi_vec_sum(n: u32) -> u32 {
+    let v = Vec<u8>.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        v.push((i % 251).to_u8())
+    }
+    let s: u32 = 0
+    for i in 0..v.len() {
+        s += v[i].to_u32()
+    }
+    s
 }

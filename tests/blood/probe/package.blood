@@ -20,5 +20,17 @@ Package {
         "blood_panic_assert",
         "blood_panic_bounds",
         "blood_panic_after_alloc",
+        "blood_abi_i64_ops",
+        "blood_abi_u64_divmod",
+        "blood_abi_f32_mix",
+        "blood_abi_f64_mix",
+        "blood_abi_pair_sum",
+        "blood_abi_wide_mix",
+        "blood_abi_color_next",
+        "blood_abi_slice_sum",
+        "blood_abi_vec_sum",
+        "blood_abi_pair_fill",
+        "blood_abi_big_sum",
+        "blood_abi_big_make",
     ] }
 }

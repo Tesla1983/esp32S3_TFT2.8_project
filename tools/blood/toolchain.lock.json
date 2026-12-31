@@ -26,7 +26,12 @@
     "target": "xtensa-esp32s3-elf",
     "triple": "xtensa-esp32s3-unknown-elf",
     "datalayout": "e-m:e-p:32:32-v1:8:8-i64:64-i128:128-n32",
-    "flags": ["-O2", "-mtext-section-literals", "-ffunction-sections", "-fdata-sections"],
+    "flags": [
+      "-O2",
+      "-mtext-section-literals",
+      "-ffunction-sections",
+      "-fdata-sections"
+    ],
     "notes": "IDF v6.1 配套 esp-clang；lld 不支持 xtensa triple，最终链接用 IDF 的 bfd ld"
   },
   "xtensa_gcc": {
@@ -40,10 +45,17 @@
   },
   "verified_with": {
     "probe_package": "tests/blood/probe (m1_probe, entry m1_probe.main)",
-    "ir_shards": 36,
-    "compiled_shards": 35,
+    "ir_shards": 37,
+    "compiled_shards": 36,
     "rt_shards": 1,
-    "tests": ["M0 5757/5757", "M1 1822/1822", "M1 并发 16000/16000 (互斥量串行)",
-              "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)"]
+    "tests": [
+      "M0 5757/5757",
+      "M1 1822/1822",
+      "M1 并发 16000/16000 (互斥量串行)",
+      "M2 1838/1838 (std.tasks/回调/受控 trap 捕获)",
+      "M3 1838/1838 (工具链入库复验)",
+      "M4 32/32 (分配器契约 + C ABI)",
+      "M5 12/12 (单一 Blood Executor, 1200 jobs fail=0)"
+    ]
   }
 }

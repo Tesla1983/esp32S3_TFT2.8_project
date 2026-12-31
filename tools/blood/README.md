@@ -55,9 +55,10 @@ idf.py set-target esp32s3 build
 | 项 | 值 |
 |---|---|
 | Blood | 0.0.28（`905363dd`，store vintage `b6a0044a`） |
-| IR | 36 shards（35 编译 + 1 rt） |
-| `libblood.a` | 1,412,096 B，sha256 `27c1086607783df7…` |
-| 实板 | `BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)`，测试固件 ELF `e720dc4f88a2...` |
+| IR | 37 shards（36 编译 + 1 rt） |
+| `libblood.a` | 1,419,052 B，sha256 `617715911777a261…` |
+| 实板 | `checks: pass=1882 fail=0`；M2 1838 / M4 32 / M5 12 全 PASS；测试固件 ELF `b75495824b22...` |
+| 运行时桥接 | `components/blood_bridge/`（分配器/trap/RTOS 垫片 + 单一 Executor）；详情见 `docs/blood-m4-m5-esp32s3.md` |
 
 ## 改写规则速查（升级 Blood 版前必读）
 

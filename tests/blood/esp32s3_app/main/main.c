@@ -18,8 +18,9 @@
 #include "esp_system.h"
 #include "esp_attr.h"
 #include "lora_proto.h"
+#include "blood_bridge.h"
 
-/* ── Blood(M1) 导出符号（Xtensa 对象由 Blood IR 经 esp-clang 生成）── */
+/* ── Blood 导出符号（Xtensa 对象由 Blood IR 经 esp-clang 生成）── */
 extern uint32_t blood_hex_encode(const uint8_t *data, uint32_t data_len,
                                  uint8_t *out, uint32_t out_len);
 extern uint16_t blood_crc_vec(const uint8_t *data, uint32_t data_len);
@@ -38,108 +39,23 @@ extern uint32_t blood_panic_assert(uint32_t x);
 extern uint32_t blood_panic_bounds(uint64_t i);
 extern uint32_t blood_panic_after_alloc(const uint8_t *data, uint32_t data_len, uint32_t x);
 
-/* ── Blood 运行时堆垫片：std 的分配/释放落到 ESP-IDF 堆 ── */
-void *m1_blood_alloc(uint32_t size, uint32_t align)
-{
-    if (align < 8u) align = 8u;
-    return heap_caps_aligned_alloc((size_t)align, (size_t)(size ? size : 1u), MALLOC_CAP_8BIT);
-}
+/* M4 新增导出：C ABI 契约探针（struct 指针 / 大结构体 by-value+sret / enum / slice） */
+typedef struct { uint32_t a, b; } abi_pair_t;
+typedef struct { uint64_t lo, hi; uint16_t tag; } abi_wide_t;
+typedef struct { uint64_t a, b, c, d, e; } abi_big_t;
 
-void m1_blood_free(void *p, uint32_t size)
-{
-    (void)size;
-    if (p) heap_caps_free(p);
-}
-
-/* ── Blood std 运行时 libc 分配垫片：强制 8 字节对齐 ─────────────────────────
- * ESP-IDF 的 malloc/calloc/realloc 只保证 4 字节对齐（heap_caps_base.c:
- * UNALIGNED_MEM_ALIGNMENT_BYTES=4），而 Blood std 的 buf_free_sized 检查
- * (ptr & 7) == 0，不满足即按 trap 19 中止（实测板上 panic: IllegalInstruction）。
- * 这里统一走 heap_caps_aligned_alloc(8, ...)，释放仍用 heap_caps_free。
- */
-void *m1_blood_malloc8(uint32_t size)
-{
-    return heap_caps_aligned_alloc(8, size ? (size_t)size : 1u, MALLOC_CAP_8BIT);
-}
-
-void m1_blood_free8(void *p)
-{
-    if (p) heap_caps_free(p);
-}
-
-void *m1_blood_calloc8(uint32_t n, uint32_t size)
-{
-    uint64_t total = (uint64_t)n * (uint64_t)size;
-    if (total > 0xFFFFFFFFull) return NULL;
-    void *p = m1_blood_malloc8((uint32_t)total);
-    if (p) memset(p, 0, (size_t)(total ? total : 1u));
-    return p;
-}
-
-void *m1_blood_realloc8(void *p, uint32_t size)
-{
-    if (!p) return m1_blood_malloc8(size);
-    if (size == 0) {
-        m1_blood_free8(p);
-        return NULL;
-    }
-    size_t old = heap_caps_get_allocated_size(p);
-    void *np = m1_blood_malloc8(size);
-    if (!np) return NULL;
-    memcpy(np, p, old < (size_t)size ? old : (size_t)size);
-    m1_blood_free8(p);
-    return np;
-}
-
-
-/* ── panic unwind 桥：替换 rt.ll 的两个 trap 记录函数 ─────────────────────────
- * wasm 目标下 trap 走 `__blood_wasm_record_trap*` → 写 __blood_last_trap、置
- * __blood_wasm_latch=2 → `llvm.trap()`（Xtensa `ill.n` → ESP panic 重启）。
- * 这里在 C 侧接管：若调用方已 setjmp 武装，则 longjmp 回 C 调用点（可恢复 trap）；
- * 否则退回 __builtin_trap() 保持原「不可恢复」语义。
- * 记录结构 { i32 kind, i32 expr_id, ptr fn_id/site, i32 len }（rt.o 的 hidden global）。
- */
-typedef struct {
-    int32_t kind;
-    int32_t expr_id;
-    uint32_t site;
-    int32_t len;
-} m1_blood_trap_rec_t;
-
-extern volatile int32_t __blood_wasm_latch;
-extern m1_blood_trap_rec_t __blood_last_trap;
-
-void __blood_wasm_record_trap_id(int32_t kind, int32_t fn_id, int32_t expr_id);
-void __blood_wasm_record_trap(int32_t kind, const void *site);
-
-static jmp_buf s_blood_jb;
-static volatile int s_blood_jb_armed;
-
-static void __attribute__((noreturn))
-m1_blood_trap_finish(int32_t kind, int32_t fn_id, int32_t expr_id)
-{
-    __blood_last_trap.kind = kind;
-    __blood_last_trap.expr_id = expr_id;
-    __blood_last_trap.site = (uint32_t)fn_id;
-    __blood_last_trap.len = 0;
-    __blood_wasm_latch = 2;
-    if (s_blood_jb_armed) {
-        s_blood_jb_armed = 0;
-        longjmp(s_blood_jb, 1);
-    }
-    __builtin_trap();
-}
-
-void __blood_wasm_record_trap_id(int32_t kind, int32_t fn_id, int32_t expr_id)
-{
-    m1_blood_trap_finish(kind, fn_id, expr_id);
-}
-
-void __blood_wasm_record_trap(int32_t kind, const void *site)
-{
-    (void)site;
-    m1_blood_trap_finish(kind, 0, -1);
-}
+extern int64_t  blood_abi_i64_ops(int64_t a, int64_t b);
+extern uint64_t blood_abi_u64_divmod(uint64_t a, uint64_t b);
+extern float    blood_abi_f32_mix(float a, float b);
+extern double   blood_abi_f64_mix(double a, double b);
+extern uint32_t blood_abi_pair_sum(const abi_pair_t *p);
+extern void     blood_abi_pair_fill(uint32_t x, abi_pair_t *out);
+extern uint64_t blood_abi_wide_mix(const abi_wide_t *w);
+extern uint64_t blood_abi_big_sum(abi_big_t b);
+extern abi_big_t blood_abi_big_make(uint64_t x);
+extern uint8_t  blood_abi_color_next(uint8_t c);
+extern uint32_t blood_abi_slice_sum(const uint8_t *data, uint32_t len);
+extern uint32_t blood_abi_vec_sum(uint32_t n);
 
 /* 直观展示 IDF malloc 的对齐现象（非 8 的倍数即 Blood std 会 trap 的指针） */
 static void test_malloc_alignment_diag(void)
@@ -540,91 +456,463 @@ static void test_callbacks(void)
            (unsigned long)r, (unsigned long)fp(7));
 }
 
-/* ── M2：panic unwind（trap → 记录 → longjmp 回 C，可恢复）──────────────────── */
-static int m1_try_u32(uint32_t (*fn)(uint32_t), uint32_t arg, uint32_t *out, int32_t *kind)
+/* ── M2：受控 trap 捕获/返回（components/blood_bridge 的 setjmp/longjmp 桥） ── */
+typedef struct { uint32_t x; } m_trap_u32_arg_t;
+
+static int wrap_panic_assert(void *arg)
 {
-    s_blood_jb_armed = 1;
-    if (setjmp(s_blood_jb) == 0) {
-        *out = fn(arg);
-        s_blood_jb_armed = 0;
-        *kind = 0;
-        return 0;
-    }
-    s_blood_jb_armed = 0;
-    __blood_wasm_latch = 0;   /* 恢复单上下文空闲态（trap 时被置 2） */
-    *kind = __blood_last_trap.kind;
-    return 1;
+    m_trap_u32_arg_t *a = (m_trap_u32_arg_t *)arg;
+    return (int)blood_panic_assert(a->x);
 }
 
-static int m1_try_bounds(uint64_t idx, uint32_t *out, int32_t *kind)
+static int wrap_panic_bounds(void *arg)
 {
-    s_blood_jb_armed = 1;
-    if (setjmp(s_blood_jb) == 0) {
-        *out = blood_panic_bounds(idx);
-        s_blood_jb_armed = 0;
-        *kind = 0;
-        return 0;
-    }
-    s_blood_jb_armed = 0;
-    __blood_wasm_latch = 0;
-    *kind = __blood_last_trap.kind;
-    return 1;
+    m_trap_u32_arg_t *a = (m_trap_u32_arg_t *)arg;
+    return (int)blood_panic_bounds((uint64_t)a->x);
+}
+
+typedef struct { const uint8_t *data; uint32_t len; uint32_t x; } m_trap_after_alloc_arg_t;
+
+static int wrap_panic_after_alloc(void *arg)
+{
+    m_trap_after_alloc_arg_t *a = (m_trap_after_alloc_arg_t *)arg;
+    return (int)blood_panic_after_alloc(a->data, a->len, a->x);
 }
 
 static void test_panic_unwind(void)
 {
-    uint32_t out = 0;
-    int32_t kind = -1;
-    int trapped = m1_try_u32(blood_panic_assert, 0, &out, &kind);
-    printf("TRAP assert(0): trapped=%d kind=%ld (expect 1/9)\n", trapped, (long)kind);
-    ck(trapped == 1 && kind == 9, "trap_assert_unwind_kind9", (uint32_t)kind, 9);
+    blood_bridge_trap_info_t ti;
+    m_trap_u32_arg_t ua = { 0 };
+    int rc;
 
-    out = 0; kind = -1;
-    trapped = m1_try_u32(blood_panic_assert, 5, &out, &kind);
-    ck(trapped == 0 && out == 5 && kind == 0, "trap_assert_normal", out, 5);
+    ua.x = 0;
+    rc = blood_bridge_call(wrap_panic_assert, &ua, &ti);
+    printf("TRAP assert(0): trapped=%d kind=%d (expect 1/9)\n", ti.trapped, ti.trap_kind);
+    ck(ti.trapped == 1 && ti.trap_kind == 9, "trap_assert_unwind_kind9", (uint32_t)ti.trap_kind, 9);
 
-    out = 0; kind = -1;
-    trapped = m1_try_bounds(3, &out, &kind);
-    printf("TRAP bounds(3): trapped=%d kind=%ld (expect 1/4)\n", trapped, (long)kind);
-    ck(trapped == 1 && kind == 4, "trap_bounds_unwind_kind4", (uint32_t)kind, 4);
+    ua.x = 5;
+    rc = blood_bridge_call(wrap_panic_assert, &ua, &ti);
+    ck(ti.trapped == 0 && rc == 5 && ti.trap_kind == 0, "trap_assert_normal", (uint32_t)rc, 5);
 
-    out = 0; kind = -1;
-    trapped = m1_try_bounds(1, &out, &kind);
-    ck(trapped == 0 && out == 20, "trap_bounds_normal", out, 20);
+    ua.x = 3;
+    rc = blood_bridge_call(wrap_panic_bounds, &ua, &ti);
+    printf("TRAP bounds(3): trapped=%d kind=%d (expect 1/4)\n", ti.trapped, ti.trap_kind);
+    ck(ti.trapped == 1 && ti.trap_kind == 4, "trap_bounds_unwind_kind4", (uint32_t)ti.trap_kind, 4);
+
+    ua.x = 1;
+    rc = blood_bridge_call(wrap_panic_bounds, &ua, &ti);
+    ck(ti.trapped == 0 && rc == 20, "trap_bounds_normal", (uint32_t)rc, 20);
 
     /* trap 后运行时仍可用：latch 已复位、后续导出调用正常 */
     const uint8_t v[] = "123456789";
     uint16_t c = blood_crc_vec(v, 9);
     ck(c == 0x29B1u, "after_trap_crc_ok", c, 0x29B1u);
 
-    /* 分配后 trap：longjmp 跳过中间帧 drop ⇒ 泄漏该帧临时堆分配（文档化限制） */
+    /* 分配后 trap：longjmp 跳过中间帧 drop ⇒ 该路径临时堆分配可能泄漏（文档化限制） */
     uint8_t b[32];
     for (int i = 0; i < 32; i++) b[i] = (uint8_t)(i + 1);
     size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    kind = -1;
-    s_blood_jb_armed = 1;
-    if (setjmp(s_blood_jb) == 0) {
-        out = blood_panic_after_alloc(b, 32, 0);
-        s_blood_jb_armed = 0;
-        ck(0, "trap_after_alloc_should_trap", 0, 0);
-    } else {
-        s_blood_jb_armed = 0;
-        __blood_wasm_latch = 0;
-        kind = __blood_last_trap.kind;
-    }
+    m_trap_after_alloc_arg_t aa = { .data = b, .len = 32, .x = 0 };
+    rc = blood_bridge_call(wrap_panic_after_alloc, &aa, &ti);
     size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    printf("TRAP after_alloc: kind=%ld heap_before=%u heap_after=%u leak=%d\n",
-           (long)kind, (unsigned)h0, (unsigned)h1, (int)((int64_t)h0 - (int64_t)h1));
-    ck(kind == 9, "trap_after_alloc_kind9", (uint32_t)kind, 9);
+    (void)rc;
+    printf("TRAP after_alloc: trapped=%d kind=%d heap_before=%u heap_after=%u leak=%d\n",
+           ti.trapped, ti.trap_kind, (unsigned)h0, (unsigned)h1, (int)((int64_t)h0 - (int64_t)h1));
+    ck(ti.trapped == 1 && ti.trap_kind == 9, "trap_after_alloc_kind9", (uint32_t)ti.trap_kind, 9);
     c = blood_crc_vec(v, 9);
     ck(c == 0x29B1u, "after_alloc_trap_crc_ok", c, 0x29B1u);
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+ * M4：分配器 / C ABI 契约
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+/* 1) 分配器契约：对齐、calloc 溢出、realloc 语义、失败保旧指针、碎片/净变化 */
+static void test_alloc_contract(void)
+{
+    int align_ok = 1;
+    for (uint32_t sz = 1; sz <= 256; sz++) {
+        void *p = m1_blood_malloc8(sz);
+        if (!p || (((uintptr_t)p & 7u) != 0u)) { align_ok = 0; if (p) m1_blood_free8(p); break; }
+        memset(p, 0xA5, sz);
+        m1_blood_free8(p);
+    }
+    ck(align_ok, "alloc8_align_1_256", 0, 0);
+
+    for (uint32_t al = 8; al <= 64; al <<= 1) {
+        void *p = m1_blood_alloc(37, al);
+        ck(p && (((uintptr_t)p & (al - 1u)) == 0u), "blood_alloc_align", al,
+           p ? (uint32_t)(uintptr_t)p : 0);
+        m1_blood_free(p, 37);
+    }
+
+    uint8_t *z = (uint8_t *)m1_blood_calloc8(16, 8);
+    int zero_ok = z != NULL && (((uintptr_t)z & 7u) == 0u);
+    if (z) {
+        for (int i = 0; i < 128; i++) if (z[i] != 0) zero_ok = 0;
+        m1_blood_free8(z);
+    }
+    ck(zero_ok, "calloc8_zero_aligned", 0, 0);
+    ck(m1_blood_calloc8(0x10000u, 0x10000u) == NULL, "calloc8_overflow_4g", 0, 0);
+    ck(m1_blood_calloc8(0xFFFFFFFFu, 2u) == NULL, "calloc8_overflow_max", 0, 0);
+
+    uint8_t *p = (uint8_t *)m1_blood_malloc8(8);
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(0x10 + i);
+    uint8_t *q = (uint8_t *)m1_blood_realloc8(p, 64);
+    int grow_ok = q && (((uintptr_t)q & 7u) == 0u);
+    for (int i = 0; i < 8 && grow_ok; i++) if (q[i] != (uint8_t)(0x10 + i)) grow_ok = 0;
+    if (grow_ok) for (int i = 8; i < 64; i++) q[i] = (uint8_t)i;
+    ck(grow_ok, "realloc8_grow_preserve", 0, 0);
+
+    uint8_t *r = (uint8_t *)m1_blood_realloc8(q, 16);
+    int shrink_ok = r && (((uintptr_t)r & 7u) == 0u);
+    for (int i = 0; i < 8 && shrink_ok; i++) if (r[i] != (uint8_t)(0x10 + i)) shrink_ok = 0;
+    ck(shrink_ok, "realloc8_shrink_preserve", 0, 0);
+
+    uint8_t *n1 = (uint8_t *)m1_blood_realloc8(NULL, 24);
+    ck(n1 != NULL && (((uintptr_t)n1 & 7u) == 0u), "realloc8_null_is_malloc", 0, 0);
+    if (n1) ck(m1_blood_realloc8(n1, 0) == NULL, "realloc8_zero_frees", 0, 0);
+    m1_blood_free8(NULL); /* 必须安全 */
+
+    uint8_t *keep = (uint8_t *)m1_blood_malloc8(32);
+    for (int i = 0; i < 32; i++) keep[i] = (uint8_t)(0xC0 + (i & 0x1F));
+    blood_bridge_alloc_fail_after(0);
+    size_t hb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    void *failp = m1_blood_realloc8(keep, 256);
+    size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    blood_bridge_alloc_fail_after(-1);
+    int keep_ok = (failp == NULL);
+    for (int i = 0; i < 32 && keep_ok; i++) if (keep[i] != (uint8_t)(0xC0 + (i & 0x1F))) keep_ok = 0;
+    printf("ALLOC realloc_fail: failp=%p heap_before=%u heap_after=%u\n",
+           failp, (unsigned)hb, (unsigned)ha);
+    ck(keep_ok, "realloc8_fail_keeps_old", (uint32_t)(uintptr_t)failp, 0);
+    m1_blood_free8(keep);
+
+    /* 反复混合尺寸分配/释放：对齐仍成立、堆净变化≈0（无泄漏） */
+    size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    void *ptrs[64];
+    uint32_t st = 0x12345678u;
+    int frag_ok = 1;
+    for (int round = 0; round < 64 && frag_ok; round++) {
+        for (int i = 0; i < 64; i++) ptrs[i] = NULL;
+        for (int i = 0; i < 64; i++) {
+            st = st * 1664525u + 1013904223u;
+            uint32_t sz = 8u + ((st >> 16) % 1024u);
+            ptrs[i] = m1_blood_malloc8(sz);
+            if (!ptrs[i] || (((uintptr_t)ptrs[i] & 7u) != 0u)) { frag_ok = 0; break; }
+            memset(ptrs[i], (int)(st & 0xFFu), 16 < sz ? 16 : sz);
+        }
+        for (int i = 0; i < 64; i++) if (ptrs[i]) m1_blood_free8(ptrs[i]);
+    }
+    size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    int64_t dh = (int64_t)h1 - (int64_t)h0;
+    printf("ALLOC contract: frag_ok=%d heap_delta=%lld\n", frag_ok, (long long)dh);
+    ck(frag_ok, "alloc_frag_align", 0, 0);
+    ck(dh >= -256 && dh <= 256, "alloc_frag_heap_balance", (uint32_t)h0, (uint32_t)h1);
+}
+
+/* 2) C ABI 契约 */
+static void test_abi_contract(void)
+{
+    /* i64 参数/返回 */
+    const int64_t av[] = { 0, 1, -1, 12345, -987654321LL, 0x123456789abcLL, -0x123456789abcLL };
+    const int64_t bv[] = { 0, 7, -3, 0x100000001LL, -0x200000003LL };
+    int i64_ok = 1;
+    for (size_t i = 0; i < sizeof(av) / sizeof(av[0]); i++) {
+        for (size_t j = 0; j < sizeof(bv) / sizeof(bv[0]); j++) {
+            int64_t a = av[i], b = bv[j];
+            int64_t exp = (int64_t)(((uint64_t)a * 3u - (uint64_t)b) ^ ((uint64_t)a << 17));
+            int64_t got = blood_abi_i64_ops(a, b);
+            if (got != exp) {
+                i64_ok = 0;
+                printf("ABI i64 mismatch a=%lld b=%lld got=%lld exp=%lld\n",
+                       (long long)a, (long long)b, (long long)got, (long long)exp);
+            }
+        }
+    }
+    ck(i64_ok, "abi_i64_ops", 0, 0);
+
+    /* u64 除模（含大数） */
+    struct { uint64_t a, b; } dv[] = {
+        { 100u, 7u }, { 0u, 3u }, { 0xFFFFFFFFFFFFFFFFull, 3u },
+        { 0x123456789ABCDEF0ull, 0x10001u }, { 0xFEDCBA9876543210ull, 0xFFFFFFFFull },
+    };
+    int dm_ok = 1;
+    for (size_t i = 0; i < sizeof(dv) / sizeof(dv[0]); i++) {
+        uint64_t exp = ((dv[i].a / dv[i].b) << 32) ^ (dv[i].a % dv[i].b);
+        uint64_t got = blood_abi_u64_divmod(dv[i].a, dv[i].b);
+        if (got != exp) {
+            dm_ok = 0;
+            printf("ABI u64 divmod mismatch a=%llu b=%llu got=%llu exp=%llu\n",
+                   (unsigned long long)dv[i].a, (unsigned long long)dv[i].b,
+                   (unsigned long long)got, (unsigned long long)exp);
+        }
+    }
+    ck(dm_ok, "abi_u64_divmod", 0, 0);
+
+    /* f32 / f64 */
+    const float fv[][2] = { { 1.5f, 2.0f }, { 0.5f, -4.25f }, { 3.25f, 0.125f }, { -7.5f, 1.5f } };
+    int f32_ok = 1;
+    for (size_t i = 0; i < sizeof(fv) / sizeof(fv[0]); i++) {
+        float exp = fv[i][0] * fv[i][1] + 1.5f;
+        float got = blood_abi_f32_mix(fv[i][0], fv[i][1]);
+        if (!(got == exp)) { f32_ok = 0; }
+    }
+    ck(f32_ok, "abi_f32_mix", 0, 0);
+
+    const double dvv[][2] = { { 1.5, 2.0 }, { 0.5, -4.25 }, { 3.25, 0.125 }, { -7.5, 1.5 } };
+    int f64_ok = 1;
+    for (size_t i = 0; i < sizeof(dvv) / sizeof(dvv[0]); i++) {
+        double exp = dvv[i][0] * dvv[i][1] + 0.25;
+        double got = blood_abi_f64_mix(dvv[i][0], dvv[i][1]);
+        if (!(got == exp)) { f64_ok = 0; }
+    }
+    /* 非二进制精确值：容差 1e-12 */
+    double g2 = blood_abi_f64_mix(1.1, 2.3);
+    double e2 = 1.1 * 2.3 + 0.25;
+    double diff = g2 > e2 ? g2 - e2 : e2 - g2;
+    ck(f64_ok && diff < 1e-12, "abi_f64_mix", (uint32_t)(diff * 1e12), 0);
+
+    /* struct 通过指针（C ABI 安全形态） */
+    abi_pair_t pr = { 0x00012345u, 0x0000BEEFu };
+    uint32_t ps_exp = pr.a * 31u + pr.b;
+    ck(blood_abi_pair_sum(&pr) == ps_exp, "abi_pair_sum_ptr", blood_abi_pair_sum(&pr), ps_exp);
+    abi_pair_t pf = { 0, 0 };
+    blood_abi_pair_fill(0xCAFEu, &pf);
+    ck(pf.a == 0xCAFEu && pf.b == 0xCAFEu * 2u + 1u, "abi_pair_fill_ptr", pf.a, pf.b);
+
+    abi_wide_t w = { 0x0123456789ABCDEFull, 0xFEDCBA9876543210ull, 0xBEEFu };
+    uint64_t wm_exp = (w.lo ^ (w.hi << 8)) + w.tag;
+    ck(blood_abi_wide_mix(&w) == wm_exp, "abi_wide_mix_ptr", 0, 0);
+
+    /* 大结构体按值传参 + sret 返回（与 clang C ABI 一致） */
+    abi_big_t bg = { 1, 2, 3, 4, 5 };
+    ck(blood_abi_big_sum(bg) == (1u + 4u + 9u + 16u + 25u), "abi_big_sum_byval", 0, 0);
+    abi_big_t bm = blood_abi_big_make(10);
+    ck(bm.a == 10 && bm.b == 11 && bm.c == 12 && bm.d == 13 && bm.e == 14,
+       "abi_big_make_sret", (uint32_t)bm.a, 10);
+
+    /* enum（@repr(C,u8) → C 侧 uint8_t） */
+    ck(blood_abi_color_next(0) == 1 && blood_abi_color_next(1) == 2 &&
+       blood_abi_color_next(2) == 0, "abi_enum_next", 0, 0);
+
+    /* slice 边界：空、1、64 边界、256、300 */
+    static uint8_t big[300];
+    for (int i = 0; i < 300; i++) big[i] = (uint8_t)(i * 7 + 3);
+    const uint32_t lens[] = { 0, 1, 2, 63, 64, 65, 255, 256, 300 };
+    int sl_ok = 1;
+    for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); k++) {
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < lens[k]; i++) sum += big[i];
+        if (blood_abi_slice_sum(big, lens[k]) != sum) sl_ok = 0;
+    }
+    ck(sl_ok, "abi_slice_sum_len", 0, 0);
+    ck(blood_abi_slice_sum(NULL, 0) == 0, "abi_slice_null_zero", 0, 0);
+
+    /* hex 编码边界（含 1024 字节大输入，需堆分配 str） */
+    static uint8_t inbuf[1024];
+    static uint8_t outbuf[2048 + 8];
+    static char cbuf[2048 + 8];
+    const uint32_t hlens[] = { 0, 1, 63, 64, 65, 128, 256, 512, 1024 };
+    int hex_ok = 1;
+    for (size_t k = 0; k < sizeof(hlens) / sizeof(hlens[0]); k++) {
+        uint32_t len = hlens[k];
+        for (uint32_t i = 0; i < len; i++) inbuf[i] = (uint8_t)(i * 13 + 1);
+        uint32_t bn = blood_hex_encode(inbuf, len, outbuf, sizeof(outbuf));
+        uint32_t cn = lp_to_hex(inbuf, (uint16_t)len, cbuf, (uint16_t)sizeof(cbuf));
+        if (bn != cn || cn != 2u * len || (cn && memcmp(outbuf, cbuf, cn) != 0)) hex_ok = 0;
+    }
+    ck(hex_ok, "abi_hex_len_boundaries", 0, 0);
+
+    /* Vec 分配边界 */
+    const uint32_t vn[] = { 0, 1, 17, 255, 256, 257, 512 };
+    int vec_ok = 1;
+    for (size_t k = 0; k < sizeof(vn) / sizeof(vn[0]); k++) {
+        uint32_t n = vn[k], exp = 0;
+        for (uint32_t i = 0; i < n; i++) exp += (i % 251u);
+        uint32_t got = blood_abi_vec_sum(n);
+        if (got != exp) { vec_ok = 0; printf("ABI vec_sum n=%lu got=%lu exp=%lu\n",
+                                             (unsigned long)n, (unsigned long)got, (unsigned long)exp); }
+    }
+    ck(vec_ok, "abi_vec_sum_boundaries", 0, 0);
+}
+
+/* 3) OOM 故障注入：分配失败时的行为（trapped 或被捕获）与恢复 */
+typedef struct { const uint8_t *in; uint32_t in_len; uint8_t *out; uint32_t out_len; } m4_hex_arg_t;
+
+static int wrap_hex_encode(void *arg)
+{
+    m4_hex_arg_t *a = (m4_hex_arg_t *)arg;
+    return (int)blood_hex_encode(a->in, a->in_len, a->out, a->out_len);
+}
+
+static void test_alloc_oom(void)
+{
+    uint8_t in[32];
+    for (int i = 0; i < 32; i++) in[i] = (uint8_t)(i + 1);
+    uint8_t out[80];
+    m4_hex_arg_t a = { .in = in, .in_len = 32, .out = out, .out_len = sizeof(out) };
+    blood_bridge_trap_info_t ti;
+
+    int rc = blood_bridge_call(wrap_hex_encode, &a, &ti);
+    ck(ti.trapped == 0 && rc == 64, "oom_baseline_hex64", (uint32_t)rc, 64);
+
+    blood_bridge_alloc_fail_after(0); /* 之后所有分配失败 */
+    size_t h0 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    rc = blood_bridge_call(wrap_hex_encode, &a, &ti);
+    size_t h1 = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    blood_bridge_alloc_fail_after(-1);
+    printf("OOM hex32: trapped=%d kind=%d rc=%d heap_delta=%d\n",
+           ti.trapped, ti.trap_kind, rc, (int)((int64_t)h1 - (int64_t)h0));
+    ck(ti.trapped == 1, "oom_traps_not_silent", (uint32_t)ti.trapped, 1);
+
+    rc = blood_bridge_call(wrap_hex_encode, &a, &ti);
+    ck(ti.trapped == 0 && rc == 64, "oom_recover_after", (uint32_t)rc, 64);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * M5：单一 Blood Executor（FreeRTOS 业务任务 → 请求队列 → Executor 单任务）
+ * ══════════════════════════════════════════════════════════════════════════ */
+typedef struct {
+    const uint8_t *in;
+    uint32_t len;
+    uint8_t *out;
+    uint32_t out_len;
+} m5_job_t;
+
+static int job_crc(void *arg)
+{
+    m5_job_t *j = (m5_job_t *)arg;
+    return (int)blood_crc_vec(j->in, j->len);
+}
+
+static int job_hex(void *arg)
+{
+    m5_job_t *j = (m5_job_t *)arg;
+    return (int)blood_hex_encode(j->in, j->len, j->out, j->out_len);
+}
+
+static int job_assert0(void *arg)
+{
+    (void)arg;
+    return (int)blood_panic_assert(0);
+}
+
+typedef struct {
+    int id;
+    uint32_t jobs;
+    uint32_t pass;
+    uint32_t fail;
+    uint32_t traps;
+    volatile int done;
+} m5_task_ctx_t;
+
+static void m5_worker(void *arg)
+{
+    m5_task_ctx_t *c = (m5_task_ctx_t *)arg;
+    uint8_t in[64];
+    uint8_t out[160];
+    char chex[160];
+    uint32_t st = 0x10000001u * (uint32_t)(c->id + 1);
+    for (uint32_t it = 0; it < c->jobs; it++) {
+        st = st * 1664525u + 1013904223u;
+        uint32_t len = (it < 65) ? it : ((st >> 16) % 65u);
+        for (uint32_t i = 0; i < len; i++) {
+            st = st * 1664525u + 1013904223u;
+            in[i] = (uint8_t)(st >> 24);
+        }
+        m5_job_t j = { .in = in, .len = len, .out = out, .out_len = sizeof(out) };
+        blood_bridge_trap_info_t ti;
+
+        int rc = blood_executor_run(job_crc, &j, &ti);
+        uint16_t cref = lp_crc16(in, (uint16_t)len);
+        if (ti.trapped == 1) c->traps++;
+        else if (rc == (int)cref) c->pass++;
+        else c->fail++;
+
+        rc = blood_executor_run(job_hex, &j, &ti);
+        uint32_t cn = lp_to_hex(in, (uint16_t)len, chex, (uint16_t)sizeof(chex));
+        if (ti.trapped == 1) c->traps++;
+        else if ((uint32_t)rc == cn && (cn == 0 || memcmp(out, chex, cn) == 0)) c->pass++;
+        else c->fail++;
+    }
+    c->done = 1;
+    vTaskDelete(NULL);
+}
+
+static int test_executor(void)
+{
+    int ok = 1;
+    blood_bridge_trap_info_t ti;
+    int rc = blood_executor_init();
+    ck(rc == 0, "exec_init", (uint32_t)rc, 0);
+    if (rc != 0) return 0;
+
+    /* 基本提交 */
+    m5_job_t bj = { .in = (const uint8_t *)"123456789", .len = 9 };
+    rc = blood_executor_run(job_crc, &bj, &ti);
+    ck(ti.trapped == 0 && rc == 0x29B1, "exec_basic_crc", (uint32_t)rc, 0x29B1);
+
+    /* trap job：captured，Executor 不重启，统计可见 */
+    blood_executor_stats_t s0, s1;
+    blood_executor_get_stats(&s0);
+    rc = blood_executor_run(job_assert0, NULL, &ti);
+    blood_executor_get_stats(&s1);
+    printf("EXEC trap job: trapped=%d kind=%d stats_traps=%lu\n",
+           ti.trapped, ti.trap_kind, (unsigned long)s1.traps);
+    ck(ti.trapped == 1 && ti.trap_kind == 9, "exec_trap_kind9", (uint32_t)ti.trap_kind, 9);
+    ck(s1.traps == s0.traps + 1 && s1.jobs_failed == s0.jobs_failed + 1,
+       "exec_trap_stats", s1.traps, s0.traps + 1);
+
+    /* trap 之后继续服务 */
+    rc = blood_executor_run(job_crc, &bj, &ti);
+    ck(ti.trapped == 0 && rc == 0x29B1, "exec_after_trap", (uint32_t)rc, 0x29B1);
+
+    /* 三个业务任务并发提交（跨核/不同优先级/混合载荷/队列背压） */
+    static m5_task_ctx_t ctx[3];
+    memset(ctx, 0, sizeof(ctx));
+    for (int i = 0; i < 3; i++) { ctx[i].id = i; ctx[i].jobs = 200; }
+    blood_executor_get_stats(&s0);
+    size_t hb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    BaseType_t r0 = xTaskCreatePinnedToCore(m5_worker, "m5_w0", 8192, &ctx[0], 4, NULL, 0);
+    BaseType_t r1 = xTaskCreatePinnedToCore(m5_worker, "m5_w1", 8192, &ctx[1], 5, NULL, 1);
+    BaseType_t r2 = xTaskCreatePinnedToCore(m5_worker, "m5_w2", 6144, &ctx[2], 3, NULL, 0);
+    ck(r0 == pdPASS && r1 == pdPASS && r2 == pdPASS, "exec_workers_create", 0, 0);
+
+    int waited = 0;
+    while ((!ctx[0].done || !ctx[1].done || !ctx[2].done) && waited < 2000) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        waited++;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50)); /* 等 IDLE 回收 worker 栈 */
+    size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    blood_executor_get_stats(&s1);
+
+    uint32_t passes = ctx[0].pass + ctx[1].pass + ctx[2].pass;
+    uint32_t fails = ctx[0].fail + ctx[1].fail + ctx[2].fail;
+    uint32_t traps = ctx[0].traps + ctx[1].traps + ctx[2].traps;
+    int64_t dh = (int64_t)ha - (int64_t)hb;
+    printf("EXEC concurrency: done=%d/%d/%d pass=%lu fail=%lu traps=%lu jobs_done_delta=%lu heap_delta=%lld stack_hwm=%lu\n",
+           ctx[0].done, ctx[1].done, ctx[2].done,
+           (unsigned long)passes, (unsigned long)fails, (unsigned long)traps,
+           (unsigned long)(s1.jobs_done - s0.jobs_done), (long long)dh,
+           (unsigned long)s1.stack_hwm_bytes);
+    ck(ctx[0].done && ctx[1].done && ctx[2].done, "exec_workers_done", 0, 0);
+    ck(fails == 0 && traps == 0, "exec_workers_no_data_error", fails, traps);
+    ck(passes == 3u * 200u * 2u, "exec_workers_pass_count", passes, 3u * 200u * 2u);
+    ck((s1.jobs_done - s0.jobs_done) == passes, "exec_stats_jobs", (uint32_t)(s1.jobs_done - s0.jobs_done), passes);
+    ck(dh >= -512 && dh <= 512, "exec_heap_balance", (uint32_t)hb, (uint32_t)ha);
+    ck(s1.stack_hwm_bytes >= 1024, "exec_stack_margin", s1.stack_hwm_bytes, 1024);
+    ok = (fails == 0 && traps == 0 && passes == 3u * 200u * 2u &&
+          ctx[0].done && ctx[1].done && ctx[2].done);
+    return ok;
+}
+
 void app_main(void)
 {
-    vTaskDelay(pdMS_TO_TICKS(1000)); /* 等 USB 次级控制台就绪 */
+    vTaskDelay(pdMS_TO_TICKS(1000)); /* 等 USB 次级串口就绪 */
     const esp_app_desc_t *d = esp_app_get_description();
-    printf("\n=== BLOOD M1 TEST on ESP32-S3 (std + FreeRTOS) ===\n");
+    printf("\n=== BLOOD M1/M2/M4/M5 TEST on ESP32-S3 (std + FreeRTOS) ===\n");
     esp_reset_reason_t boot_rr = esp_reset_reason();
     printf("reset_reason=%d/%s\n", (int)boot_rr, reset_name(boot_rr));
     printf("project=%s version=%s idf=%s\n", d->project_name, d->version, d->idf_ver);
@@ -632,6 +920,7 @@ void app_main(void)
     for (int i = 0; i < 32; i++) printf("%02x", d->app_elf_sha256[i]);
     printf("\n");
 
+    int p0 = s_pass, f0 = s_fail;
     test_malloc_alignment_diag();
     test_std_hex();
     test_std_crc_vec();
@@ -641,11 +930,26 @@ void app_main(void)
     test_tasks();
     test_callbacks();
     test_panic_unwind();
+    int m2_pass = s_pass - p0, m2_fail = s_fail - f0;
+
+    int p4 = s_pass, f4 = s_fail;
+    test_alloc_contract();
+    test_abi_contract();
+    test_alloc_oom();
+    int m4_pass = s_pass - p4, m4_fail = s_fail - f4;
+
+    int p5 = s_pass, f5 = s_fail;
+    int exec_ok = test_executor();
+    int m5_pass = s_pass - p5, m5_fail = s_fail - f5;
 
     printf("checks: pass=%d fail=%d\n", s_pass, s_fail);
     printf("BLOOD_M2_RESULT: %s (pass=%d fail=%d conc_locked=%s)\n",
-           (s_fail == 0 && conc_ok) ? "PASS" : "FAIL", s_pass, s_fail,
+           (m2_fail == 0 && conc_ok) ? "PASS" : "FAIL", m2_pass, m2_fail,
            conc_ok ? "PASS" : "FAIL");
+    printf("BLOOD_M4_RESULT: %s (pass=%d fail=%d)\n",
+           (m4_fail == 0) ? "PASS" : "FAIL", m4_pass, m4_fail);
+    printf("BLOOD_M5_RESULT: %s (pass=%d fail=%d exec_ok=%d)\n",
+           (m5_fail == 0 && exec_ok) ? "PASS" : "FAIL", m5_pass, m5_fail, exec_ok);
     fflush(stdout);
 
     for (;;) {
