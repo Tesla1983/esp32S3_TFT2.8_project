@@ -132,10 +132,10 @@ def main(argv: list[str] | None = None) -> int:
             raise BloodIRError(
                 f"Blood 版本不符：期望 {expected}（toolchain.lock.json），实际 {got_ver!r}；"
                 "升级 Blood 必须先重新审计 IR 改写规则并重跑 M0–M7 实板验证")
-        if got_commit != lock_blood.get("commit") or got_vintage != lock_blood.get("store_vintage"):
-            raise BloodIRError(
-                f"Blood commit/vintage 不符：期望 {lock_blood.get('commit')}/"
-                f"{lock_blood.get('store_vintage')}，实际 {got_commit}/{got_vintage}")
+        # commit/vintage 是各平台构建各自的哈希（Windows/Linux 包不同构建），
+        # 只记录并与 lock 对照标记，不做失败条件（lock 的 SHA256 才是身份锚点）。
+        commit_match = (got_commit == lock_blood.get("commit"))
+        vintage_match = (got_vintage == lock_blood.get("store_vintage"))
         # clang 版本核验：tag（esp-21.1.3_20260408，Windows 输出带）或数值版本
         # （21.1.3，Linux 输出可能不带 tag）任一命中即可；匹配方式记录进 manifest。
         # CI 侧 esp-clang 发行包本身按 SHA256 固定下载，此核验是第二道保险。
@@ -204,7 +204,9 @@ def main(argv: list[str] | None = None) -> int:
             "blood_cpu": "-mno-simd128",
             "blood_xt_opt": os.environ.get("BLOOD_XT_OPT", "-O2"),
             "blood_version_parsed": {"version": got_ver, "commit": got_commit,
-                                     "store_vintage": got_vintage},
+                                     "store_vintage": got_vintage,
+                                     "commit_matches_lock": commit_match,
+                                     "vintage_matches_lock": vintage_match},
             "clang_version_full": clang_ver_full.strip().splitlines(),
             "clang_tag_match": clang_tag_match,
             "shards": {
