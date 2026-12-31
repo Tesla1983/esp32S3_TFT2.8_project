@@ -337,3 +337,26 @@ exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
 避免诊断改变被测系统）→ core0 背景负载三场景（Wi-Fi 单独 / USB 连续 / Wi-Fi+USB）→
 真实 LoRa 接收链非阻塞影子接入。`esp_lvgl_port` 任务的真实 core/优先级在 DIAG 阶段记录，
 不预设；Executor core1/p3 维持「候选」定位。
+
+
+## 16. M8.0.3 收口（fa8a64c 审计后，2026-12-31）
+
+初审（fa8a64c）1 P1 + 3 P2 + 1 文字项全部核实成立并修复（ELF 复测版，
+`checks: pass=2011 fail=0`，`BLOOD_M8_DRILL_RESULT: PASS`）：
+
+| 项 | 处置 | 实测 |
+|---|---|---|
+| P1 两处 fatal 分支仍删 EventGroup | 属实（M8.0.2 补丁自相矛盾：注释说保留、代码调用 Delete）——两处 fatal 均移除 `vEventGroupDelete`，保留队列/EG/Executor 全部现场 | 代码落地 |
+| P2 free_send_fail 未入 PASS 条件 | 属实（只进了诊断参数）→ 新增 `free_returns_ok` 并入 `ok` | 全过 |
+| P2 producer 归还未查返回值 | 改用同一 `free_send_fail` 计数器 | 全过 |
+| P2 队列部分创建失败不闭环 | 逐个删除已成功创建的队列 + Executor 关停 + EG 删除（此时无任务引用，安全） | 代码落地 |
+| P2 free 队列指针完整性 | 最终校验：取出全部 12 个指针，逐一验证在池地址范围内、无重复、恰好一次，再原样放回 | 全过 |
+| 小项 记账旧注释 | 改为 `produced = processed（dropped 独立计数）` | 已改 |
+
+**M8-0 至此正式封存**（正常路径 + 异常清理协议均已闭环）。
+下一里程碑 **M8-1 整机 DIAG**，验收顺序（采纳审计建议）：
+1. 正式固件 DIAG 基线（不接 Blood）：sensor 50ms 周期、IMU FIFO、LVGL 锁/flush、
+   SPI 共享总线、内部堆、任务栈；
+2. core0 三负载（Wi-Fi 单独 / USB 单独 / Wi-Fi+USB）基线与长尾差异；
+3. 最后接真实 LoRa 接收旁路（C 正常接收校验后复制帧→非阻塞有界队列→Blood；
+   记录 produced/dropped/processed、队列最大水位、Executor 等待耗时、C 主链接收处理时间变化）。

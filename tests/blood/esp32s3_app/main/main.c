@@ -2082,7 +2082,7 @@ static void m8_producer_task(void *arg)
                    (unsigned long)uxQueueMessagesWaiting(s_m8q_free));
         if (xQueueSend(s_m8q, &j, 0) != pdTRUE) {
             s_m8.dropped++;
-            xQueueSend(s_m8q_free, &j, 0);
+            if (xQueueSend(s_m8q_free, &j, 0) != pdTRUE) s_m8.free_send_fail++;
         } else {
             s_m8.produced++;
         }
@@ -2117,7 +2117,15 @@ static int test_m8_shadow_drill(void)
     s_m8.stop = stop;
     s_m8q = xQueueCreate(M8Q_LEN, sizeof(m8_job_t *));
     s_m8q_free = xQueueCreate(M8Q_LEN + 4, sizeof(m8_job_t *));
-    if (!s_m8q || !s_m8q_free) { ck(0, "m8_q_create", 0, 0); vEventGroupDelete(stop); return 0; }
+    if (!s_m8q || !s_m8q_free) {
+        /* M8.0.3：部分创建失败也要闭环——成功创建的队列逐个删除，Executor 关停 */
+        ck(0, "m8_q_create", (uint32_t)(s_m8q != NULL), (uint32_t)(s_m8q_free != NULL));
+        if (s_m8q) { vQueueDelete(s_m8q); s_m8q = NULL; }
+        if (s_m8q_free) { vQueueDelete(s_m8q_free); s_m8q_free = NULL; }
+        vEventGroupDelete(stop); /* 尚无任务引用 EG，可安全删除 */
+        blood_executor_test_shutdown();
+        return 0;
+    }
     prefilled = 0;
     m8_prefill_bad = 0;
     for (int i = 0; i < M8Q_LEN + 4; i++) {
@@ -2194,13 +2202,14 @@ static int test_m8_shadow_drill(void)
             vEventGroupDelete(stop);
             blood_executor_test_shutdown();
         } else {
-            printf("M8: fatal cleanup skipped (kept live resources)\n");
+            /* 🔴 fatal：等不齐 = 有已创建任务未确认退出，它们之后仍可能
+             * xEventGroupGetBits(s_m8.stop)。保留全部仍可能被引用的资源
+             * （队列/EG/Executor），绝不删除——与 M512 安全清理规则一致。 */
+            printf("M8: fatal cleanup skipped (kept live resources: queues, "
+                   "event group, executor)\n");
             ok = 0;
-            vEventGroupDelete(stop); /* stop 已广播且无任务引用（等不齐者卡在别处，
-                                        EG 保守起见仍保留——此处直接保留并泄漏） */
             return 0;
         }
-        return 0;
     }
 
     /* P1-1：producer 正常结束即广播停止；消费者排空后退出 ⇒ dones 应自然到 5。
@@ -2225,10 +2234,10 @@ static int test_m8_shadow_drill(void)
             dones += ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
         ok = 0;
         if (dones < (uint32_t)created) {
-            printf("M8: fatal cleanup skipped (kept live resources)\n");
-            /* 保留现场：不删队列/EG/Executor，不进后续测试 */
-            vEventGroupDelete(stop); /* 已等 30s+ 广播后仍无响应 ⇒ 任务已不在本
-                                        EG 等待路径上；保守评估后仍保留其余资源 */
+            /* 🔴 fatal：仍有已创建任务未确认退出，不得删除任何仍可能被引用
+             * 的资源（队列/EG/Executor 全保留），不进后续测试。 */
+            printf("M8: fatal cleanup skipped (kept live resources: queues, "
+                   "event group, executor)\n");
             return 0;
         }
     }
@@ -2260,7 +2269,7 @@ static int test_m8_shadow_drill(void)
     ck(st.traps == 0 && st.jobs_failed == 0, nm, st.traps, 0);
     snprintf(nm, sizeof(nm), "m8_stack");
     ck(st.stack_hwm_bytes >= 1024, nm, st.stack_hwm_bytes, 1024);
-    /* P1-3：全部硬门禁统一绑定；记账恒等式 produced = processed + dropped */
+    /* P1-3：全部硬门禁统一绑定；记账恒等式 produced = processed（dropped 独立计数） */
     int exit_ok = exit_proto_ok;                 /* 正常退出协议（非 TIMEOUT） */
     /* M8.0.2 记账恒等式：produced = processed（diff_ok+diff_fail），dropped 独立 */
     int acct_ok = (s_m8.diff_ok + s_m8.diff_fail == s_m8.produced);
@@ -2269,18 +2278,37 @@ static int test_m8_shadow_drill(void)
     int free_restored = (uxQueueMessagesWaiting(s_m8q_free) == M8Q_LEN + 4);
     int no_null = (s_m8.null_from_free == 0 && s_m8.null_from_work == 0);
     int pool_ok = (prefilled == M8Q_LEN + 4) && (m8_prefill_bad == 0);
+    int free_returns_ok = (s_m8.free_send_fail == 0); /* M8.0.3：真正进入 PASS 条件 */
+    /* M8.0.3：free 队列指针完整性——取出全部，校验 = 12 个不同池地址且恰好各一次 */
+    int ptr_ok = 1;
+    {
+        m8_job_t *seen[M8Q_LEN + 4] = { 0 };
+        int n_seen = 0;
+        for (int i = 0; i < M8Q_LEN + 4 && ptr_ok; i++) {
+            m8_job_t *pv = NULL;
+            if (xQueueReceive(s_m8q_free, &pv, 0) != pdTRUE) { ptr_ok = 0; break; }
+            if (pv < &s_m8_pool[0] || pv > &s_m8_pool[M8Q_LEN + 3] ||
+                ((pv - &s_m8_pool[0]) != (pv - s_m8_pool))) { ptr_ok = 0; }
+            for (int k = 0; k < n_seen; k++)
+                if (seen[k] == pv) { ptr_ok = 0; break; }   /* 重复指针 */
+            seen[n_seen++] = pv;
+            xQueueSend(s_m8q_free, &pv, 0); /* 校验后原样放回 */
+        }
+        if (n_seen != M8Q_LEN + 4) ptr_ok = 0;
+    }
     snprintf(nm, sizeof(nm), "m8_acct");
     ck(acct_ok, nm, (uint32_t)s_m8.produced,
        (uint32_t)(s_m8.diff_ok + s_m8.diff_fail));
     snprintf(nm, sizeof(nm), "m8_no_drop_drained_nonull");
-    ck(no_drop && drained && free_restored && no_null && pool_ok,
+    ck(no_drop && drained && free_restored && no_null && pool_ok &&
+       free_returns_ok && ptr_ok,
        nm, (uint32_t)(s_m8.dropped * 100 + uxQueueMessagesWaiting(s_m8q) * 2 +
                       s_m8.null_from_free + s_m8.null_from_work +
                       s_m8.free_send_fail + (prefilled == M8Q_LEN + 4 ? 0 : 1) +
-                      m8_prefill_bad),
+                      m8_prefill_bad + (ptr_ok ? 0 : 1)),
        0);
     if (!(exit_ok && acct_ok && no_drop && drained && free_restored &&
-          no_null && pool_ok)) ok = 0;
+          no_null && pool_ok && free_returns_ok && ptr_ok)) ok = 0;
     ok = (ok && dones == 5 && no_leak && s_m8.diff_ok >= 1000 &&
           s_m8.diff_fail == 0 && missed == 0 && st.traps == 0 &&
           st.jobs_failed == 0 && st.stack_hwm_bytes >= 1024);

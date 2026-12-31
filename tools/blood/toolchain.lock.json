@@ -66,7 +66,7 @@
       "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
       "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
       "std.sys SleepSys/Clock 可用（WASI clock shim）",
-      "M8-0.2 影子演练 1201/1201 (真七类帧+自洽非法LEN 74B 向量+类别预期绑定+记账恒等式修正+异常清理安全协议+free 队列回收门禁; core1/p3)"
+      "M8-0.3 影子演练 1201/1201（M8-0 封存：fatal 真保留资源、free_send_fail 入门禁、producer 归还检查、free 队列指针完整性、队列部分创建清理; core1/p3）"
     ]
   }
 }
