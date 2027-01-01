@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""OFF 构建回归门禁（M8-1.5 审计三加固）：确认 ELF 无 Blood / lora_shadow 符号、
-build.ninja 未引用 libblood.a 且编译宏为期望的 OFF 组合、map 无残留 Blood 对象。
+"""OFF 构建回归门禁（M8-1.5 审计三/收尾加固）：确认 ELF 无 Blood / lora_shadow 符号、
+build.ninja 未引用 libblood.a 且编译宏为期望的 OFF 组合、map 无残留 Blood 对象、
+可选 app .bin 不含 Blood/影子字符串标记。
 
 用法:
     python tools/verify_off_no_blood.py --elf build/esp32S3_TFT2.8_project.elf \
-        --ninja build/build.ninja --expect-shadow 0 --expect-lora-test 1
+        --ninja build/build.ninja --bin build/esp32S3_TFT2.8_project.bin \
+        --expect-shadow 0 --expect-lora-test 1
 
 退出码: 0=通过, 1=发现残留/引用/宏不符, 2=参数/工具缺失。
 """
@@ -55,6 +57,8 @@ def main() -> int:
                     help="期望 build.ninja 中 -DAPP_LORA_TEST 的有效值")
     ap.add_argument("--map", default=None,
                     help="可选的 .map 文件（默认取 <elf 去掉扩展名>.map，存在才查）")
+    ap.add_argument("--bin", default=None,
+                    help="可选的 app .bin：扫描是否残留 Blood/影子字符串标记")
     args = ap.parse_args()
     if not os.path.isfile(args.elf):
         print(f"[OFF-GATE] FAIL: ELF 不存在: {args.elf}")
@@ -115,12 +119,28 @@ def main() -> int:
         elif args.map is not None:
             print(f"[OFF-GATE] FAIL: 指定的 map 不存在: {mpath}")
             return 2
+    bin_checked = False
+    if args.bin:
+        if not os.path.isfile(args.bin):
+            print(f"[OFF-GATE] FAIL: bin 不存在: {args.bin}")
+            return 2
+        data = open(args.bin, "rb").read()
+        # 这些字符串在 ON 固件中由日志 TAG/任务名/导出符号名产生；OFF 固件不得残留。
+        markers = [b"libblood", b"lora_shadow", b"LORASH", b"blood_executor",
+                   b"blood_bridge", b"blood_lp_"]
+        hits = [m.decode() for m in markers if m in data]
+        if hits:
+            print("[OFF-GATE] FAIL: .bin 残留 Blood/影子字符串标记: " + ", ".join(hits))
+            return 1
+        bin_checked = True
     extra = ""
     if args.ninja:
         extra = (f"；build.ninja 未引用 libblood.a、无真实桥接对象、"
                  f"APP_LORA_SHADOW={shadow_vals} APP_LORA_TEST={test_vals}")
     if mpath and os.path.isfile(mpath):
         extra += "；map 无残留"
+    if bin_checked:
+        extra += "；.bin 无 Blood/影子字符串标记"
     print(f"[OFF-GATE] PASS: {args.elf} 无 blood/lora_shadow 符号" + extra)
     return 0
 

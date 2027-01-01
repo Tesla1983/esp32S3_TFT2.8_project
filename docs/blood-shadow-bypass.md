@@ -739,3 +739,53 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
   `ok_ok=60`、Executor `ex_n=62 ex_done=62`、ROUND 6 `TX=60 ACK=60 RETRY=0 FAIL=0`；
   FIFO 仍按已知路径 attempt 1/2 未达 6 字 → attempt 3 EV_BOOT 自愈 850ms（非本轮回归）。
   结论：该 IMU 风暴为芯片态瞬态异常，无需改 IMU 固件，维持原封存基线。
+
+---
+
+## 20. 收尾审计微调（2027-01-01）
+
+### 20.1 本轮改动
+
+1. **C/B 分歧帧不可由帧内容构造的澄清 + SELFTEST 强制分歧桶注入**
+   - C `lp_parse` 与 Blood `lproto_parse` 校验条件一致（SOF/ver/LEN/CRC；两者都不校验 type），
+     版本/长度/CRC/SOF 错误帧两侧**同拒**（`rej_rej`）、未知 type 合法帧两侧**同受理**（`ok_ok`）——
+     真实帧无法产生 `ok_rej`/`rej_ok`/`field_diff`；S1B 的 malformed 注入已覆盖 `rej_rej`/`ok_ok` 与 `why_*`。
+   - `APP_LORA_SHADOW_SELFTEST` 扩展：`1`=既有 malformed 7 帧 + 队列满 dropped 熔断/drain 注入；
+     `2/3/4`=在 malformed 后经 `lora_shadow_selftest_force_bucket()` 强制下一条 item 落入
+     `field_diff` / `ok_rej` / `rej_ok` 桶（仅 SELFTEST 构建编译，正式构建无此符号与逻辑），
+     用于验证 `DIFF#1` 两个日志分支与红线自动熔断。`DIFF#1` 输出后消费者仍继续（熔断只停新 offer）。
+2. **OFF 门禁扩展 `.bin` 扫描**：`verify_off_no_blood.py` 新增 `--bin`，扫描 app `.bin`
+     是否残留 `libblood` / `lora_shadow` / `LORASH` / `blood_executor` / `blood_bridge` / `blood_lp_`
+     字符串标记；`firmware.yml` 的 off-regression 两组合均传 `--bin`（CI 触发含
+     `pull_request` → master，即每次合并/PR 都跑门禁）。
+3. **启动判据文档化（区分芯片瞬态 vs 影子影响）**：启动判定三层证据——
+   `WHO_AM_I=0x69`（3 次 50ms 重试 + 失败时三次原始序列日志）→ FIFO `fifo_start 尝试 N`
+   + `EV_BOOT 1→0`（BOOT 路径）→ `fifo_start 成功` 等完整 6 字帧 + IMU 20Hz + 影子
+   `prod>0 fused=0`。此前 0x40/0xFF 失联、IMU FIFO 风暴（`log_a3_final2/final3`）均属
+   芯片态瞬态（USB 断电后恢复），不得据此误判为影子旁路影响。
+4. **冻结边界重申（本轮未变）**：`std.Map` 构建期门禁；仅单一 Executor（core1/p2）可调 Blood，
+   禁止 `lora_task`/ISR/其他任务直接调用；禁止无锁并发；血包升级须重跑工具链、ABI、trap、
+   影子差分全套回归。正式固件默认 Shadow ON 仍属「受控验证版」，非完全量产冻结版。
+
+### 20.2 验证
+
+- **SELFTEST=2（field_diff）**：`SELFTEST DIFF-FUSE PASS: mode=2 fused=1 fdiff=1 ok_rej=0 rej_ok=0 difflog=1 proc=8`；
+  日志 `DIFF#1 id=8 bucket=2 len=13 ... | C:ok ... | B:ok=1 ...`；`ROUND 6 TX=60 ACK=60` 继续。
+- **SELFTEST=4（rej_ok）**：`SELFTEST DIFF-FUSE PASS: mode=4 fused=1 fdiff=0 ok_rej=0 rej_ok=1 difflog=1 proc=8`；
+  日志 `DIFF#1 ... bucket=4 ... | C:reject | B:ok=0 ...`；`ROUND 7 TX=70 ACK=70` 继续。
+  （mode 3=ok_rej 与 mode 2 共用 `c_ok=true` 日志分支与同一熔断路径，未单独板测。）
+- **正式 ON 构建（SELFTEST=0）**：ELF `00f0802c24b5624ce09cdb422f6390e25c93b68f183961fa574be79565a6af44`
+  （已烧录；较 `feb79375…` 变化来自 SELFTEST 条件编译块行号/debug 信息）。30 s 复核 `log_a4_final`：
+  `prod=proc=42 drop=0 fused=0 fskip=0 fdrain=0 hb=46 pdelta=2`、`ok_ok=42`、ROUND 4
+  `TX=40 ACK=40 RETRY=0 FAIL=0`、IMU `int1_isr=54 rounds=0 frames=2784 dup=0/2783
+  seq_err=0 ovf=0 err=0`。
+- **OFF 两组合（含 `--bin`）本地 PASS**：
+  - `SHADOW=0 TEST=1`：`APP_LORA_SHADOW=['0'] APP_LORA_TEST=['1']`，无 libblood/真实桥接对象/map 残留/.bin 无标记；
+  - `SHADOW=1 TEST=0`（`APP_LORA_SHADOW_LIBBLOOD` 指向不存在路径）：`APP_LORA_SHADOW=['0'] APP_LORA_TEST=['0']`，同上。
+
+### 20.3 未闭环项（本节不改动，24h 验收须等用户明确指示后才启动）
+
+- **正式 24–72 h 整机长稳验收**：尚未执行（仅有 S2B 2h01m38s 影子长稳）；**按用户要求，收到明确指示后再启动**。
+- 掉电冷启动矩阵（多轮 USB 断电重启）待后续批次；当前只有单次掉电复核 `log_a3_powercycle`。
+- 真实流量 `ok_rej/rej_ok/field_diff` 仍 0 样本（结构性原因见 20.1，故用 SELFTEST 强制注入验证）。
+- 旧版 `pub=41,361,385` 完整因果仍标「未完全证明」；`pl_max` 单次极值口径按 §19 记录。

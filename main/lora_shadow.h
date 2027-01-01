@@ -79,3 +79,12 @@ void lora_shadow_offer(const uint8_t *raw, uint16_t raw_len, bool c_ok,
 
 /** 读取影子统计快照（短临界区拷贝；任意任务上下文安全；processed_delta 为距上次调用的增量）。 */
 void lora_shadow_get_stats(lora_shadow_stats_t *out);
+
+#if APP_LORA_SHADOW && APP_LORA_SHADOW_SELFTEST
+/**
+ * 仅 SELFTEST 构建（正式构建不存在此接口）：强制下一条被消费者处理的 item 落入
+ * 指定分歧桶 2=field_diff / 3=ok_rej / 4=rej_ok，用于验证差异日志与红线自动熔断。
+ * 真实帧无法构造 C/Blood 分歧（两侧校验条件一致、均不校验 type），故用此注入。
+ */
+void lora_shadow_selftest_force_bucket(uint8_t bucket);
+#endif

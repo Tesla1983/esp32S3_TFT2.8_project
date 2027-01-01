@@ -40,7 +40,7 @@ set(APP_EC11_AUTOSHOW "0" CACHE STRING
 set(APP_LORA_SHADOW_LIBBLOOD "${CMAKE_SOURCE_DIR}/tests/blood/esp32s3_app/blood/libblood.a"
     CACHE FILEPATH "APP_LORA_SHADOW=1 时链接的 Blood 静态库（由 tools/blood/build_esp32s3.py 生成）")
 set(APP_LORA_SHADOW_SELFTEST "0" CACHE STRING
-    "S1B 测试构建：启动后经真实 +NNMI/process_line 路径注入 malformed 帧集（默认 0，交付必须 0）")
+    "SELFTEST 测试构建（默认 0，交付必须 0）：1=malformed 帧 + 队列满 dropped 熔断/drain 注入；2/3/4=再强制 field_diff/ok_rej/rej_ok 分歧桶（验证 DIFF 日志与红线熔断）")
 
 # ── MQTT 上报通道（2026-11-26 起默认关闭）──────────────────────────────
 # 背景：broker（203.195.211.64:1883）已下线，未关闭时客户端每 60 s 重连一次

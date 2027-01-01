@@ -259,6 +259,7 @@ jobs:
           python tools/verify_off_no_blood.py \
             --elf build/esp32S3_TFT2.8_project.elf \
             --ninja build/build.ninja \
+            --bin build/esp32S3_TFT2.8_project.bin \
             --expect-shadow 0 \
             --expect-lora-test 1 \
             --map build/esp32S3_TFT2.8_project.map
@@ -284,6 +285,7 @@ jobs:
           python tools/verify_off_no_blood.py \
             --elf build_lora0/esp32S3_TFT2.8_project.elf \
             --ninja build_lora0/build.ninja \
+            --bin build_lora0/esp32S3_TFT2.8_project.bin \
             --expect-shadow 0 \
             --expect-lora-test 0 \
             --map build_lora0/esp32S3_TFT2.8_project.map

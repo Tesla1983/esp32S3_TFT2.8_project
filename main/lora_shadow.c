@@ -102,6 +102,18 @@ static uint32_t s_last_diag_proc = 0u; /* 仅 s_stats_mux 临界区内读写 */
 static lora_shadow_stats_t s_stats;
 static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
 
+#if APP_LORA_SHADOW_SELFTEST
+/* SELFTEST 构建专用：强制下一条被处理的 item 进入指定分歧桶（2/3/4）。
+ * 真实帧无法制造 C/Blood 分歧（校验条件一致），此处仅用于验证差异日志与红线熔断；
+ * 正式构建（SELFTEST=0）不编译此变量与接口。 */
+static uint8_t s_st_force_bucket = 0u;
+void lora_shadow_selftest_force_bucket(uint8_t bucket) {
+    portENTER_CRITICAL(&s_stats_mux);
+    s_st_force_bucket = bucket;
+    portEXIT_CRITICAL(&s_stats_mux);
+}
+#endif
+
 /* 必须在 s_stats_mux 临界区内调用 */
 static void shadow_fuse_locked(void) {
     if (s_stats.fused == 0u) {
@@ -272,6 +284,18 @@ static void shadow_task_main(void *arg) {
                 bucket = job.ok ? 4u : 5u;
             }
         }
+#if APP_LORA_SHADOW_SELFTEST
+        {
+            uint8_t forced = 0u;
+            portENTER_CRITICAL(&s_stats_mux);
+            forced = s_st_force_bucket;
+            s_st_force_bucket = 0u;
+            portEXIT_CRITICAL(&s_stats_mux);
+            if (forced >= 2u && forced <= 4u) {
+                bucket = forced; /* SELFTEST：强制落入分歧桶，后续红线判定/日志按该桶走 */
+            }
+        }
+#endif
         const uint8_t why = (bucket >= 3u) ? shadow_reject_reason(&item) : 0u;
         const bool unk_type =
             (item.raw_len >= 2u &&

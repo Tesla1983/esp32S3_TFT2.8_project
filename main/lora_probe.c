@@ -802,6 +802,58 @@ static void lora_rx_selftest_inject(void) {
         INJECT_LINE(shortf, 5u);
     }
 
+#if APP_LORA_SHADOW_SELFTEST >= 2
+    /* 9) 分歧桶强制注入（SELFTEST=2/3/4，仅测试构建）：
+     *    C 与 Blood 的 lp_parse 校验条件完全一致（且均不校验 type），真实帧
+     *    无法构造 ok_rej/rej_ok/field_diff：malformed 帧两侧同拒、未知 type 两侧同受理。
+     *    故用 lora_shadow_selftest_force_bucket() 强制下一条被处理的 item 落入指定桶，
+     *    验证差异日志（DIFF#1）与红线自动熔断：
+     *      SELFTEST=2 → field_diff（c_ok=true 日志分支）
+     *      SELFTEST=3 → ok_rej（c_ok=true 日志分支）
+     *      SELFTEST=4 → rej_ok（c_ok=false 日志分支，用 CRC 错帧） */
+    vTaskDelay(pdMS_TO_TICKS(200));
+    {
+        const uint8_t forced = (uint8_t)(APP_LORA_SHADOW_SELFTEST);
+        lora_shadow_selftest_force_bucket(forced);
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0F01u, payload, 4u);
+        if (n != 0u) {
+            if (forced == 4u) {
+                fr[n - 1u] ^= 0xFFu; /* C 拒绝、B 被迫接受 → rej_ok */
+            }
+            INJECT_LINE(fr, n);
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(300));
+    {
+        lora_shadow_stats_t fst;
+        lora_shadow_get_stats(&fst);
+        const uint32_t forced_cnt =
+            (APP_LORA_SHADOW_SELFTEST == 2) ? fst.field_diff :
+            (APP_LORA_SHADOW_SELFTEST == 3) ? fst.ok_rej : fst.rej_ok;
+        const bool ok = (fst.fused == 1u && fst.diff_logged == 1u &&
+                         forced_cnt == 1u && fst.processed == 8u &&
+                         fst.ok_ok == 2u && fst.rej_rej == 5u &&
+                         fst.traps == 0u && fst.exec_fail == 0u);
+        if (ok) {
+            ESP_LOGI(TAG,
+                     "SELFTEST DIFF-FUSE PASS: mode=%d fused=%lu fdiff=%lu ok_rej=%lu "
+                     "rej_ok=%lu difflog=%lu proc=%lu",
+                     (int)(APP_LORA_SHADOW_SELFTEST), (unsigned long)fst.fused,
+                     (unsigned long)fst.field_diff, (unsigned long)fst.ok_rej,
+                     (unsigned long)fst.rej_ok, (unsigned long)fst.diff_logged,
+                     (unsigned long)fst.processed);
+        } else {
+            ESP_LOGE(TAG,
+                     "SELFTEST DIFF-FUSE FAIL: mode=%d fused=%lu fdiff=%lu ok_rej=%lu "
+                     "rej_ok=%lu difflog=%lu proc=%lu",
+                     (int)(APP_LORA_SHADOW_SELFTEST), (unsigned long)fst.fused,
+                     (unsigned long)fst.field_diff, (unsigned long)fst.ok_rej,
+                     (unsigned long)fst.rej_ok, (unsigned long)fst.diff_logged,
+                     (unsigned long)fst.processed);
+        }
+    }
+#else
     /* 8) M8-1.5 审计三：fuse/drain 注入验证（仅 SELFTEST 构建）。
      *    ① 先让出 200ms 让消费者把上面 7 条处理完（桶计数落定）；
      *    ② lora_task（core1 优先级 3，高于同核消费者 p1）内连续灌入 24 条合法
@@ -843,6 +895,7 @@ static void lora_rx_selftest_inject(void) {
                      (unsigned long)fst.rej_rej);
         }
     }
+#endif /* APP_LORA_SHADOW_SELFTEST >= 2 */
 
 #undef INJECT_LINE
 
