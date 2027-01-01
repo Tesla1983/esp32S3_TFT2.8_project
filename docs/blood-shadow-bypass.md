@@ -728,9 +728,14 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
   field_diff / ok_rej / rej_ok 共用同一 `shadow_fuse_locked()` 路径，由静态审查 +
   S1B 分桶代码覆盖；真实流量下 `ok_rej/rej_ok` 仍为 0 样本。
 - 既有遗留边界（`pl_max` 单次极值口径、旧 41M 因果未完全证明等）保持原记录，不阻塞本轮。
-- **本轮新观察（待断电解锁确认）**：最终 ELF 的 `log_a3_final2`/`log_a3_final3` 两次连续冷启动
+- **本轮新观察（USB 断电后已确认）**：最终 ELF 的 `log_a3_final2`/`log_a3_final3` 两次连续冷启动
   出现 IMU FIFO 异常签名：`int1_isr` 约 4.4–4.6M/25s、`rounds≈3000`、`pub≈13k/s`（正常 ~104/s）、
   `dup≈92%`（重复原始帧）、`lvl_bmax=511`、`merged` 数百万；`err=0`、`ovf=0`、无 panic/重启。
   本轮未改 `imu_source`/LSM6DS3 代码（`a3_on`/`a3_final` 用同逻辑 ELF 时 `int1_isr=94/40`、
   `rounds=0`、`dup=0`）。判读为已知 LSM6DS3 芯片态异常类（此前出现过 WHO_AM_I 0x40/0xFF，
-  需 USB 断电恢复）；需物理断电后复核确认，IMU 侧不属本轮影子旁路改动范围。
+  需 USB 断电恢复）。**USB 拔插断电后 40 s 冷启动复核（`log_a3_powercycle`）已确认风暴消失**：
+  `int1_isr=72`（≈1.9/s）、`rounds=0`、`dup=0/3724`、`merged=0`、`ovf=0 err=0 seq_err=0`、
+  `frames=3725`；影子 `prod=proc=60 drop=0 fused=0 fskip=0 fdrain=0 hb=64 pdelta=1`、
+  `ok_ok=60`、Executor `ex_n=62 ex_done=62`、ROUND 6 `TX=60 ACK=60 RETRY=0 FAIL=0`；
+  FIFO 仍按已知路径 attempt 1/2 未达 6 字 → attempt 3 EV_BOOT 自愈 850ms（非本轮回归）。
+  结论：该 IMU 风暴为芯片态瞬态异常，无需改 IMU 固件，维持原封存基线。
