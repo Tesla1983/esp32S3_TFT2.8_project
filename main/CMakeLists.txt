@@ -38,6 +38,8 @@ set(APP_LORA_TEST "0" CACHE STRING
 # 组件与 main 共同读取（避免组件依赖图缓存看不到主组件后设的变量）。
 set(APP_LORA_SHADOW_LIBBLOOD "${CMAKE_SOURCE_DIR}/tests/blood/esp32s3_app/blood/libblood.a"
     CACHE FILEPATH "APP_LORA_SHADOW=1 时链接的 Blood 静态库（由 tools/blood/build_esp32s3.py 生成）")
+set(APP_LORA_SHADOW_SELFTEST "0" CACHE STRING
+    "S1B 测试构建：启动后经真实 +NNMI/process_line 路径注入 malformed 帧集（默认 0，交付必须 0）")
 
 # ── MQTT 上报通道（2026-11-26 起默认关闭）──────────────────────────────
 # 背景：broker（203.195.211.64:1883）已下线，未关闭时客户端每 60 s 重连一次
@@ -129,6 +131,7 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_EC11_AUTOSHOW=${APP_EC11_AUTOSHOW}
                            APP_LORA_TEST=${APP_LORA_TEST}
                            APP_LORA_SHADOW=${APP_LORA_SHADOW}
+                           APP_LORA_SHADOW_SELFTEST=${APP_LORA_SHADOW_SELFTEST}
                            APP_MQTT_REPORT=${APP_MQTT_REPORT})
 if(APP_LORA_TEST)
     message(STATUS "APP_LORA_TEST=ON：UART1(GPIO17/18) LoRa 自检 + ④ 信息屏启用；RST(GPIO16) 保持高阻不驱动")

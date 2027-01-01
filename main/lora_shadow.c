@@ -1,6 +1,6 @@
 /**
  * @file lora_shadow.c
- * @brief M8-1.5 Blood LoRa 接收链影子旁路 —— S1A 实现。
+ * @brief M8-1.5 Blood LoRa 接收链影子旁路 —— S1A/S1B 实现。
  *
  * 范围（按 docs/blood-shadow-bypass.md）：
  *   · 静态队列（xQueueCreateStatic）+ 静态栈影子消费者任务（xTaskCreateStaticPinnedToCore）；
@@ -8,7 +8,9 @@
  *   · 启动时用已知合法帧 + 篡改 CRC 非法帧做 I/O smoke test，通过后才开放 offer；
  *   · offer 仅做栈填充 + xQueueSend(..., 0)（无日志/堆/阻塞），队列满 dropped++；
  *   · 消费者通过 blood_executor_run() 调 blood_lp_parse，按四类组合 + field_diff 计数；
- *   · 统计独立模块维护（portMUX），不混入 lora_probe 的 s_mux；1 Hz DIAG_LORA_SH 在 S1B 接入。
+ *   · S1B：对落入拒绝组合的帧独立 classify_raw 归因（why_sof/len/ver/lf/crc/none），
+ *     type_unknown 观测；qmax = 消费者取出时队列深度（剩余+1）；
+ *   · 统计独立模块维护（portMUX），不混入 lora_probe 的 s_mux；DIAG_LORA_SH 由 diag.c 输出。
  */
 #include "lora_shadow.h"
 
@@ -114,6 +116,39 @@ static bool shadow_frames_equal(const lora_shadow_item_t *it, const shadow_arg_t
     return memcmp(c->data, b->data, c->len) == 0;
 }
 
+/* M8-1.5 S1B：独立 classify_raw —— 只读 raw，按 C lp_parse() 检查顺序给出首个
+ * 失败原因。仅对落入 ok_rej / rej_ok / rej_rej 的帧调用（分布统计/归因用，
+ * 不要求与两侧实现内部分支逐位同构；lp_parse 只有 bool 返回无原因码）。
+ * 返回：1=SOF 2=长度范围 3=版本 4=LEN 字段/帧长不符 5=CRC 0=分类器认为合法。
+ * 注意：C 与 Blood 的 lp_parse 均**不校验 type**；type 不在 {1,2,3} 的合法帧
+ * 两侧都应接受（落入 ok_ok），故 type 不计入拒绝原因，只用 type_unknown 观测。 */
+static uint8_t shadow_reject_reason(const lora_shadow_item_t *it) {
+    const uint8_t *raw = it->raw;
+    const uint16_t n = it->raw_len;
+    if (n < (uint16_t)LP_MIN_FRAME || n > (uint16_t)LP_MAX_FRAME) {
+        return 2u;
+    }
+    if (raw[0] != (uint8_t)LP_SOF) {
+        return 1u;
+    }
+    const uint8_t ver = (uint8_t)((raw[1] >> 4) & 0x0Fu);
+    const uint8_t len = raw[6];
+    if (ver != (uint8_t)LP_VER) {
+        return 3u;
+    }
+    if (len > (uint8_t)LP_MAX_DATA ||
+        (uint16_t)((uint16_t)LP_HDR_LEN + (uint16_t)len + (uint16_t)LP_CRC_LEN) != n) {
+        return 4u;
+    }
+    const uint16_t crc_rx =
+        (uint16_t)((uint16_t)raw[n - 2u] | ((uint16_t)raw[n - 1u] << 8));
+    const uint16_t crc_calc = lp_crc16(raw, (uint16_t)(n - 2u));
+    if (crc_rx != crc_calc) {
+        return 5u;
+    }
+    return 0u;
+}
+
 static void shadow_task_main(void *arg) {
     (void)arg;
     for (;;) {
@@ -121,7 +156,8 @@ static void shadow_task_main(void *arg) {
         if (xQueueReceive(s_q, &item, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        const uint32_t pending = (uint32_t)uxQueueMessagesWaiting(s_q);
+        /* 取出后剩余 + 1 = 取出瞬间队列含本项的深度（消费者侧采样，producer 不加重） */
+        const uint32_t pending = (uint32_t)uxQueueMessagesWaiting(s_q) + 1u;
 
         shadow_arg_t job;
         memset(&job, 0, sizeof(job));
@@ -132,30 +168,55 @@ static void shadow_task_main(void *arg) {
         memset(&ti, 0, sizeof(ti));
         (void)blood_executor_run(shadow_blood_entry, &job, &ti);
 
-        uint32_t *bucket_ptr = NULL;
+        /* 桶：0 无（traps/exec_fail）1 ok_ok 2 field_diff 3 ok_rej 4 rej_ok 5 rej_rej */
+        uint8_t bucket = 0u;
+        if (ti.trapped == 0 && job.ran != 0u) {
+            if (item.c_ok) {
+                if (job.ok) {
+                    bucket = shadow_frames_equal(&item, &job) ? 1u : 2u;
+                } else {
+                    bucket = 3u;
+                }
+            } else {
+                bucket = job.ok ? 4u : 5u;
+            }
+        }
+        const uint8_t why = (bucket >= 3u) ? shadow_reject_reason(&item) : 0u;
+        const bool unk_type =
+            (item.raw_len >= 2u &&
+             ((item.raw[1] & 0x0Fu) < 1u || (item.raw[1] & 0x0Fu) > 3u));
+
         portENTER_CRITICAL(&s_stats_mux);
         s_stats.processed++;
-        if (pending > s_stats.qmax) s_stats.qmax = pending;
-
+        if (pending > s_stats.qmax) {
+            s_stats.qmax = pending;
+        }
         if (ti.trapped > 0) {
             s_stats.traps++;
         } else if (ti.trapped < 0 || job.ran == 0u) {
             s_stats.exec_fail++;
-        } else if (item.c_ok) {
-            if (job.ok) {
-                if (shadow_frames_equal(&item, &job)) {
-                    bucket_ptr = &s_stats.ok_ok;
-                } else {
-                    bucket_ptr = &s_stats.field_diff;
-                }
-            } else {
-                bucket_ptr = &s_stats.ok_rej;
-            }
         } else {
-            bucket_ptr = job.ok ? &s_stats.rej_ok : &s_stats.rej_rej;
+            switch (bucket) {
+                case 1u: s_stats.ok_ok++; break;
+                case 2u: s_stats.field_diff++; break;
+                case 3u: s_stats.ok_rej++; break;
+                case 4u: s_stats.rej_ok++; break;
+                case 5u: s_stats.rej_rej++; break;
+                default: break;
+            }
         }
-        if (bucket_ptr != NULL) {
-            (*bucket_ptr)++;
+        if (bucket >= 3u) {
+            switch (why) {
+                case 1u: s_stats.why_sof++; break;
+                case 2u: s_stats.why_len++; break;
+                case 3u: s_stats.why_ver++; break;
+                case 4u: s_stats.why_lf++; break;
+                case 5u: s_stats.why_crc++; break;
+                default: s_stats.why_none++; break;
+            }
+        }
+        if (unk_type) {
+            s_stats.type_unknown++;
         }
         portEXIT_CRITICAL(&s_stats_mux);
     }
@@ -304,6 +365,10 @@ void lora_shadow_get_stats(lora_shadow_stats_t *out) {
     portENTER_CRITICAL(&s_stats_mux);
     *out = s_stats;
     portEXIT_CRITICAL(&s_stats_mux);
+    if (s_task != NULL) {
+        out->task_stack_hwm_bytes =
+            (uint32_t)uxTaskGetStackHighWaterMark(s_task) * (uint32_t)sizeof(StackType_t);
+    }
 }
 
 #else

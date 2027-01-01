@@ -13,6 +13,10 @@
 #include "sensor_app.h"
 #include "imu_source.h"
 #include "lora_shadow.h" /* M8-1.5：Blood LoRa 影子旁路统计（OFF 为空 stub） */
+#include "lora_probe.h"  /* M8-1.5 S1B：C 干扰观测（pl/uart 指标） */
+#if APP_LORA_SHADOW
+#include "blood_bridge.h" /* M8-1.5 S1B：DIAG_LORA_SH 读 Executor 快照统计 */
+#endif
 
 #include <inttypes.h>
 #include <stdint.h> /* UINT32_MAX / uint32_t（diag.h 已有，这里显式声明依赖） */
@@ -533,20 +537,62 @@ void diag_periodic(void) {
              (unsigned long)imu.task_stack_hwm_bytes);
   }
 
+#if defined(APP_LORA_TEST) && APP_LORA_TEST
+  /* ── M8-1.5 S1B：C 路径干扰观测 1Hz（OFF/ON 同口径，shadow OFF 基线对比） ── */
+  {
+    lora_c_stats_t cs;
+    lora_probe_get_c_stats(&cs);
+    const uint32_t pl_avg =
+        (cs.pl_calls > 0u) ? (uint32_t)(cs.pl_sum_us / cs.pl_calls) : 0u;
+    ESP_LOGI("DIAG_LORA_C",
+             "pl_n=%lu pl_avg=%luus pl_max=%luus | uart_reads=%lu "
+             "uart_gap_max=%luus uart_buf_max=%lu",
+             (unsigned long)cs.pl_calls, (unsigned long)pl_avg,
+             (unsigned long)cs.pl_max_us, (unsigned long)cs.uart_reads,
+             (unsigned long)cs.uart_gap_max_us,
+             (unsigned long)cs.uart_buf_max);
+  }
+#endif
+
 #if APP_LORA_SHADOW
-  /* ── M8-1.5 S1A/S1B：Blood LoRa 影子旁路统计 1Hz（只读短快照，不调队列/Executor/日志） ── */
+  /* ── M8-1.5 S1A/S1B：Blood LoRa 影子旁路统计 1Hz（只读短快照，不调队列/日志） ── */
   {
     lora_shadow_stats_t sh;
     lora_shadow_get_stats(&sh);
     ESP_LOGI("DIAG_LORA_SH",
              "prod=%lu proc=%lu drop=%lu dis=%lu qmax=%lu | ok_ok=%lu rej_rej=%lu "
-             "ok_rej=%lu rej_ok=%lu fdiff=%lu trap=%lu execfail=%lu",
+             "ok_rej=%lu rej_ok=%lu fdiff=%lu trap=%lu execfail=%lu | "
+             "why_sof=%lu why_len=%lu why_ver=%lu why_lf=%lu why_crc=%lu why_none=%lu "
+             "unk_type=%lu sh_hwm=%lu",
              (unsigned long)sh.produced, (unsigned long)sh.processed,
              (unsigned long)sh.dropped, (unsigned long)sh.disabled,
              (unsigned long)sh.qmax, (unsigned long)sh.ok_ok,
              (unsigned long)sh.rej_rej, (unsigned long)sh.ok_rej,
              (unsigned long)sh.rej_ok, (unsigned long)sh.field_diff,
-             (unsigned long)sh.traps, (unsigned long)sh.exec_fail);
+             (unsigned long)sh.traps, (unsigned long)sh.exec_fail,
+             (unsigned long)sh.why_sof, (unsigned long)sh.why_len,
+             (unsigned long)sh.why_ver, (unsigned long)sh.why_lf,
+             (unsigned long)sh.why_crc, (unsigned long)sh.why_none,
+             (unsigned long)sh.type_unknown,
+             (unsigned long)sh.task_stack_hwm_bytes);
+  }
+  {
+    blood_executor_stats_t ex;
+    blood_executor_get_stats(&ex);
+    const uint32_t n = (ex.n_samples > 0u) ? ex.n_samples : 1u;
+    ESP_LOGI("DIAG_LORA_SH",
+             "ex_n=%lu ex_done=%lu ex_fail=%lu ex_traps=%lu ex_hwm=%lu | "
+             "ex_wait_avg=%lu ex_exec_avg=%lu ex_e2e_avg=%lu ex_notify_avg=%lu | "
+             "ex_inflight_max=%lu ex_qpend_max=%lu",
+             (unsigned long)ex.n_samples, (unsigned long)ex.jobs_done,
+             (unsigned long)ex.jobs_failed, (unsigned long)ex.traps,
+             (unsigned long)ex.stack_hwm_bytes,
+             (unsigned long)(ex.wait_sum_us / n),
+             (unsigned long)(ex.exec_sum_us / n),
+             (unsigned long)(ex.e2e_sum_us / n),
+             (unsigned long)(ex.notify_sum_us / n),
+             (unsigned long)ex.inflight_max,
+             (unsigned long)ex.queue_pending_max);
   }
 #endif
 

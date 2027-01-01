@@ -1,14 +1,14 @@
 /**
  * @file lora_shadow.h
- * @brief M8-1.5 Blood LoRa 接收链影子旁路 —— S0 空 stub 接口。
+ * @brief M8-1.5 Blood LoRa 接收链影子旁路 —— S1B 接口与统计结构。
  *
  * 设计见 docs/blood-shadow-bypass.md：
  *   · 注入点：process_line() 取得 C lp_parse() 结果后、业务分支前调用 lora_shadow_offer()，
  *     覆盖 parse_nnmi() 提取的全部原始帧（含 C 拒绝的帧）；
  *   · offer 仅做非阻塞投递，不得在 lora_task 内阻塞/打日志/分配堆；
- *   · S0 阶段（本文件）只有空 stub + CMake 开关，真实实现（静态队列、影子消费者任务、
- *     Blood Executor、C/B 差分、DIAG_LORA_SH）在 S1A/S1B 实现；
- *   · APP_LORA_SHADOW=0（默认）时调用被编译掉，OFF 固件不链接 Blood、无任何行为变化。
+ *   · 静态队列、影子消费者任务、Blood Executor、C/B 差分、DIAG_LORA_SH 均已实现；
+ *   · APP_LORA_SHADOW=0（默认）时调用被编译掉，OFF 固件不链接 Blood、无任何行为变化；
+ *   · APP_LORA_SHADOW_SELFTEST=1 仅测试构建：经真实 process_line 路径注入 malformed 帧集。
  */
 #pragma once
 
@@ -21,12 +21,17 @@
 #define APP_LORA_SHADOW 0
 #endif
 
-/** 影子统计快照（S0 全 0 占位；S1B 起由独立影子模块维护，不混入 lora 的 s_mux）。 */
+/* S1B 在线 malformed 帧自检开关（默认 0；仅测试构建置 1，走真实 process_line 路径） */
+#ifndef APP_LORA_SHADOW_SELFTEST
+#define APP_LORA_SHADOW_SELFTEST 0
+#endif
+
+/** 影子统计快照（由独立影子模块维护，不混入 lora 的 s_mux）。 */
 typedef struct {
     uint32_t produced;
     uint32_t processed;
     uint32_t dropped;
-    uint32_t qmax;
+    uint32_t qmax;            /* 消费者取出时队列深度峰值 = 取出后剩余 + 1（含本次取出项） */
     uint32_t ok_ok;
     uint32_t rej_rej;
     uint32_t ok_rej;
@@ -35,6 +40,15 @@ typedef struct {
     uint32_t traps;
     uint32_t exec_fail;
     uint32_t disabled;
+    /* ── S1B：独立 classify_raw 归因（仅对落入拒绝组合的帧；按 C lp_parse 检查顺序取首个失败原因）── */
+    uint32_t why_sof;         /* len 范围内但 raw[0] != 0xA5 */
+    uint32_t why_len;         /* raw_len < 9 或 > 73 */
+    uint32_t why_ver;         /* (raw[1]>>4) != LP_VER */
+    uint32_t why_lf;          /* LEN 字段 > 64 或 raw_len != 9 + LEN */
+    uint32_t why_crc;         /* CRC16 不符（用 C lp_crc16 独立计算） */
+    uint32_t why_none;        /* 独立分类认为合法却被拒绝（说明解析器语义分歧） */
+    uint32_t type_unknown;    /* type 不在 {1,2,3} 的帧数（lp_parse 不校验 type，C/B 均可能接受） */
+    uint32_t task_stack_hwm_bytes; /* 影子消费者任务栈水位（读取时查询填充，B） */
 } lora_shadow_stats_t;
 
 /** 初始化影子模块（S1A：静态队列/任务/Executor 初始化；失败只关闭影子不影响 lora_task）。 */

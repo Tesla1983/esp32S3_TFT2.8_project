@@ -95,6 +95,39 @@ static lora_snapshot_t s_snap;
 static int64_t s_last_reply_us;   /* 0 = 从未收到数据 */
 static bool s_started;
 
+/* ── M8-1.5 S1B：C 干扰观测（独立于 lora 的 s_mux；仅 lora_task 写） ── */
+static portMUX_TYPE s_c_mux = portMUX_INITIALIZER_UNLOCKED;
+static lora_c_stats_t s_c_stats;
+static int64_t s_c_last_service_us;   /* 0 = 尚未记录服务点 */
+
+static void c_stats_note_uart_gap_locked(int64_t now_us) {
+    if (s_c_last_service_us > 0) {
+        const int64_t d = now_us - s_c_last_service_us;
+        if (d > 0 && (uint32_t)d > s_c_stats.uart_gap_max_us) {
+            s_c_stats.uart_gap_max_us = (uint32_t)d;
+        }
+    }
+    s_c_last_service_us = now_us;
+    s_c_stats.uart_reads++;
+}
+
+/** lora_task 内统一的 UART 读取服务点：记录相邻服务间隔与 RX 缓冲峰值。 */
+static int lora_uart_read(uint8_t *buf, int len, TickType_t ticks) {
+    portENTER_CRITICAL(&s_c_mux);
+    c_stats_note_uart_gap_locked(esp_timer_get_time());
+    portEXIT_CRITICAL(&s_c_mux);
+
+    size_t buffered = 0;
+    if (uart_get_buffered_data_len(LORA_UART, &buffered) == ESP_OK) {
+        portENTER_CRITICAL(&s_c_mux);
+        if ((uint32_t)buffered > s_c_stats.uart_buf_max) {
+            s_c_stats.uart_buf_max = (uint32_t)buffered;
+        }
+        portEXIT_CRITICAL(&s_c_mux);
+    }
+    return uart_read_bytes(LORA_UART, buf, len, ticks);
+}
+
 /** 把一帧原始字节发布成快照（临界区内只做标量拷贝）。 */
 static void publish_rx(const uint8_t *buf, int len, int64_t now_us) {
     const int show = (len > LORA_PROBE_HEX_N) ? LORA_PROBE_HEX_N : len;
@@ -341,7 +374,7 @@ static int send_frame(uint8_t type, uint8_t dst, uint16_t seq,
  * 处理一行。只有「CRC 校验通过的协议帧」才算有效 —— 早期版本靠载荷子串匹配，
  * 噪声 / 模块回显 / 同频第三节点都可能假命中，现改为 CRC + SEQ 双判据。
  */
-static void process_line(char *line, uint16_t want_seq, bool *acked) {
+static void process_line_impl(char *line, uint16_t want_seq, bool *acked) {
     uint8_t raw[LP_MAX_FRAME];
     uint16_t raw_len = 0;
     uint8_t src = 0;
@@ -413,6 +446,20 @@ static void process_line(char *line, uint16_t want_seq, bool *acked) {
     set_tag("BEAT");
 }
 
+/** M8-1.5 S1B：process_line 入口→出口耗时（含影子 offer 的入队开销）。 */
+static void process_line(char *line, uint16_t want_seq, bool *acked) {
+    const int64_t t0 = esp_timer_get_time();
+    process_line_impl(line, want_seq, acked);
+    const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    portENTER_CRITICAL(&s_c_mux);
+    s_c_stats.pl_calls++;
+    s_c_stats.pl_sum_us += us;
+    if (us > s_c_stats.pl_max_us) {
+        s_c_stats.pl_max_us = us;
+    }
+    portEXIT_CRITICAL(&s_c_mux);
+}
+
 static void reset_line(void) {
     s_line_len = 0;
     s_line[0] = '\0';
@@ -443,8 +490,8 @@ static bool drain_for_ack(uint16_t want_seq, int window_ms) {
         esp_timer_get_time() + (int64_t)window_ms * 1000;
 
     while (esp_timer_get_time() < deadline) {
-        const int n = uart_read_bytes(LORA_UART, buf, sizeof(buf),
-                                      pdMS_TO_TICKS(LORA_RX_TICK_MS));
+        const int n = lora_uart_read(buf, sizeof(buf),
+                                     pdMS_TO_TICKS(LORA_RX_TICK_MS));
         if (n > 0) {
             publish_rx(buf, n, esp_timer_get_time());
             log_rx(buf, n);
@@ -480,8 +527,7 @@ static bool lora_at_cmd(const char *cmd, int window_ms, char *resp,
     }
 
     while (esp_timer_get_time() < deadline && !ok && !err) {
-        const int n = uart_read_bytes(LORA_UART, buf, sizeof(buf),
-                                      pdMS_TO_TICKS(20));
+        const int n = lora_uart_read(buf, sizeof(buf), pdMS_TO_TICKS(20));
         if (n <= 0) {
             continue;
         }
@@ -659,6 +705,109 @@ static void proto_selftest(void) {
     }
 }
 
+#if APP_LORA_SHADOW && APP_LORA_SHADOW_SELFTEST
+/**
+ * M8-1.5 S1B 在线 malformed 帧用例（仅测试构建 -DAPP_LORA_SHADOW_SELFTEST=1）。
+ * 通过真实路径 feed_bytes(+NNMI 文本) → process_line → C lp_parse → lora_shadow_offer
+ * 各注入一次，用于覆盖 ok_ok / rej_rej 与 why_* 归因桶。仅在 lora_task 启动后
+ * 主循环前调用（lora_task 独占行缓冲与 C 快照）。
+ */
+static void lora_rx_selftest_inject(void) {
+    uint8_t fr[LP_MAX_FRAME + 1u];
+    const uint8_t payload[4] = {0x11u, 0x22u, 0x33u, 0x44u};
+    char line[LP_MAX_HEX + 32];
+    char hex[LP_MAX_HEX];
+    bool dummy_ack = false;
+    int injected = 0;
+
+    reset_line();
+
+#define INJECT_LINE(raw_ptr, raw_n)                                            \
+    do {                                                                      \
+        const uint16_t _n = (uint16_t)(raw_n);                                \
+        (void)lp_to_hex((raw_ptr), _n, hex, sizeof(hex));                     \
+        const int _l = snprintf(line, sizeof(line), "+NNMI:2,%u,%s,-50\r\n",  \
+                                (unsigned)_n, hex);                           \
+        if (_l > 0 && _l < (int)sizeof(line)) {                               \
+            feed_bytes((const uint8_t *)line, _l, 0xFFFFu, &dummy_ack);       \
+            injected++;                                                       \
+        }                                                                     \
+    } while (0)
+
+    /* 1) 合法 BEAT（type=3，不触发回 ACK 的发送分支）→ 两侧接受 → ok_ok */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0101u, payload, 4u);
+        if (n != 0u) INJECT_LINE(fr, n);
+    }
+
+    /* 2) 合法 CRC 但未知类型 type=0x0F：C 与 Blood 的 lp_parse 都不校验 type
+     *    → 两侧接受 → ok_ok + type_unknown++ */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), 0x0Fu, 2u, 1u,
+                                    0x0102u, payload, 4u);
+        if (n != 0u) INJECT_LINE(fr, n);
+    }
+
+    /* 3) CRC 错（翻末字节）→ rej_rej, why_crc */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0103u, payload, 4u);
+        if (n != 0u) {
+            fr[n - 1u] ^= 0xFFu;
+            INJECT_LINE(fr, n);
+        }
+    }
+
+    /* 4) SOF 错 → rej_rej, why_sof */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0104u, payload, 4u);
+        if (n != 0u) {
+            fr[0] = 0x5Au;
+            INJECT_LINE(fr, n);
+        }
+    }
+
+    /* 5) 版本错（ver=2，重算 CRC 保证仅版本不合法）→ rej_rej, why_ver */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0105u, payload, 4u);
+        if (n != 0u) {
+            fr[1] = (uint8_t)((2u << 4) | (fr[1] & 0x0Fu));
+            const uint16_t crc = lp_crc16(fr, (uint16_t)(n - 2u));
+            fr[n - 2u] = (uint8_t)(crc & 0xFFu);
+            fr[n - 1u] = (uint8_t)((crc >> 8) & 0xFFu);
+            INJECT_LINE(fr, n);
+        }
+    }
+
+    /* 6) 帧长与 LEN 字段不符（合法帧尾部多 1 字节）→ rej_rej, why_lf */
+    {
+        const uint16_t n = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                    0x0106u, payload, 4u);
+        if (n != 0u && (uint32_t)n + 1u <= (uint32_t)LP_MAX_FRAME) {
+            fr[n] = 0x00u;
+            INJECT_LINE(fr, (uint16_t)(n + 1u));
+        }
+    }
+
+    /* 7) 长度过短（5 B < LP_MIN_FRAME=9）→ rej_rej, why_len */
+    {
+        const uint8_t shortf[5] = {0xA5u, 0x13u, 0x02u, 0x01u, 0x55u};
+        INJECT_LINE(shortf, 5u);
+    }
+
+#undef INJECT_LINE
+
+    reset_line();
+    ESP_LOGI(TAG,
+             "S1B selftest: 注入 %d 条帧（合法/未知类型/CRC/SOF/版本/长度/帧长失配），"
+             "经真实 +NNMI→process_line→C+影子路径",
+             injected);
+}
+#endif /* APP_LORA_SHADOW && APP_LORA_SHADOW_SELFTEST */
+
 /**
  * 发起方 A：每轮 10 帧 REQ，逐帧等 SEQ 匹配的 ACK；超时按 LORA_MAX_TRIES
  * 重传，一轮完成即重开，无限循环。
@@ -680,6 +829,11 @@ static void lora_task(void *arg) {
     if (at_ok) {
         lora_setup_addr();
     }
+
+#if APP_LORA_SHADOW && APP_LORA_SHADOW_SELFTEST
+    /* S1B 测试构建：经真实 +NNMI 文本/process_line 路径注入一次 malformed 帧集 */
+    lora_rx_selftest_inject();
+#endif
 
     for (;;) {
         lora_snapshot_t snap;
@@ -882,6 +1036,15 @@ void lora_probe_get_snapshot(lora_snapshot_t *out) {
     portEXIT_CRITICAL(&s_mux);
 }
 
+void lora_probe_get_c_stats(lora_c_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&s_c_mux);
+    *out = s_c_stats;
+    portEXIT_CRITICAL(&s_c_mux);
+}
+
 #else /* !APP_LORA_TEST —— 默认构建：不占 UART1、不建任务、不建屏 */
 
 void lora_probe_start(void) {}
@@ -890,6 +1053,12 @@ void lora_probe_get_snapshot(lora_snapshot_t *out) {
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
         out->last_reply_ms = 0xFFFFFFFFu;
+    }
+}
+
+void lora_probe_get_c_stats(lora_c_stats_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
     }
 }
 

@@ -100,6 +100,21 @@ void lora_probe_start(void);
 /** 取快照（线程安全）；APP_LORA_TEST=0 时输出全零且 uart_ready=false。 */
 void lora_probe_get_snapshot(lora_snapshot_t *out);
 
+/* ── M8-1.5 S1B：C 路径干扰观测（OFF/ON 基线同口径）──────────────────────
+ * 仅在 lora_task 上下文写入，读取走独立短临界区快照（不混入 s_mux）。
+ * 定义见 docs/blood-shadow-bypass.md §7「C 干扰指标」。 */
+typedef struct {
+    uint32_t pl_calls;         /* process_line() 调用次数（含 parse 失败行） */
+    uint64_t pl_sum_us;        /* process_line() 累计耗时（µs） */
+    uint32_t pl_max_us;        /* process_line() 最大耗时（µs） */
+    uint32_t uart_reads;       /* lora_task 内 uart 读取服务点次数 */
+    uint32_t uart_gap_max_us;  /* 相邻服务点最大间隔（µs，含设计内 300/500ms 间隔） */
+    uint32_t uart_buf_max;     /* uart_get_buffered_data_len() 峰值（字节） */
+} lora_c_stats_t;
+
+/** 取 C 干扰观测快照（短临界区拷贝）；APP_LORA_TEST=0 时输出全零。 */
+void lora_probe_get_c_stats(lora_c_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

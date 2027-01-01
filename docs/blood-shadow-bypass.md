@@ -252,6 +252,84 @@ ON 才注册真实桥接 + `WHOLE_ARCHIVE` + Executor 调度宏；独立测试�
   - ON ELF（app_init 记录）`73642479f…`（完整文件哈希未另存，属测试固件非交付）。
 - 切回 OFF（`APP_LORA_SHADOW=0 APP_LORA_TEST=1`）编译通过，ELF 无 `blood*`/`lora_shadow*`
   符号（nm 计数 0），已重烧 OFF 固件 `b1dd5550…` 并 15 s 复核 IMU 20Hz/引导完成正常。
-- 遗留到 S1B：C 拒绝帧在线覆盖（当前真实链路只有合法 ACK 帧，需构造 malformed 帧）、
-  `process_line()` 耗时与 UART 最长服务间隔/缓冲峰值埋点、qmax 语义完善（当前消费者侧
-  采样）、`DIAG_LORA_SH` 字段补齐 `pl_max/uart_gap/uart_buf` 等 C 干扰指标。
+- 遗留到 S1B（已完成，见下节）：C 拒绝帧在线覆盖、`process_line()` 耗时与 UART 最长服务间隔/
+  缓冲峰值埋点、qmax 语义完善、`DIAG_LORA_SH` 字段补齐 C 干扰指标。
+
+---
+
+## 11. S1B 落地记录（2027-01-01）
+
+### 代码改动
+
+- **`main/lora_shadow.c/.h`**（二级拒绝原因 + qmax + 栈水位）：
+  - `shadow_reject_reason()`：只读 raw，按 C `lp_parse` 检查顺序给首个失败原因
+    （2=长度范围非 9..73 / 1=SOF / 3=版本 / 4=LEN 字段>64 或帧长与 LEN 不符 /
+    5=CRC16 不符（用 C `lp_crc16` 独立计算））；仅对落入 `ok_rej/rej_ok/rej_rej`
+    的帧统计 `why_sof/why_len/why_ver/why_lf/why_crc/why_none`。
+  - `type_unknown`：type 不在 {1,2,3} 的帧数观测桶。C 与 Blood `lp_parse` **都不校验
+    type**，合法 CRC 的未知类型帧两侧均接受 → 归 `ok_ok`，不构成拒绝原因。
+  - `qmax` 改消费者取出后 `uxQueueMessagesWaiting(s_q)+1`（本次取出项计在内），
+    生产者侧不增加临界区开销；稳态单帧 `qmax=1`，注入突发 `qmax=6`。
+  - `task_stack_hwm_bytes` 在 `get_stats()` 读取时查询填充（快照拷贝仍走短临界区）。
+- **`main/lora_probe.c/.h`**（C 干扰埋点，OFF/ON 同口径，独立 `s_c_mux`）：
+  - `lora_probe_get_c_stats()` 输出 `lora_c_stats_t`：`pl_calls/pl_sum_us/pl_max_us`
+    （`process_line` 包装计时，含影子 offer 入队开销）、`uart_reads/uart_gap_max_us/
+    uart_buf_max`。
+  - `lora_uart_read()` 统一 `lora_task` 内 `drain_for_ack` / `lora_at_cmd` 的读服务点，
+    记录相邻服务点最大间隔与 `uart_get_buffered_data_len()` 峰值（loopback 自检不经过）。
+  - `APP_LORA_SHADOW_SELFTEST=1`（仅测试构建）时 `lora_rx_selftest_inject()` 在
+    `lora_task` 启动后（AT 初始化后、主循环前）经真实路径
+    `+NNMI:2,<len>,<HEX>,-50\r\n` → `feed_bytes` → `process_line` → C `lp_parse` +
+    影子 `offer` 注入 7 帧：合法 BEAT、合法 CRC 未知类型 0x0F、CRC 错、SOF 错、
+    版本 2（重算 CRC）、帧长与 LEN 不符（尾部多 1 字节）、5 B 过短帧。
+- **`main/CMakeLists.txt`**：新增 CACHE `APP_LORA_SHADOW_SELFTEST`（默认 `0`，交付必须 0）
+  并加入编译宏。
+- **`main/diag.c`**：新增 1 Hz `DIAG_LORA_C`（`APP_LORA_TEST=1` 时始终输出，用于 OFF/ON
+  同口径对比）；`DIAG_LORA_SH` 增加 why_*/unk_type/sh_hwm，并另起一行输出 Executor 快照
+  （`ex_n/ex_done/ex_fail/ex_traps/ex_hwm/ex_*_avg/inflight_max/qpend_max`；
+  `ex_n = processed + 2`，含初始化 smoke test 的 2 次调用）。
+
+### 板测（COM3，真实 TP1110-MK20 链路）
+
+| 构建 | ELF SHA256 | 关键观测 |
+|---|---|---|
+| OFF 基线 A（45s） | `87c52760…` | `pl_avg=30-31µs pl_max=131µs uart_gap_max=883ms uart_buf_max=33` |
+| OFF 基线 B（60s） | `87c52760…`（同哈希，确定性构建） | `pl_avg=29-33µs pl_max=107→949µs`（尾部单次尖峰）`uart_gap_max=880ms uart_buf_max=33` |
+| ON + selftest（50s） | `34bd83d8…` | 见下 |
+| ON 稳态无注入（60s） | `165a7c4a…` | `prod=102 proc=102 drop=0 qmax=1 ok_ok=102`，全部拒绝桶 0；`pl_avg=40µs pl_max=161µs uart_gap_max=920ms uart_buf_max=33` |
+
+**ON + selftest 注入后统计**（50s）：
+
+```
+prod=83 proc=83 drop=0 dis=0 qmax=6 | ok_ok=78 rej_rej=5 ok_rej=0 rej_ok=0
+fdiff=0 trap=0 execfail=0 | why_sof=1 why_len=1 why_ver=1 why_lf=1 why_crc=1
+why_none=0 unk_type=1 sh_hwm=3032
+ex_n=85 ex_done=85 ex_fail=0 ex_traps=0 ex_hwm=11484 | ex_wait_avg=16
+ex_exec_avg=59 ex_e2e_avg=1134 ex_notify_avg=484 | ex_inflight_max=1 ex_qpend_max=0
+```
+
+- 7 条注入帧（2 条合法：合法 BEAT + 未知类型 0x0F；5 条拒绝：CRC/SOF/版本/帧长失配/过短）
+  全部按预期分桶；`why_*` 各 1 且 `why_none=0`；`fdiff=0 trap=0 execfail=0`；
+  `unk_type=1` 说明合法 CRC 未知类型两侧都接受（归 ok_ok）。
+- C 链路真实流量不受影响：ROUND 5–7 `TX=50 ACK=50 RETRY=0 FAIL=0 CRC_ERR=5 DUP=0
+  THIS=10/10`（`CRC_ERR=5` 即注入的 5 条拒绝帧，selftest 构建预期）；IMU 20Hz、
+  `ovf=0 err=0`、无 panic/重启。
+- 四类组合中本轮 `ok_rej`/`rej_ok` 为 0：C 与 Blood `lp_parse` 校验条件一致，未构造出
+  分歧样本（结构已具备，等长跑继续观察）。
+
+### 干扰对比与边界
+
+- `process_line` 平均耗时：OFF 29-33µs → ON 40-41µs（**+7~11µs**，即 offer 的栈清零/拷贝
+  + `xQueueSend` 固有开销）；`uart_gap_max`/`uart_buf_max`（≈0.88s vs 0.92s / 33B）无恶化。
+- `pl_max` 单次极值被系统调度抖动主导：OFF 复测自身出现 949µs 尖峰，ON 观测 161µs
+  （稳态）与 262µs（selftest）。按 §8 字面阈值 `max(baseline×1.1, baseline+5µs)` 在 60s
+  窗口下**基线自身即不稳定**，故暂不据此判定违规；列为 S2B 长跑时按均值/分位与同窗口归因
+  复评。
+- 最终恢复默认 OFF 构建（`APP_LORA_SHADOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW_SELFTEST=0`，
+  ELF `87c52760…`，`nm` 中 blood/lora_shadow 符号 0）并烧录，板子保持 OFF 基线运行。
+
+### 遗留到 S2A
+
+- 调度 A/B：先记录 `lora_task` 实际核心（当前 `xTaskCreate` 未固定核，需 `xTaskGetCoreID`），
+  再跑 core/优先级候选矩阵；S2B 按 §9 做 30min/2h 长跑与四类桶覆盖。
+- `pl_max` 阈值口径复评（单次 max 易被 OS 抖动支配）。
