@@ -134,7 +134,11 @@ extern "C" {
 
 /* ---------------- CTRL3_C : 基本控制 ---------------- */
 #define LSM6DS3_CTRL3_SW_RESET     0x01u
-#define LSM6DS3_CTRL3_BOOT         0x80u   /* 重载 NVM 修剪参数（不改控制寄存器；与 SW_RESET 必须串行执行，ST AN5130） */
+#define LSM6DS3_CTRL3_BOOT         0x80u   /* 请求重载 NVM 修剪参数（原版 LSM6DS3 AN4650：完成状态看 STATUS_REG.EV_BOOT；与 SW_RESET 必须串行） */
+
+/* ---------------- CTRL6_C (0x15) / STATUS_REG (0x1E) ---------------- */
+#define LSM6DS3_CTRL6_XL_HM_MODE   0x08u   /* bit3=1 禁用加速度高性能模式；0=高性能模式（原版 LSM6DS3） */
+#define LSM6DS3_STATUS_EV_BOOT     0x08u   /* STATUS_REG bit3：BOOT 正在执行（1=运行中，0=未运行/完成，AN4650） */
 
 /* ---------------- CTRL10_C : 嵌入式功能总开关 ---------------- */
 #define LSM6DS3_CTRL10_SIGN_MOTION_EN  0x01u

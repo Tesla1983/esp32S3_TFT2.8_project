@@ -574,14 +574,15 @@ void lsm6ds3_config_defaults(lsm6ds3_config_t *cfg) {
 }
 
 esp_err_t lsm6ds3_build_ctrl12(const lsm6ds3_config_t *cfg,
-                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g) {
+                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g,
+                               float *accel_mg_per_lsb, float *gyro_mdps_per_lsb) {
   if (cfg == NULL || ctrl1_xl == NULL || ctrl2_g == NULL) {
     return ESP_ERR_INVALID_ARG;
   }
   uint8_t accel_odr = 0u, accel_fs = 0u, accel_bw = 0u;
   uint8_t gyro_odr = 0u, gyro_fs = 0u;
-  float accel_mg = 0.0f;
-  float gyro_mdps = 0.0f;
+  float accel_mg = 0.061f;
+  float gyro_mdps = 8.75f;
   esp_err_t ret;
   if (cfg->accel_enabled) {
     ret = map_accel_odr(cfg->accel_odr_hz, &accel_odr);
@@ -603,6 +604,8 @@ esp_err_t lsm6ds3_build_ctrl12(const lsm6ds3_config_t *cfg,
   } else {
     *ctrl2_g = 0u;
   }
+  if (accel_mg_per_lsb != NULL) *accel_mg_per_lsb = accel_mg;
+  if (gyro_mdps_per_lsb != NULL) *gyro_mdps_per_lsb = gyro_mdps;
   return ESP_OK;
 }
 
@@ -612,32 +615,12 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
     return ESP_ERR_INVALID_ARG;
   }
 
-  uint8_t accel_odr = 0u, accel_fs = 0u, accel_bw = 0u;
-  uint8_t gyro_odr = 0u, gyro_fs = 0u;
-  float accel_mg = 0.0f;
-  float gyro_mdps = 0.0f;
-
-  esp_err_t ret;
-
-  if (cfg->accel_enabled) {
-    ret = map_accel_odr(cfg->accel_odr_hz, &accel_odr);
-    if (ret != ESP_OK)
-      return ret;
-    ret = map_accel_fs(cfg->accel_range_g, &accel_fs, &accel_mg);
-    if (ret != ESP_OK)
-      return ret;
-    ret = map_accel_bw(cfg->accel_bw_hz, &accel_bw);
-    if (ret != ESP_OK)
-      return ret;
-  }
-  if (cfg->gyro_enabled) {
-    ret = map_gyro_odr(cfg->gyro_odr_hz, &gyro_odr);
-    if (ret != ESP_OK)
-      return ret;
-    ret = map_gyro_fs(cfg->gyro_range_dps, &gyro_fs, &gyro_mdps);
-    if (ret != ESP_OK)
-      return ret;
-  }
+  /* 单一来源（M8-1.2.2）：写入编码与 FIFO 读回期望值都由 build_ctrl12 产生 */
+  uint8_t ctrl1_xl = 0u, ctrl2_g = 0u;
+  float accel_mg = 0.061f, gyro_mdps = 8.75f;
+  esp_err_t ret = lsm6ds3_build_ctrl12(cfg, &ctrl1_xl, &ctrl2_g,
+                                       &accel_mg, &gyro_mdps);
+  if (ret != ESP_OK) return ret;
 
   /* WHO_AM_I 校验 */
   uint8_t who = 0u;
@@ -659,10 +642,8 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
   if (ret != ESP_OK)
     return ret;
 
-  /* 加速度：禁用则写 0（断电）；否则 ODR + 量程 + 带宽 BW_XL[1:0] */
-  ret = lsm6ds3_write_reg(
-      dev, LSM6DS3_REG_CTRL1_XL,
-      cfg->accel_enabled ? (uint8_t)(accel_odr | accel_fs | accel_bw) : 0u);
+  /* 加速度：编码来自 build_ctrl12（禁用时为 0 = 断电） */
+  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL1_XL, ctrl1_xl);
   if (ret != ESP_OK)
     return ret;
 
@@ -674,10 +655,8 @@ esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
   if (ret != ESP_OK)
     return ret;
 
-  /* 陀螺仪：禁用则写 0（断电） */
-  ret =
-      lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL2_G,
-                        cfg->gyro_enabled ? (uint8_t)(gyro_odr | gyro_fs) : 0u);
+  /* 陀螺仪：编码来自 build_ctrl12（禁用时为 0 = 断电） */
+  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL2_G, ctrl2_g);
   if (ret != ESP_OK)
     return ret;
 

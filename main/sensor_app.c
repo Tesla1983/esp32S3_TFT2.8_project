@@ -290,10 +290,14 @@ static esp_err_t lsm6ds3_init_and_check(void) {
      （实测 configure 仍会因同一原因报 ESP_ERR_NOT_FOUND，整机退化成“无 IMU”）。
      最多 3 次、每次隔 50ms，可把偶发失败压掉。 */
   uint8_t who = 0;
+  uint8_t who_seq[LSM6DS3_WHO_RETRY];
+  int who_ret_seq[LSM6DS3_WHO_RETRY];
   esp_err_t who_ret = ESP_FAIL;
   esp_err_t cfg_ret = ESP_FAIL;
   for (int attempt = 0; attempt < LSM6DS3_WHO_RETRY; attempt++) {
     who_ret = lsm6ds3_read_who_am_i(s_lsm6ds3, &who);
+    who_seq[attempt] = who;
+    who_ret_seq[attempt] = (int)who_ret;
     if (who_ret == ESP_OK && who == LSM6DS3_WHO_AM_I_VALUE) {
       cfg_ret = lsm6ds3_configure(s_lsm6ds3);
       if (cfg_ret == ESP_OK) {
@@ -312,6 +316,11 @@ static esp_err_t lsm6ds3_init_and_check(void) {
       who_ret, who, who_m0, who_m3, cfg_ret);
 
   if (who_ret != ESP_OK || who != LSM6DS3_WHO_AM_I_VALUE) {
+    ESP_LOGE(TAG,
+             "WHO 诊断序列(stage=sensor_app_init): WHO=[0x%02X,0x%02X,0x%02X] "
+             "ret=[%d,%d,%d] cfg=%d",
+             (unsigned)who_seq[0], (unsigned)who_seq[1], (unsigned)who_seq[2],
+             who_ret_seq[0], who_ret_seq[1], who_ret_seq[2], cfg_ret);
     ESP_LOGE(TAG, "LSM6DS3 未找到！接线: CS=%d SCK=%d MOSI=%d MISO/SAO=%d",
              (int)PIN_LSM6DS3_CS, (int)PIN_SCK, (int)PIN_MOSI, (int)PIN_MISO);
     ESP_LOGE(TAG,

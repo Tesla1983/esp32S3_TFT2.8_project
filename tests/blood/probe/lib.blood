@@ -397,15 +397,20 @@ pub fn trap_via_cb(fp: u64) -> u32 {
 
 // ── M7.1.2：正式 CRC 实现 = 16 项半字节查表（板测 1200 帧差分与逐位版全等，
 //    64B 11µs vs 15µs 快 27%；M7.1.4 ABBA 基准确认）。逐位版保留作参照。
+// 顶层只读常量表（M7.1.4：反汇编证实函数内 let 数组会每次调用在栈上
+// 生成 16×l32r+s16i 初始化；顶层 const 表让 32B 进入只读数据区）
+const LPROTO_CRC_TBL4: [u16; 16] = [
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
+    0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF
+]
+
 // 多项式 0x1021 / 初值 0xFFFF / 输出与 C lora_proto 逐字节同构。
 fn lproto_crc16(data: [u8]) -> u16 {
-    let tbl: [u16] = [0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
-                      0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF]
     let crc: u16 = 0xFFFF
     for i in 0..data.len() {
         let b: u16 = data[i].to_u16()
-        crc = (crc << 4) ^ tbl[((crc >> 12) ^ (b >> 4)) & 0x000F]
-        crc = (crc << 4) ^ tbl[((crc >> 12) ^ (b & 0x000F)) & 0x000F]
+        crc = (crc << 4) ^ LPROTO_CRC_TBL4[((crc >> 12) ^ (b >> 4)) & 0x000F]
+        crc = (crc << 4) ^ LPROTO_CRC_TBL4[((crc >> 12) ^ (b & 0x000F)) & 0x000F]
     }
     crc
 }
@@ -440,17 +445,9 @@ fn lproto_crc16_br(data: [u8]) -> u16 {
     crc
 }
 
-// 16 项半字节查表版：每字节 2 次查表替 8 次位循环；表 32B 常量。
+// 查表导出与正式实现共享同一核心（M7.1.4 减少重复代码）
 fn lproto_crc16_tbl4(data: [u8]) -> u16 {
-    let tbl: [u16] = [0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
-                      0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF]
-    let crc: u16 = 0xFFFF
-    for i in 0..data.len() {
-        let b: u16 = data[i].to_u16()
-        crc = (crc << 4) ^ tbl[((crc >> 12) ^ (b >> 4)) & 0x000F]
-        crc = (crc << 4) ^ tbl[((crc >> 12) ^ (b & 0x000F)) & 0x000F]
-    }
-    crc
+    lproto_crc16(data)
 }
 
 @export("blood_lp_crc16_bit")

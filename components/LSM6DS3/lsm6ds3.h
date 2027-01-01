@@ -209,11 +209,13 @@ esp_err_t lsm6ds3_configure_custom(
 /**
  * @brief 按 config 计算 CTRL1_XL / CTRL2_G 的期望编码（不写寄存器）。
  *
- * 与 lsm6ds3_configure_custom() 的写值逐位同构（M8-1.2.1 供 FIFO 启动
- * 读回校验计算期望值用）：加速计禁用 = 0x00，陀螺仪禁用 = 0x00。
+ * 与写入路径共用同一实现（M8-1.2.2 单一来源）：lsm6ds3_configure_custom()
+ * 也调用本函数取编码，杜绝「写入编码」与「读回期望」两份映射漂移。
+ * accel_mg_per_lsb / gyro_mdps_per_lsb 可为 NULL（不需要灵敏度时）。
  */
 esp_err_t lsm6ds3_build_ctrl12(const lsm6ds3_config_t *cfg,
-                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g);
+                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g,
+                               float *accel_mg_per_lsb, float *gyro_mdps_per_lsb);
 
 /* ============================ 批量读取 ============================ */
 

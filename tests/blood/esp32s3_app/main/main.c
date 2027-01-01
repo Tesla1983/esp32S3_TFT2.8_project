@@ -1765,91 +1765,131 @@ static void test_lproto_perf71(void)
     }
     ck(diff_ok, "m71_crc_variants_diff", diff_ok, 0);
 
-    /* 变体 64B 同口径计时（各 20000 次，独立测量，作相对参考） */
+    /* 变体交错计时（M7.1.4.3）：6 轮，每轮各实现等次数执行，输出 ns/op 中位数。 */
     for (int i = 0; i < 64; i++) data[i] = (uint8_t)(i * 3 + 1);
     const int N = 20000;
-    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, sc = 0;
-    int64_t t = esp_timer_get_time();
-    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s0 += blood_lp_crc16(data, 64); }
-    int64_t p0 = esp_timer_get_time() - t;
-    t = esp_timer_get_time();
-    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s1 += blood_lp_crc16_bit(data, 64); }
-    int64_t p1 = esp_timer_get_time() - t;
-    t = esp_timer_get_time();
-    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s2 += blood_lp_crc16_tbl4(data, 64); }
-    int64_t p2 = esp_timer_get_time() - t;
-    t = esp_timer_get_time();
-    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s3 += blood_lp_crc16_br(data, 64); }
-    int64_t p3 = esp_timer_get_time() - t;
-    t = esp_timer_get_time();
-    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; sc += lp_crc16(data, 64); }
-    int64_t pc = esp_timer_get_time() - t;
-    printf("PERF71 crc64 x%d: C=%lld us Blood_active(tbl4)=%lld us Blood_bitref=%lld us Blood_tbl4dup=%lld us Blood_br(rejected)=%lld us (sink %u/%u/%u/%u/%u)\n",
-           N, (long long)(pc / N), (long long)(p0 / N), (long long)(p1 / N),
-           (long long)(p2 / N), (long long)(p3 / N),
-           (unsigned)sc, (unsigned)s0, (unsigned)s1, (unsigned)s2, (unsigned)s3);
-    ck(s0 == s1 && s1 == s2 && s2 == s3 && s3 == sc, "m71_variant_sinks_equal",
-       (int)(s0 == s1 && s1 == s2 && s2 == s3 && s3 == sc), 0);
-
-    /* ABBA 交错基准：8/16/32/64B，6 轮，取中位数 */
-    static const uint16_t lens[4] = {8, 16, 32, 64};
     const int ROUNDS = 6;
+    uint32_t v_c[ROUNDS], v_act[ROUNDS], v_bit[ROUNDS], v_br[ROUNDS], v_tbl[ROUNDS];
+    uint32_t sc = 0, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (int r = 0; r < ROUNDS; r++) {
+        int64_t t0, t1;
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; sc += lp_crc16(data, 64); }
+        t1 = esp_timer_get_time(); v_c[r]   = (uint32_t)((t1 - t0) * 1000 / N);
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s0 += blood_lp_crc16(data, 64); }
+        t1 = esp_timer_get_time(); v_act[r] = (uint32_t)((t1 - t0) * 1000 / N);
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s1 += blood_lp_crc16_bit(data, 64); }
+        t1 = esp_timer_get_time(); v_bit[r] = (uint32_t)((t1 - t0) * 1000 / N);
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s2 += blood_lp_crc16_br(data, 64); }
+        t1 = esp_timer_get_time(); v_br[r]  = (uint32_t)((t1 - t0) * 1000 / N);
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s3 += blood_lp_crc16_tbl4(data, 64); }
+        t1 = esp_timer_get_time(); v_tbl[r] = (uint32_t)((t1 - t0) * 1000 / N);
+    }
+    printf("PERF71 variant64 ns/op (median x%d): C=%u active(tbl4)=%u bitref=%u br(rejected)=%u tbl4dup=%u\n",
+           ROUNDS, (unsigned)median32(v_c, ROUNDS), (unsigned)median32(v_act, ROUNDS),
+           (unsigned)median32(v_bit, ROUNDS), (unsigned)median32(v_br, ROUNDS),
+           (unsigned)median32(v_tbl, ROUNDS));
+    ck(sc == s0 && s0 == s1 && s1 == s2 && s2 == s3, "m71_variant_sinks_equal",
+       (int)(sc == s0 && s0 == s1 && s1 == s2 && s2 == s3), 0);
+
+    /* ABBA 严格五时间点：t0=C1起 t1=C1止/B1起 t2=B1止/B2起 t3=B2止/C2起 t4=C2止
+     * C_avg = ((t1-t0)+(t4-t3))*1000/(2N) ns/op
+     * B_avg = ((t2-t1)+(t3-t2))*1000/(2N) ns/op
+     * （M7.1.4.1 修正：旧代码漏了 t4，把 Blood2 误算进 C 侧！） */
+    static const uint16_t lens[4] = {8, 16, 32, 64};
     for (int li = 0; li < 4; li++) {
         uint16_t len = lens[li];
         uint32_t mc[ROUNDS], mb[ROUNDS];
         uint32_t kc = 0, kb = 0;
         for (int r = 0; r < ROUNDS; r++) {
-            int64_t ta, tb, tc_, td;
-            /* ABBA：C(-O2 lp_crc16) → Blood → Blood → C，消除缓存序与漂移 */
-            ta = esp_timer_get_time();
+            int64_t t0, t1, t2, t3, t4;
+            t0 = esp_timer_get_time();
             for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kc += lp_crc16(data, len); }
-            tb = esp_timer_get_time();
+            t1 = esp_timer_get_time();
             for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kb += blood_lp_crc16(data, len); }
-            tc_ = esp_timer_get_time();
+            t2 = esp_timer_get_time();
             for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kb += blood_lp_crc16(data, len); }
-            td = esp_timer_get_time();
+            t3 = esp_timer_get_time();
             for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kc += lp_crc16(data, len); }
-            mc[r] = (uint32_t)(((tb - ta) + (td - tc_)) / 2 / N);
-            mb[r] = (uint32_t)((tc_ - tb) / N);
+            t4 = esp_timer_get_time();
+            mc[r] = (uint32_t)(((t1 - t0) + (t4 - t3)) * 1000 / (2 * N));
+            mb[r] = (uint32_t)(((t2 - t1) + (t3 - t2)) * 1000 / (2 * N));
         }
-        printf("PERF71 ABBA crc%u: C_med=%u us Blood_med=%u us\n",
+        printf("PERF71 ABBA crc%u ns/op: C_med=%u Blood_med=%u\n",
                (unsigned)len, (unsigned)median32(mc, ROUNDS), (unsigned)median32(mb, ROUNDS));
         ck(kc == kb, "m71_abba_sink_equal", (int)(kc == kb), (int)kc);
     }
 
-    /* build/parse ABBA（64B）+ parse 字段校验 */
+    /* build64 ABBA（五时间点，ns/op） */
     uint8_t frame[80];
     lp_frame_t pf;
+    const int NB = 5000;
     uint32_t kbc = 0, kbb = 0;
     uint32_t bpc[ROUNDS], bpb[ROUNDS];
     for (int r = 0; r < ROUNDS; r++) {
-        int64_t ta, tb, tc_, td;
-        ta = esp_timer_get_time();
-        for (int i = 0; i < 5000; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
-        tb = esp_timer_get_time();
-        for (int i = 0; i < 5000; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
-        tc_ = esp_timer_get_time();
-        for (int i = 0; i < 5000; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
-        td = esp_timer_get_time();
-        for (int i = 0; i < 5000; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
-        bpc[r] = (uint32_t)(((tb - ta) + (td - tc_)) / 2 / 5000);
-        bpb[r] = (uint32_t)((tc_ - tb) / 5000);
+        int64_t t0, t1, t2, t3, t4;
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
+        t1 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
+        t2 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
+        t3 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
+        t4 = esp_timer_get_time();
+        bpc[r] = (uint32_t)(((t1 - t0) + (t4 - t3)) * 1000 / (2 * NB));
+        bpb[r] = (uint32_t)(((t2 - t1) + (t3 - t2)) * 1000 / (2 * NB));
     }
-    printf("PERF71 ABBA build64: C_med=%u us Blood_med=%u us\n",
+    printf("PERF71 ABBA build64 ns/op: C_med=%u Blood_med=%u\n",
            (unsigned)median32(bpc, ROUNDS), (unsigned)median32(bpb, ROUNDS));
     ck(kbc == kbb, "m71_build_sink_equal", (int)(kbc == kbb), (int)kbc);
 
-    /* parse 校验：字段必须与 build 输入一致 */
+    /* parse64 ABBA（M7.1.4.2）：两侧都在计时循环内校验返回值+字段，绑定正确性 */
     (void)lp_build(frame, sizeof(frame), 1, 2, 3, 0x1234, data, 64);
-    uint8_t v = 0, ty = 0, sr = 0, ds = 0;
-    uint16_t sq = 0;
-    if (blood_lp_parse(frame, 73u, &v, &ty, &sr, &ds, &sq, data, sizeof(data)) == 1u &&
-        v == 1 && ty == 1 && sr == 2 && ds == 3 && sq == 0x1234) {
-        parse_ok = 1;
-    } else {
-        parse_ok = 0;
+    uint32_t kpc = 0, kpb = 0, p_ok = 1;
+    uint32_t ppc[ROUNDS], ppb[ROUNDS];
+    for (int r = 0; r < ROUNDS; r++) {
+        int64_t t0, t1, t2, t3, t4;
+        t0 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) {
+            if (!lp_parse(frame, 73u, &pf) || pf.ver != 1 || pf.type != 1 ||
+                pf.src != 2 || pf.dst != 3 || pf.seq != 0x1234 || pf.len != 64) p_ok = 0;
+            kpc += pf.seq + pf.data[0];
+        }
+        t1 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) {
+            uint8_t v = 0, ty = 0, sr = 0, ds = 0;
+            uint16_t sq = 0;
+            uint32_t n = blood_lp_parse(frame, 73u, &v, &ty, &sr, &ds, &sq, data, sizeof(data));
+            if (n != 1u || v != 1 || ty != 1 || sr != 2 || ds != 3 || sq != 0x1234) p_ok = 0;
+            kpb += sq + data[0];
+        }
+        t2 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) {
+            uint8_t v = 0, ty = 0, sr = 0, ds = 0;
+            uint16_t sq = 0;
+            uint32_t n = blood_lp_parse(frame, 73u, &v, &ty, &sr, &ds, &sq, data, sizeof(data));
+            if (n != 1u || v != 1 || ty != 1 || sr != 2 || ds != 3 || sq != 0x1234) p_ok = 0;
+            kpb += sq + data[0];
+        }
+        t3 = esp_timer_get_time();
+        for (int i = 0; i < NB; i++) {
+            if (!lp_parse(frame, 73u, &pf) || pf.ver != 1 || pf.type != 1 ||
+                pf.src != 2 || pf.dst != 3 || pf.seq != 0x1234 || pf.len != 64) p_ok = 0;
+            kpc += pf.seq + pf.data[0];
+        }
+        t4 = esp_timer_get_time();
+        ppc[r] = (uint32_t)(((t1 - t0) + (t4 - t3)) * 1000 / (2 * NB));
+        ppb[r] = (uint32_t)(((t2 - t1) + (t3 - t2)) * 1000 / (2 * NB));
     }
-    ck(parse_ok, "m71_parse_fields_ok", parse_ok, 0);
+    printf("PERF71 ABBA parse64 ns/op: C_med=%u Blood_med=%u\n",
+           (unsigned)median32(ppc, ROUNDS), (unsigned)median32(ppb, ROUNDS));
+    ck(p_ok && kpc == kpb, "m71_parse_abba_ok", (int)(p_ok && kpc == kpb), (int)kpc);
+    (void)parse_ok;
 }
 
 /* M7 公平性能对比：C 参照 lora_proto.c 在本测试工程内以 -O2 编译（见 CMakeLists），
