@@ -563,7 +563,7 @@ void diag_periodic(void) {
              "prod=%lu proc=%lu drop=%lu dis=%lu qmax=%lu | ok_ok=%lu rej_rej=%lu "
              "ok_rej=%lu rej_ok=%lu fdiff=%lu trap=%lu execfail=%lu | "
              "why_sof=%lu why_len=%lu why_ver=%lu why_lf=%lu why_crc=%lu why_none=%lu "
-             "unk_type=%lu sh_hwm=%lu",
+             "unk_type=%lu sh_hwm=%lu | fused=%lu fskip=%lu hb=%lu pdelta=%lu difflog=%lu",
              (unsigned long)sh.produced, (unsigned long)sh.processed,
              (unsigned long)sh.dropped, (unsigned long)sh.disabled,
              (unsigned long)sh.qmax, (unsigned long)sh.ok_ok,
@@ -574,7 +574,10 @@ void diag_periodic(void) {
              (unsigned long)sh.why_ver, (unsigned long)sh.why_lf,
              (unsigned long)sh.why_crc, (unsigned long)sh.why_none,
              (unsigned long)sh.type_unknown,
-             (unsigned long)sh.task_stack_hwm_bytes);
+             (unsigned long)sh.task_stack_hwm_bytes,
+             (unsigned long)sh.fused, (unsigned long)sh.fused_skips,
+             (unsigned long)sh.heartbeat, (unsigned long)sh.processed_delta,
+             (unsigned long)sh.diff_logged);
   }
   {
     blood_executor_stats_t ex;

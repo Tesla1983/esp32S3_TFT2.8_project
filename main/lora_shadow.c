@@ -84,11 +84,65 @@ static StaticTask_t s_task_tcb;
 static TaskHandle_t s_task = NULL;
 
 static volatile bool s_enabled = false;
+static volatile bool s_fused = false;
 static bool s_init_called = false;
 static uint32_t s_offer_seq = 0u;
+static uint32_t s_diff_logged = 0u;    /* 仅消费者任务访问 */
+static uint32_t s_last_diag_proc = 0u; /* 仅 get_stats() 调用方(诊断任务)访问 */
+
+/* 红线自动熔断阈值：任一红线事件（trap/exec_fail/field_diff/ok_rej/rej_ok/drop）
+ * 累计达阈值即停止接受新 offer（只关影子，不动 C 路径/UART/ACK 状态机）。
+ * 默认 1 = 首例即熔断（安全优先；如需容忍瞬时异常可改此宏并重新回归）。 */
+#define LORA_SHADOW_FUSE_THRESHOLD 1u
+#define LORA_SHADOW_DIFF_LOG_LIMIT 8u
 
 static lora_shadow_stats_t s_stats;
 static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* 必须在 s_stats_mux 临界区内调用 */
+static void shadow_fuse_locked(void) {
+    if (s_stats.fused == 0u) {
+        s_stats.fused = 1u;
+        s_fused = true;
+        s_enabled = false;
+    }
+}
+
+static void shadow_log_diff(const lora_shadow_item_t *it, const shadow_arg_t *b,
+                            uint8_t bucket) {
+    if (s_diff_logged >= LORA_SHADOW_DIFF_LOG_LIMIT) {
+        return;
+    }
+    s_diff_logged++;
+    char hex[LP_MAX_HEX];
+    if (lp_to_hex(it->raw, it->raw_len, hex, sizeof(hex)) == 0u) {
+        hex[0] = '\0';
+    }
+    const uint16_t blen = (it->raw_len > 6u) ? (uint16_t)it->raw[6] : 0u;
+    if (it->c_ok) {
+        const lp_frame_t *c = &it->c_frame;
+        ESP_LOGW(TAG,
+                 "DIFF#%lu id=%lu bucket=%u len=%u hex=%s | "
+                 "C:ok ver=%u type=%u src=%u dst=%u seq=%u len=%u | "
+                 "B:ok=%u ver=%u type=%u src=%u dst=%u seq=%u len=%u",
+                 (unsigned long)s_diff_logged, (unsigned long)it->id,
+                 (unsigned)bucket, (unsigned)it->raw_len, hex,
+                 (unsigned)c->ver, (unsigned)c->type, (unsigned)c->src,
+                 (unsigned)c->dst, (unsigned)c->seq, (unsigned)c->len,
+                 (unsigned)b->ok, (unsigned)b->ver, (unsigned)b->type,
+                 (unsigned)b->src, (unsigned)b->dst, (unsigned)b->seq,
+                 (unsigned)(b->ok ? blen : 0u));
+    } else {
+        ESP_LOGW(TAG,
+                 "DIFF#%lu id=%lu bucket=%u len=%u hex=%s | C:reject | "
+                 "B:ok=%u ver=%u type=%u src=%u dst=%u seq=%u len=%u",
+                 (unsigned long)s_diff_logged, (unsigned long)it->id,
+                 (unsigned)bucket, (unsigned)it->raw_len, hex,
+                 (unsigned)b->ok, (unsigned)b->ver, (unsigned)b->type,
+                 (unsigned)b->src, (unsigned)b->dst, (unsigned)b->seq,
+                 (unsigned)(b->ok ? blen : 0u));
+    }
+}
 
 static int shadow_blood_entry(void *arg) {
     shadow_arg_t *a = (shadow_arg_t *)arg;
@@ -160,7 +214,12 @@ static void shadow_task_main(void *arg) {
     (void)arg;
     for (;;) {
         lora_shadow_item_t item;
-        if (xQueueReceive(s_q, &item, portMAX_DELAY) != pdTRUE) {
+        /* 1 s 超时用于任务心跳（空闲也可见 liveness；不阻塞 C 路径） */
+        const BaseType_t got = xQueueReceive(s_q, &item, pdMS_TO_TICKS(1000));
+        portENTER_CRITICAL(&s_stats_mux);
+        s_stats.heartbeat++;
+        portEXIT_CRITICAL(&s_stats_mux);
+        if (got != pdTRUE) {
             continue;
         }
         /* 取出后剩余 + 1 = 取出瞬间队列含本项的深度（消费者侧采样，producer 不加重） */
@@ -192,6 +251,9 @@ static void shadow_task_main(void *arg) {
         const bool unk_type =
             (item.raw_len >= 2u &&
              ((item.raw[1] & 0x0Fu) < 1u || (item.raw[1] & 0x0Fu) > 3u));
+        /* 红线：trap / exec_fail / 三类 diff_fail（field_diff、ok_rej、rej_ok） */
+        const bool redline = (ti.trapped != 0) || (job.ran == 0u) ||
+                             (bucket == 2u) || (bucket == 3u) || (bucket == 4u);
 
         portENTER_CRITICAL(&s_stats_mux);
         s_stats.processed++;
@@ -225,7 +287,21 @@ static void shadow_task_main(void *arg) {
         if (unk_type) {
             s_stats.type_unknown++;
         }
+        if (redline) {
+            const uint32_t total = s_stats.traps + s_stats.exec_fail +
+                                   s_stats.field_diff + s_stats.ok_rej +
+                                   s_stats.rej_ok + s_stats.dropped;
+            if (total >= LORA_SHADOW_FUSE_THRESHOLD) {
+                shadow_fuse_locked();
+            }
+        }
         portEXIT_CRITICAL(&s_stats_mux);
+
+        /* 首个/前 N 个 diff_fail 记录 hex + 双方字段（只在消费者任务里打印，
+         * 不在 lora_task/process_line/ISR 中打日志；限流 8 条） */
+        if (bucket == 2u || bucket == 3u || bucket == 4u) {
+            shadow_log_diff(&item, &job, bucket);
+        }
     }
 }
 
@@ -235,6 +311,9 @@ void lora_shadow_init(void) {
     }
     s_init_called = true;
     memset(&s_stats, 0, sizeof(s_stats));
+    s_fused = false;
+    s_diff_logged = 0u;
+    s_last_diag_proc = 0u;
 
 #if !APP_LORA_TEST
     ESP_LOGW(TAG, "APP_LORA_SHADOW=1 但 APP_LORA_TEST=0：影子旁路不启用");
@@ -329,6 +408,12 @@ void lora_shadow_init(void) {
 void lora_shadow_offer(const uint8_t *raw, uint16_t raw_len, bool c_ok,
                        const lp_frame_t *c_frame, uint8_t src, bool has_src,
                        int8_t rssi, bool has_rssi) {
+    if (s_fused) {
+        portENTER_CRITICAL(&s_stats_mux);
+        s_stats.fused_skips++;
+        portEXIT_CRITICAL(&s_stats_mux);
+        return;
+    }
     if (!s_enabled) {
         portENTER_CRITICAL(&s_stats_mux);
         s_stats.disabled++;
@@ -361,6 +446,9 @@ void lora_shadow_offer(const uint8_t *raw, uint16_t raw_len, bool c_ok,
         s_stats.produced++;
     } else {
         s_stats.dropped++;
+        if (s_stats.dropped >= LORA_SHADOW_FUSE_THRESHOLD) {
+            shadow_fuse_locked();
+        }
     }
     portEXIT_CRITICAL(&s_stats_mux);
 }
@@ -372,6 +460,9 @@ void lora_shadow_get_stats(lora_shadow_stats_t *out) {
     portENTER_CRITICAL(&s_stats_mux);
     *out = s_stats;
     portEXIT_CRITICAL(&s_stats_mux);
+    out->processed_delta = out->processed - s_last_diag_proc;
+    s_last_diag_proc = out->processed;
+    out->diff_logged = s_diff_logged;
     if (s_task != NULL) {
         out->task_stack_hwm_bytes =
             (uint32_t)uxTaskGetStackHighWaterMark(s_task) * (uint32_t)sizeof(StackType_t);

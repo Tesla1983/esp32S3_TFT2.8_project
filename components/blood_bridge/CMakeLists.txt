@@ -7,7 +7,13 @@
 #     Executor 显式配置 core1 / priority 2（不沿用默认 p6，按 M8-1.5 设计与审计要求）；
 #   · 独立测试工程（tests/blood/esp32s3_app）不定义 APP_LORA_SHADOW ⇒ 关闭占位分支，
 #     保持既有真实桥接与默认调度参数（测试内部自行用 blood_executor_test_set_sched）。
-if(DEFINED APP_LORA_SHADOW AND NOT APP_LORA_SHADOW)
+# 有效影子 = APP_LORA_SHADOW AND APP_LORA_TEST（APP_LORA_TEST 在根 CMakeLists 定义）：
+#   · 主工程 SHADOW=0 或 TEST=0 ⇒ 只注册空占位源 blood_bridge_off.c（不编译真实桥接、
+#     不链接 libblood.a、不要求 libblood.a 存在、无 Blood 符号）；
+#   · 主工程 SHADOW=1 且 TEST=1 ⇒ 真实桥接 + WHOLE_ARCHIVE + 正式调度宏；
+#   · 独立测试工程（tests/blood/esp32s3_app）不定义 APP_LORA_SHADOW ⇒ 真实桥接 + 测试钩子
+#     （默认调度参数，测试内部自行用 blood_executor_test_set_sched）。
+if(DEFINED APP_LORA_SHADOW AND (NOT APP_LORA_SHADOW OR (DEFINED APP_LORA_TEST AND NOT APP_LORA_TEST)))
     idf_component_register(
         SRCS "blood_bridge_off.c"
         INCLUDE_DIRS "include"

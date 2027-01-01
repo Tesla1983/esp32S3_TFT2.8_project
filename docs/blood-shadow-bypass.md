@@ -603,3 +603,72 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
   attempt 3 EV_BOOT 自愈成功 840 ms）。
 - 独立测试工程（含 test hooks）重新编译通过；CI `firmware.yml` 的 libblood 构建路径
   同样受门禁保护且当前 probe 包通过。
+
+---
+
+## 18. 第二轮审计复审（针对 d328fcc，2027-01-01 晚）
+
+复审审计（针对正式 ON 后的最新推送）逐项核实与落地：
+
+### 18.1 `SHADOW=1 + TEST=0` 构建语义不一致 —— 属实，已修
+
+- `APP_LORA_TEST` CACHE 定义上移至根 `CMakeLists.txt`（`project()` 前，供 `blood_bridge`
+  组件读取）；有效影子 = `APP_LORA_SHADOW AND APP_LORA_TEST`。
+- `main/CMakeLists.txt`：`APP_LORA_SHADOW_ACTIVE = SHADOW AND TEST`；编译宏
+  `APP_LORA_SHADOW=${APP_LORA_SHADOW_ACTIVE}`（C 侧所有 `#if APP_LORA_SHADOW` 自动关断）；
+  仅 ACTIVE=1 时检查/链接 `libblood.a` 并报错，否则提示“影子按 OFF 编译、无需 libblood”。
+- `components/blood_bridge/CMakeLists.txt`：`SHADOW=0` 或主工程 `TEST=0` 时只注册
+  `blood_bridge_off.c`（不编译真实桥接、不要求 libblood.a）。
+- 实测：`-DAPP_LORA_SHADOW=1 -DAPP_LORA_TEST=0 -DAPP_LORA_SHADOW_LIBBLOOD=Z:/nonexistent/libblood.a`
+  构建成功（RC=0），`verify_off_no_blood.py` PASS（无 blood/lora_shadow 符号、build.ninja 无 libblood.a）。
+- OFF 基线（`SHADOW=0 TEST=1`）构建通过并 PASS 门禁；ELF `1f2602ffe…`（哈希随 git 版本前进变化）。
+
+### 18.2 运行期差异无首批限流日志 —— 属实，已加
+
+- `lora_shadow.c` 新增 `shadow_log_diff()`：仅在影子消费者任务上下文（非 lora_task/ISR/process_line）
+  对 `field_diff`/`ok_rej`/`rej_ok` 打印前 **8** 条（`LORA_SHADOW_DIFF_LOG_LIMIT`），输出
+  `id/bucket/raw_len/raw HEX`；`c_ok=true` 时同时打印 C 与 B 的 `ok/ver/type/src/dst/seq/len`，
+  `c_ok=false` 只打 `C:reject` 与 B 字段（不读未定义 c_frame）。
+- `DIAG_LORA_SH` 增 `difflog=` 计数；本轮 60s 正常流量 `difflog=0`。
+
+### 18.3 无运行期自动熔断 + 心跳 —— 属实，已加
+
+- **红线自动熔断**：红线事件 = `trap` / `exec_fail` / `field_diff` / `ok_rej` / `rej_ok` / `dropped`；
+  累计 ≥ `LORA_SHADOW_FUSE_THRESHOLD`（默认 **1**，首例即熔断，安全优先）时在 `s_stats_mux`
+  内 `shadow_fuse_locked()`：置 `s_stats.fused=1`、`s_enabled=false`、`s_fused=true`（只关影子，
+  不触碰 C LoRa 路径/UART/ACK 状态机；已有队列项由消费者继续处理，统计快照保留）。
+  熔断后 `offer` 直接返回并累计 `fused_skips`，不再入队/打日志/阻塞。
+- **心跳与吞吐**：消费者 `xQueueReceive` 改为 1 s 超时，每循环（含超时）`heartbeat++`；
+  `get_stats()` 计算 `processed_delta`（两次读取之间 processed 增量），`DIAG_LORA_SH` 增
+  `fused/fskip/hb/pdelta/difflog` 字段。
+- 边界：熔断阈值=1 未在正常流量触发（60 s 验证 `fused=0 fskip=0 hb=99 pdelta=2/秒`）；
+  熔断路径为静态审查 + 逻辑实现，未做故障注入实测（若要验证需另立里程碑注入差异帧）。
+
+### 18.4 CI 独立 OFF 回归门槛 —— 属实，已加
+
+- `.github/workflows/firmware.yml` 新增 `off-regression` job（不下载 Blood 工具链）：干净检出
+  下把 `libblood.a` 移走并断言不存在 → 以 `-DAPP_LORA_SHADOW=0 -DAPP_LORA_TEST=1` 构建 →
+  `tools/verify_off_no_blood.py --elf ... --ninja ...` 检查 ELF 无 `blood/lora_shadow` 符号、
+  `build.ninja` 不含 `libblood.a`，失败即红灯。
+- 本地已用同一脚本验证两个 OFF 变体（`SHADOW=0/TEST=1` 与 `SHADOW=1/TEST=0` 无 libblood）均 PASS。
+
+### 18.5 配置隔离建议与正式默认
+
+- 接受“需配置隔离”的方向，但正式默认 ON 为用户明确决定，本轮不改默认；现支持等价三组合：
+  - `formal-on`（默认）：`APP_LORA_SHADOW=1 APP_LORA_TEST=1 APP_LORA_CORE=1`
+  - `shadow-off-lora-on`：`-DAPP_LORA_SHADOW=0`（C 权威 + LoRa 基线）
+  - `production-c`（无 LoRa/无影子）：`-DAPP_LORA_TEST=0`（影子自动按 OFF 编译，无需 libblood.a）
+- 24–72 h 正式验收与 LSM6DS3 偶发慢启动仍为未闭环项（本轮 60 s 运行仍见 attempt 1/2 未达 6 字、
+  attempt 3 EV_BOOT 自愈 870 ms）；本轮改动后尚未重跑 2 h 长稳，正式 24 h 验收前需补。
+
+### 18.6 新一轮正式固件验证
+
+- 变更后正式 ON ELF SHA256 `f1a97f24bf7bfb017e6c819ec54eeb255081df984284235fe538cd8058b70498`，已烧录。
+- 60 s（`log_audit2_on`）：`prod=proc=ok_ok=95 drop=0 dis=0 qmax=1`、`rej_rej/ok_rej/rej_ok/fdiff/trap/execfail=0`、
+  `sh_hwm=3036`、`fused=0 fskip=0 hb=99 pdelta=2 difflog=0`；
+  `ex_n=97 ex_done=97 ex_fail=0 ex_traps=0 ex_hwm=11484`、`wait80/exec62/e2e543/notify34µs`；
+  `pl_n=285 pl_avg=38µs pl_max=157µs uart_gap_max=0.98s uart_buf_max=33`；
+  ROUND 8/9 `TX=80/90 ACK=80/90 RETRY=0 FAIL=0 CRC_ERR=0`；IMU `frames=5709 dup=0/5708
+  seq_err=0 ovf=0 err=0`。
+- 20 s 复核（`log_audit2_final2`）：`prod=proc=ok_ok=24 drop=0 fused=0 hb=26`、
+  `frames=1740 dup=0/1739 seq_err=0 ovf=0 err=0`。两次运行 ELF 一致。

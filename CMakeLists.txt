@@ -10,6 +10,10 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # 放在 project() 之前，保证组件 CMakeLists（components/blood_bridge）也能读取到。
 set(APP_LORA_SHADOW "1" CACHE STRING
     "编译 Blood LoRa 接收链影子旁路（默认 1=正式固件 ON 候选；0=回退 OFF，需 APP_LORA_TEST=1 与 libblood.a）")
+# TP1110-MK20 LoRa / UART1 自检 + ④ 信息屏开关（必须定义在 project() 前，供 blood_bridge 组件读取；
+# 有效影子 = APP_LORA_SHADOW AND APP_LORA_TEST：LoRa 关闭时影子/Blood 整体不编入）
+set(APP_LORA_TEST "1" CACHE STRING
+    "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认 1=正式固件；0=空 stub 回退）")
 
 # M8-1.5 S2A：调度候选矩阵可配置参数（默认值=选定并冻结的正式配置）
 set(APP_LORA_CORE "1" CACHE STRING

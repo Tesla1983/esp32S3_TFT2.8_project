@@ -27,8 +27,8 @@ set(APP_EC11_AUTOSHOW "0" CACHE STRING
 #       🔴 两个文件**无条件**进 SRCS、宏**无条件**定义 0/1、
 #          esp_driver_uart **无条件**进依赖表：与 EC11 同样的理由
 #          （条件 SRCS / 条件 requires 在增量重配时不刷新，见下方注释）。
-set(APP_LORA_TEST "1" CACHE STRING
-    "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认 1=正式固件；0=空 stub 回退）")
+# 开关定义已上移至根 CMakeLists.txt（project() 之前），供 blood_bridge 组件读取；
+# 见根文件 set(APP_LORA_TEST ...)。
 
 # ── M8-1.5 Blood LoRa 接收链影子旁路（2027-01-01，默认 1=正式固件 ON 候选）──
 # 2027-01-01 S3 定稿后正式固件默认接入 ON 候选（调度：lora core1/p3 + Executor
@@ -127,11 +127,19 @@ idf_component_register(SRCS ${APP_SRCS}
 # 🔴 无条件定义 0/1（不是只在 ON 时定义）：gui.c / sensor_app.c /
 #    gui_ec11.c 都靠 `#if APP_EC11_TEST` 做条件编译，若 OFF 时宏完全不存在，
 #    部分编译器开 -Wundef 会告警，且与 main.c 的兜底 #define 语义不一致。
+# 有效影子旁路 = APP_LORA_SHADOW AND APP_LORA_TEST（LoRa 任务关闭时影子没有数据源，
+# 整体按 OFF 编译：无 Blood 链接/符号，也不需要 libblood.a —— 审计修正 2027-01-01）
+if(APP_LORA_SHADOW AND APP_LORA_TEST)
+    set(APP_LORA_SHADOW_ACTIVE 1)
+else()
+    set(APP_LORA_SHADOW_ACTIVE 0)
+endif()
+
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_EC11_TEST=${APP_EC11_TEST}
                            APP_EC11_AUTOSHOW=${APP_EC11_AUTOSHOW}
                            APP_LORA_TEST=${APP_LORA_TEST}
-                           APP_LORA_SHADOW=${APP_LORA_SHADOW}
+                           APP_LORA_SHADOW=${APP_LORA_SHADOW_ACTIVE}
                            APP_LORA_SHADOW_SELFTEST=${APP_LORA_SHADOW_SELFTEST}
                            APP_LORA_CORE=${APP_LORA_CORE}
                            APP_LORA_SHADOW_CONS_CORE=${APP_LORA_SHADOW_CONS_CORE}
@@ -142,17 +150,17 @@ if(APP_LORA_TEST)
 else()
     message(STATUS "APP_LORA_TEST=OFF：LoRa 自检与 ④ 信息屏均为空 stub，UART1 不占用")
 endif()
-if(APP_LORA_SHADOW)
+if(APP_LORA_SHADOW_ACTIVE)
     if(NOT EXISTS "${APP_LORA_SHADOW_LIBBLOOD}")
-        message(FATAL_ERROR "APP_LORA_SHADOW=1 需要 libblood.a：${APP_LORA_SHADOW_LIBBLOOD} 不存在（先用 tools/blood/build_esp32s3.py 生成）")
+        message(FATAL_ERROR "APP_LORA_SHADOW=1 且 APP_LORA_TEST=1 需要 libblood.a：${APP_LORA_SHADOW_LIBBLOOD} 不存在（先用 tools/blood/build_esp32s3.py 生成）")
     endif()
     # 影子旁路：链接 Blood 静态库（m7 probe 包，0.0.28 锁定）。
     # Executor 调度参数（core1/p2，非默认 p6）由 blood_bridge 组件内部在 APP_LORA_SHADOW=1
     # 时以编译宏注入。
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${APP_LORA_SHADOW_LIBBLOOD}")
-    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（正式固件 ON 候选，S3 定稿）；libblood=${APP_LORA_SHADOW_LIBBLOOD}")
+    message(STATUS "APP_LORA_SHADOW=ON（有效=1）：Blood LoRa 接收链影子旁路启用（正式固件 ON 候选，S3 定稿）；libblood=${APP_LORA_SHADOW_LIBBLOOD}")
 else()
-    message(STATUS "APP_LORA_SHADOW=OFF：影子旁路不编译，不链接 Blood、OFF 固件行为不变")
+    message(STATUS "APP_LORA_SHADOW 未启用（SHADOW=${APP_LORA_SHADOW} TEST=${APP_LORA_TEST}）：影子按 OFF 编译，不链接 Blood/无 Blood 符号；libblood 无需存在")
 endif()
 if(APP_MQTT_REPORT)
     message(STATUS "APP_MQTT_REPORT=ON：MQTT 上报通道编入（需要可达的 broker）")

@@ -209,3 +209,53 @@ jobs:
             > 说明：CI 构建用于可复现的固件发布与公网留档；**整机稳定性验收状态**以
             > `docs/stability-acceptance.md`（及 `docs/soak-attach-16h-20261231.md`）为准，
             > CI 绿灯不代表 24 h 整机验收通过。
+
+  # ── OFF 回退回归门禁（M8-1.5 审计加固，2027-01-01）────────────────────────
+  # 干净检出（无 libblood.a、无 Blood 工具链）必须能构建 OFF 固件，且 ELF 中无
+  # Blood / lora_shadow 符号、build.ninja 不引用 libblood.a。
+  off-regression:
+    name: OFF regression (no Blood)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+      options: --user root
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare placeholder credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp main/password.h.example main/password.h
+          cp main/mqtt_secret.h.example main/mqtt_secret.h
+
+      - name: Build OFF firmware (no libblood.a present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          # 确保干净检出里没有 libblood.a（OFF 构建不得依赖它）
+          if [ -e tests/blood/esp32s3_app/blood/libblood.a ]; then
+            mv tests/blood/esp32s3_app/blood/libblood.a /tmp/libblood.a.bak || true
+          fi
+          test ! -e tests/blood/esp32s3_app/blood/libblood.a
+          idf.py \
+            -DAPP_EC11_TEST=1 \
+            -DAPP_EC11_AUTOSHOW=0 \
+            -DAPP_LORA_TEST=1 \
+            -DAPP_LORA_SHADOW=0 \
+            -DAPP_MQTT_REPORT=0 \
+            -DAPP_RUN_LVGL_BENCHMARK=0 \
+            build
+          ls -la build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
+          sha256sum build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
+
+      - name: Verify no Blood symbols / no libblood link
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          python tools/verify_off_no_blood.py \
+            --elf build/esp32S3_TFT2.8_project.elf \
+            --ninja build/build.ninja

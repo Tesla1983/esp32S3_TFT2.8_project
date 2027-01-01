@@ -40,6 +40,12 @@ typedef struct {
     uint32_t traps;
     uint32_t exec_fail;
     uint32_t disabled;
+    /* M8-1.5 审计加固：运行期自动熔断 + 任务心跳 + diff 现场日志计数 */
+    uint32_t fused;             /* 1 = 红线触发自动熔断，影子已停止接收新 offer（保留统计快照） */
+    uint32_t fused_skips;       /* 熔断后被抑制的 offer 次数 */
+    uint32_t heartbeat;         /* 影子消费者任务心跳（每次循环 +1；1 s 超时也递增） */
+    uint32_t processed_delta;   /* 自上次 get_stats() 调用的 processed 增量（1 Hz DIAG 用） */
+    uint32_t diff_logged;       /* 已打印的 diff_fail 现场日志数（上限 8） */
     /* ── S1B：独立 classify_raw 归因（仅对落入拒绝组合的帧；按 C lp_parse 检查顺序取首个失败原因）── */
     uint32_t why_sof;         /* len 范围内但 raw[0] != 0xA5 */
     uint32_t why_len;         /* raw_len < 9 或 > 73 */
