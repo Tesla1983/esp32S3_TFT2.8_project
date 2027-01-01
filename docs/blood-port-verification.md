@@ -6,6 +6,8 @@
 > 路径是「Blood 出 wasm32 LLVM IR → 离线改写 → esp-clang 编 Xtensa 对象 → IDF 链接」；
 > **Blood 官方无 Xtensa 目标**，全程未改 Blood 编译器、未改 IDF、未改主线固件源码
 > （`d3d6644` / ELF `b1d8bcfda...` 保持原样）。桥接工具链已入库：
+> **2027-01-01 注**：以上「保持原样」指本篇编写时（2026-12-31）的正式基线；正式固件此后
+> 已推进至 M8-1.4 系列（见 `docs/diag-rt-m811-forensics.md`），**Blood 仍未接入正式固件**。
 > `tools/blood/`（构建）+ `components/blood_bridge/`（运行时垫片/Executor）+ `tests/blood/`
 > （探针包与最小测试工程），详见第 2.1 节；M4/M5 见 `docs/blood-m4-m5-esp32s3.md`。
 
@@ -168,7 +170,8 @@ BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)
    验证通过。
 7. **性能口径**：M0 报告中 C 参照为 IDF 默认 Debug（`-Og`），Blood 对象为 `-O2`，**不可**据此
    说 Blood 更快；同优化等级（均 `-O2`）对比未做。
-8. **正式固件尚未接入 Blood**：主线仍是 C 实现（`d3d6644` / ELF `b1d8bcfda...`）；16.33 h 采集
+8. **正式固件尚未接入 Blood**：主线仍是 C 实现（本篇编写时基线 `d3d6644` / ELF `b1d8bcfda...`；
+   2027-01-01 当前基线已到 M8-1.4 系列，见 `docs/diag-rt-m811-forensics.md`）；16.33 h 采集
    记录对应的是该 C 固件，不能作为未来 Blood 集成固件的稳定性证据。
 
 ## 6. 相关记录

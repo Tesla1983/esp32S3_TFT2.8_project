@@ -125,8 +125,9 @@ void imu_source_unlock_bus(void) {
    并发约定（关键，改动前务必先读）：
      · 只有 FIFO 任务写（s_ring[s_write_idx]），只有主循环读；
      · s_write_seq 是**唯一的同步原语**：
-         写者：写完数据体 → 释放屏障 → s_write_seq++
-         读者：读 s_write_seq → 获取屏障 → 读数据体 → 再读 s_write_seq 校验
+         写者：写槽位（含 seq）→ 释放屏障 → s_write_seq++
+         读者：读 s_write_seq（快照）→ 以 (seq-1)%N 选槽位读数据体
+               → 再读 s_write_seq 校验未变且 out.seq == 快照（M8-1.4.1）
      · 用 volatile 阻止编译器把"数据写"重排到"seq++"之后。
        （xtensa 是弱内存序，理论上还需内存屏障；但 ESP-IDF 的
         __atomic_* 内建已隐含屏障语义，且编译器不会跨 volatile 访问重排
@@ -158,7 +159,7 @@ static uint32_t s_level_before_max = 0u;    /* 排空前水位峰值（字） */
 static uint32_t s_post_level_gt_pre = 0u;   /* 排空后 level_after > 排空前 level 的轮数（仅此含义，非完整水位一致性判据） */
 static uint32_t s_frame_pair_total = 0u;    /* 批内相邻原始帧对比总数（独立新鲜度取证） */
 static uint32_t s_frame_pair_identical = 0u;/* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
-static uint32_t s_seq_errors = 0u;          /* M8-1.4：发布序号自检错误数（应恒 0） */
+static uint32_t s_seq_errors = 0u;          /* M8-1.4.1：读侧序号一致性校验失败/重试次数（应恒 0） */
 
 /** 最近一次成功读到的芯片温度（℃）—— 温度读失败时沿用此值。
     由 FIFO 任务写、主循环只读单个 float（原子性由 32 位对齐写保证）。 */
@@ -174,15 +175,11 @@ static uint32_t s_reader_last_seq = 0u;
  * 若调换，读者可能看到"seq 已增但数据还是旧的" ⇒ 拿到撕裂帧。
  */
 static void ring_publish(imu_sample_t *s) {
-    /* M8-1.4：把全局发布序号写入样本自身（首帧 1，后续严格 +1），
-       使 imu_sample_t.seq 与 s_published / s_write_seq 语义一致；
-       同时做一次自检（任何不连续/首帧非 1 计入 seq_errors）。 */
-    static uint32_t s_seq_last_assigned = 0u;
+    /* M8-1.4：把全局发布序号写入样本自身（首帧 1，后续严格 +1）。
+       M8-1.4.1：删除写者侧自检（next_seq 与 s_published 同源，恒等无验证意义）；
+       真正的跨生产者/消费者一致性校验在 imu_source_get_latest() 读侧：
+       按 s_write_seq 选槽位并核对 out->seq == seq_snapshot，不一致计入 seq_errors。 */
     const uint32_t next_seq = s_published + 1u;
-    if (next_seq != s_seq_last_assigned + 1u) {
-        s_seq_errors++;
-    }
-    s_seq_last_assigned = next_seq;
     s->seq = next_seq;
 
     s_ring[s_write_idx] = *s;
@@ -191,7 +188,7 @@ static void ring_publish(imu_sample_t *s) {
     s_published++;
     s_last_publish_us = s->timestamp_us;
 
-    /* 释放屏障：保证上面的数据体写入对读者可见后，seq 才递增。
+    /* 释放屏障：保证上面的数据体写入（含 seq）对读者可见后，序号才递增。
        用 __atomic_store_n 而非裸赋值，避免编译器重排。 */
     __atomic_store_n(&s_write_seq, s_published, __ATOMIC_RELEASE);
 }
@@ -656,36 +653,43 @@ esp_err_t imu_source_get_latest(imu_sample_t *out, bool *fresh) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    const uint32_t seq_before = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+    /* M8-1.4.1：读者只以已提交的发布序号 s_write_seq 选择槽位，
+       不读取写者私有的 s_write_idx。原因：写者先写槽位、更新 s_write_idx、
+       递增 s_published，最后才 release store s_write_seq；同核高优先级读者
+       （主循环）若在中间抢占，旧逻辑用 s_write_idx 会读到尚未提交的新样本。
+       改为 idx = (seq_snapshot - 1) % RING_FRAMES 后，读者只能看到已提交槽位；
+       复制后再做双重校验：读取期间 s_write_seq 未变、且槽位内 seq == 快照。
+       不一致重试（最多 4 次）并计入 seq_errors，重试耗尽返回 INVALID_STATE。 */
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t seq_snapshot = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+        if (seq_snapshot == 0u) {
+            return ESP_ERR_INVALID_STATE; /* 还没有任何数据 */
+        }
 
-    if (seq_before == 0u) {
-        return ESP_ERR_INVALID_STATE; /* 还没有任何数据 */
+        const uint32_t idx =
+            (uint32_t)((seq_snapshot - 1u) % IMU_SOURCE_RING_FRAMES);
+        imu_sample_t tmp = s_ring[idx];
+
+        const uint32_t seq_after = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
+        if (seq_after != seq_snapshot) {
+            /* 复制期间又有新发布（槽位可能被覆盖）⇒ 重试 */
+            s_seq_errors++;
+            continue;
+        }
+        if (tmp.seq != seq_snapshot) {
+            /* 样本自带序号与已提交序号不一致：读侧一致性校验失败 */
+            s_seq_errors++;
+            continue;
+        }
+
+        *out = tmp;
+        if (fresh != NULL) {
+            *fresh = (seq_snapshot != s_reader_last_seq);
+            s_reader_last_seq = seq_snapshot;
+        }
+        return ESP_OK;
     }
-
-    /* 最新帧存放在 write_idx 的前一格。 */
-    const uint32_t idx =
-        (uint32_t)((s_write_idx + IMU_SOURCE_RING_FRAMES - 1u) %
-                   IMU_SOURCE_RING_FRAMES);
-    *out = s_ring[idx];
-
-    /* seq 双读校验：若读取期间写者又发布了新帧，
-       我们手上的数据可能正在被覆盖 ⇒ 重读一次索引。 */
-    const uint32_t seq_after = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
-
-    if (seq_after != seq_before) {
-        const uint32_t idx2 =
-            (uint32_t)((s_write_idx + IMU_SOURCE_RING_FRAMES - 1u) %
-                       IMU_SOURCE_RING_FRAMES);
-        *out = s_ring[idx2];
-    }
-
-    if (fresh != NULL) {
-        const uint32_t cur = __atomic_load_n(&s_write_seq, __ATOMIC_ACQUIRE);
-        *fresh = (cur != s_reader_last_seq);
-        s_reader_last_seq = cur;
-    }
-
-    return ESP_OK;
+    return ESP_ERR_INVALID_STATE; /* 重试耗尽：本拍不返回样本 */
 }
 
 imu_source_status_t imu_source_get_status(void) {

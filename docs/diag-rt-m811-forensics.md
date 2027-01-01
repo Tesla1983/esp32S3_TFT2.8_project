@@ -367,3 +367,50 @@ FIFO 停发后 `s_write_seq` 不为 0，旧帧被无限复用并继续 `imu_fram
 - 阈值 1500 ms 为工程取值（覆盖 1s 超时兜底路径）；如需更快检出可另立专项评估。
 - 旧版 `pub=41,361,385` 维持「未完全证明」；M8-1.3.2 / M7.1.6.2 封存基线不变
   （本轮新增改动为 M8-1.4，属新里程碑）。
+
+---
+
+# M8-1.4.1 环形缓冲发布序号一致性修正（2027-01-01）
+
+复审指出两处属实的问题并修复（不涉及排空/统计逻辑，不改 M8-1.3.2、M7.1.6.2 封存项）：
+
+## 1. 读者按已提交序号选槽位（同核抢占窗口）
+
+旧 `imu_source_get_latest()` 读 `s_write_seq` 快照后，用写者私有的 `s_write_idx`
+求最新槽位。写者 `ring_publish()` 的顺序是「写槽位 → 更新 s_write_idx → s_published++
+→ release store s_write_seq」；同核下高优先级的主循环（prio 3）若在写者写完槽位/
+更新 s_write_idx 之后、提交 s_write_seq 之前抢占，读者会用新 s_write_idx 读到**尚未提交**
+的样本，而 seq 快照仍是旧值、`seq_after == seq_before` 不会重试 —— 与「s_write_seq 是唯一
+发布同步标记」的设计注释不符（样本体已写完，故非典型撕裂，但属提前观测未提交数据）。
+
+**修复**：读者只以快照序号选槽位：
+
+```
+idx = (seq_snapshot - 1) % IMU_SOURCE_RING_FRAMES
+tmp = s_ring[idx];
+seq_after = load_acquire(s_write_seq);
+if (seq_after != seq_snapshot || tmp.seq != seq_snapshot) → 重试/计数
+```
+
+最多重试 4 次（`ESP_ERR_INVALID_STATE` 交由调用方本拍跳过）；读侧一致性失败/重试计入
+`seq_errors`（经 `imu_source_status_t.seq_errors` 与 DIAG_RT `seq_err=` 输出）。
+
+## 2. 删除写者侧恒等自检
+
+原 `if (next_seq != s_seq_last_assigned + 1)` 与 `next_seq = s_published + 1`
+同源，比较恒真，不具备独立性；已删除。`ring_publish` 只保留 `s->seq = ++序号`
+赋值；独立一致性由上述读侧 `out.seq == seq_snapshot` 校验承担。
+
+## 3. 板测
+
+- 主固件 ELF SHA256 `62a3d5807813f11e347398045ed4aeab4df4527917f8f7e1d93f29f3788f9fdf`（已烧录）。
+- 40 s 冷启动回归（`.workbuddy/log_m8141.txt`）：IMU 20Hz 稳定；`frames=3719`、
+  `dup=0/3718`、`seq_err=0`、`imu_hwm=1676 B`、`ovf=0 err=0`、无超龄/假活告警。
+
+## 4. 验证边界（保持）
+
+- `fresh=true` 仅表示软件发布序号发生变化，不等于传感器物理采样值必然更新；
+  `dup>0`（相邻原始六字相同）不作为心跳禁止条件（静止量化也可能重复）。
+- 停发故障路径在 M8-1.4 已用注入验证；「任务仍在发布但硬件数据重复」持续故障未做专项验证。
+- Blood 总览 `docs/blood-port-verification.md` 已加注 2027-01-01 当前正式固件基线说明
+  （Blood 仍未接入正式固件）。

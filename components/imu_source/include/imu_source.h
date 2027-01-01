@@ -314,7 +314,7 @@ typedef struct {
     uint32_t frame_pair_total;  /* 相邻已发布帧原始六字对比总数（独立新鲜度取证） */
     uint32_t frame_pair_identical; /* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
     /* ── M8-1.4 ── */
-    uint32_t seq_errors;        /* 发布序号自检错误数（应恒为 0；首帧 1，后续严格 +1） */
+    uint32_t seq_errors;        /* 读侧序号一致性校验失败/重试次数（应恒 0；按已提交 seq 选槽位 + out.seq 核对） */
     uint32_t task_stack_hwm_bytes; /* FIFO 采样任务栈历史最低剩余（字节，uxTaskGetStackHighWaterMark） */
 } imu_source_status_t;
 
