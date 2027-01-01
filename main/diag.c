@@ -484,7 +484,8 @@ void diag_periodic(void) {
              "sensor=%lu/%lu/%lu/%luus | batch_max=%luus hold_max=%luus "
              "ovf=%lu err=%lu pub=%lu level=%lu age=%luus "
              "ovr_rise=%lu full=%lu merged=%lu ovr_st2=0x%02x ovr_diff=%lu "
-             "post_err=%lu dup=%lu/%lu lvl_gt_pre=%lu lvl_bmax=%lu",
+             "post_err=%lu dup=%lu/%lu lvl_gt_pre=%lu lvl_bmax=%lu "
+             "seq_err=%lu imu_hwm=%lu",
              (long long)now_us,
              (unsigned long)rt.cycles,
              (unsigned long)rt.work_max_plain_us,
@@ -526,7 +527,9 @@ void diag_periodic(void) {
              (unsigned long)imu.frame_pair_identical,
              (unsigned long)imu.frame_pair_total,
              (unsigned long)imu.post_level_gt_pre,
-             (unsigned long)imu.level_before_max);
+             (unsigned long)imu.level_before_max,
+             (unsigned long)imu.seq_errors,
+             (unsigned long)imu.task_stack_hwm_bytes);
   }
 
   /* ── 1. 各任务栈水位 ──

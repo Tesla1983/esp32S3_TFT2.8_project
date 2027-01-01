@@ -158,6 +158,7 @@ static uint32_t s_level_before_max = 0u;    /* 排空前水位峰值（字） */
 static uint32_t s_post_level_gt_pre = 0u;   /* 排空后 level_after > 排空前 level 的轮数（仅此含义，非完整水位一致性判据） */
 static uint32_t s_frame_pair_total = 0u;    /* 批内相邻原始帧对比总数（独立新鲜度取证） */
 static uint32_t s_frame_pair_identical = 0u;/* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
+static uint32_t s_seq_errors = 0u;          /* M8-1.4：发布序号自检错误数（应恒 0） */
 
 /** 最近一次成功读到的芯片温度（℃）—— 温度读失败时沿用此值。
     由 FIFO 任务写、主循环只读单个 float（原子性由 32 位对齐写保证）。 */
@@ -172,7 +173,18 @@ static uint32_t s_reader_last_seq = 0u;
  * 顺序不可调换：先写数据体，最后递增 seq。
  * 若调换，读者可能看到"seq 已增但数据还是旧的" ⇒ 拿到撕裂帧。
  */
-static void ring_publish(const imu_sample_t *s) {
+static void ring_publish(imu_sample_t *s) {
+    /* M8-1.4：把全局发布序号写入样本自身（首帧 1，后续严格 +1），
+       使 imu_sample_t.seq 与 s_published / s_write_seq 语义一致；
+       同时做一次自检（任何不连续/首帧非 1 计入 seq_errors）。 */
+    static uint32_t s_seq_last_assigned = 0u;
+    const uint32_t next_seq = s_published + 1u;
+    if (next_seq != s_seq_last_assigned + 1u) {
+        s_seq_errors++;
+    }
+    s_seq_last_assigned = next_seq;
+    s->seq = next_seq;
+
     s_ring[s_write_idx] = *s;
     s_write_idx = (uint32_t)((s_write_idx + 1u) % IMU_SOURCE_RING_FRAMES);
 
@@ -300,8 +312,13 @@ static void fifo_observe_status(uint8_t s2, uint16_t level) {
  *
  * ⚠️⚠️ 关于 drain 循环的**硬性上限**（实机踩过的大坑，改动前务必读完）：
  *
- * 本任务优先级 4，高于主循环(sensor_display_task, 优先级 3)且与之同核。
- * 因此**任务内任何"不阻塞的循环"都会直接饿死主循环和 idle 任务**。
+ * 当前配置：本任务优先级 2（IMU_SOURCE_TASK_PRIO），**低于**主循环
+ * sensor_display_task 的 3，且与之同核（APP_CPU）。依靠硬件 FIFO 容量
+ * （4095 字 ≈ 6.8 s）与 INT1 通知吸收短时调度延迟；正因为优先级更低，
+ * 即使本任务出现不阻塞循环也不会饿死主循环与 idle 任务（TWDT 不因此触发）。
+ * 【历史】早期版本曾用优先级 4（高于主循环）：那时任务内任何不阻塞循环
+ * 都会直接饿死主循环与 idle 任务——下面的 goto drain 缺陷正是因此导致
+ * 设备每 1~5 s 被 TWDT 重启；该缺陷现已由两道闸门封死，优先级也已调低。
  *
  * 早期版本在排空后写的是：
  *     if (remaining == 0 && 再查水位 > 0) goto drain;
@@ -605,8 +622,27 @@ esp_err_t imu_source_init(lsm6ds3_t *dev) {
                                 IMU_SOURCE_TASK_STACK, NULL,
                                 IMU_SOURCE_TASK_PRIO, &s_task, APP_CPU_NUM);
     if (ok != pdPASS) {
-        ESP_LOGE(TAG, "任务创建失败：FIFO 已开但无人读取");
+        ESP_LOGE(TAG, "任务创建失败：回滚 FIFO 与 INT1 FTH 路由");
         s_task = NULL;
+        s_running = false;
+        s_fifo_ok = false;
+        /* M8-1.4：采集任务没建起来，硬件侧不能留在「FIFO 连续灌数 + FTH 中断使能」
+           状态（否则主循环回退直读后 FIFO 仍持续灌数/锁存中断）。
+           尽力而为回滚：先清 INT1_CTRL.FTH 路由，再切 FIFO BYPASS。 */
+        if (imu_source_lock_bus(IMU_SOURCE_LOCK_TIMEOUT_MS)) {
+            esp_err_t e = lsm6ds3_reg_modify(dev, LSM6DS3_REG_INT1_CTRL,
+                                             LSM6DS3_INT_CTRL_FTH, 0u);
+            if (e != ESP_OK) {
+                ESP_LOGE(TAG, "回滚：清 INT1_CTRL.FTH 失败(%s)", esp_err_to_name(e));
+            }
+            e = lsm6ds3_fifo_disable(dev);
+            if (e != ESP_OK) {
+                ESP_LOGE(TAG, "回滚：FIFO 切 BYPASS 失败(%s)", esp_err_to_name(e));
+            }
+            imu_source_unlock_bus();
+        } else {
+            ESP_LOGE(TAG, "回滚：取总线锁超时，FIFO/INT1 可能仍开启");
+        }
         return ESP_ERR_NO_MEM;
     }
 
@@ -699,6 +735,11 @@ imu_source_status_t imu_source_get_status(void) {
     st.post_level_gt_pre = s_post_level_gt_pre;
     st.frame_pair_total = s_frame_pair_total;
     st.frame_pair_identical = s_frame_pair_identical;
+    st.seq_errors = s_seq_errors;
+    if (s_task != NULL) {
+        st.task_stack_hwm_bytes =
+            (uint32_t)uxTaskGetStackHighWaterMark(s_task) * (uint32_t)sizeof(StackType_t);
+    }
 
     return st;
 }

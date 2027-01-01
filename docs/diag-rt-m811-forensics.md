@@ -299,3 +299,71 @@ DIAG_RT 新增 `t_us`（`esp_timer_get_time()` 绝对 µs，用于精确窗口�
 - 明确不在封存范围（保持「未完全证明」，不阻塞封存）：旧版 `pub=41,361,385` 的
   完整因果链；FIFO 实芯片 100 vs 104Hz 的 ST 文档矛盾（已并列记录，不再据此推导结论）。
 - 后续如需改动 `imu_source` 排空/状态观测逻辑，视作新里程碑，不得以本轮封存为由跳过回归。
+
+---
+
+# M8-1.4 数据新鲜度与异常降级（2027-01-01）
+
+审计新发现（P1 新鲜度 + 3 项 P2 + P3 注释）经代码核实全部属实，作为新里程碑实施
+（不重开已封存的 M8-1.3.2 排空逻辑，不触碰 M7.1.6.2 计时框架）。
+
+## P1：FIFO 停止发布后旧样本仍被当新样本
+
+原主循环 `imu_source_get_latest(&smp, NULL)` 的 `ESP_OK` 只表示环形缓冲曾有数据；
+FIFO 停发后 `s_write_seq` 不为 0，旧帧被无限复用并继续 `imu_frame_cnt++`、
+`heartbeat_feed(HB_SENSOR_ATTITUDE)`，L3 假活告警永远不会触发。
+
+**关键设计约束（实证）**：FIFO 按 50 帧水印**突发发布**（~2 次/s，每批 ~50 帧），
+主循环 50 ms 取一次；`fresh` 只在新发布后的第一拍为真、两次突发之间为假。因此
+若直接照搬「`get_latest(...) == ESP_OK && fresh` 才处理」，姿态更新会从 20 Hz 掉到 ~2 Hz。
+
+**实现（`main/sensor_app.c`）**：
+
+- 新增 `IMU_SAMPLE_STALE_US = 1500 ms`（覆盖 1 个水印周期 ~500ms + 1s INT1 超时兜底 + 抖动）：
+  仅当 `now - smp.timestamp_us ≤ 1500ms` 才把最新样本当当前帧使用（零阶保持不变）；
+  超过阈值记录一次 E 级「IMU FIFO 样本超龄…暂停姿态更新」并不再计入 `imu_frame_cnt`，
+  恢复时记录 W 级「IMU FIFO 样本恢复更新」。
+- `HB_SENSOR_ATTITUDE` 在 FIFO 路径下**只在 `fresh==true`（有新发布）时喂**；
+  直读/启动期（`s_imu_fifo_ready==false`）仍每拍喂。FIFO 停发后由 `heartbeat_report`
+  按既有 2 s 预算报假活（实测告警延迟 2.0~3.0 s，含 1 Hz 汇报周期）。
+- `s_imu_fifo_ready==true` 后，超龄不再落入直读 SPI 兜底（新增条件 `&& !s_imu_fifo_ready`），
+  防止直读成功掩盖 FIFO 采集停滞；启动阶段/初始化失败时的直读回退保持不变。
+- 注：`smp.timestamp_us` 是软件发布时刻，非硬件采样时间戳；仅用于「多久没有新发布」。
+
+## P2 其余三项 + P3
+
+1. **`imu_sample_t.seq` 未赋值**：`ring_publish()` 现在把发布序号写入样本
+   （首帧 1、后续严格 +1，与 `s_published`/`s_write_seq` 一致），并内置自检计数
+   `seq_errors`（任何不连续计入），经 DIAG_RT `seq_err=` 输出。
+2. **FIFO 开启后任务创建失败未回滚**：`imu_source_init()` 任务创建失败分支现回滚硬件：
+   持总线锁清 `INT1_CTRL.FTH` 路由 → `lsm6ds3_fifo_disable()` 切 BYPASS →
+   `s_fifo_ok=false`、`s_running=false`；取锁失败记录 ERROR 并返回 `ESP_ERR_NO_MEM`。
+3. **FIFO 任务栈水位监控**：`imu_source_status_t` 新增 `task_stack_hwm_bytes`
+   （`uxTaskGetStackHighWaterMark(s_task) * sizeof(StackType_t)`），经 DIAG_RT
+   `imu_hwm=` 输出（字节，历史最低剩余），不新增任务。
+4. **过期注释**：`imu_source_task()` 函数头「优先级 4 高于主循环」更正为当前实际
+   「优先级 2 低于主循环 3，靠硬件 FIFO 容量与通知吸收短时延迟」，并标注历史背景。
+
+## 板测验收（ELF `2da381f520176925b536adf092567be79bc1698322f25040209ec4911abd4255`）
+
+- **正常运行 60 s**（`.workbuddy/log_m814_norm.txt`）：IMU 20 Hz 持续；
+  `dup=0/5704`、`ovf=0 err=0`、`seq_err=0`、`imu_hwm=1672 B`（4096 B 栈余量 40.8%）；
+  心跳 `hb_sensor_attitude` 稳定 ~2 次/s（fresh 喂狗节拍），无假活告警。
+- **FIFO 停发注入**（临时在采样任务 12~18 s 处 `vTaskDelay` 模拟停摆，验证后已删除补丁并
+  重新编译烧录正式 ELF；日志 `.workbuddy/log_m814_stall2.txt`）：
+  - `E (16201) MAIN: IMU FIFO 样本超龄（age=1510 ms > 1500 ms）：暂停姿态更新`；
+  - 1 Hz 采样率从 20 Hz 依次掉到 12→0 Hz（不再计旧帧）；
+  - `E (17651) HEARTBEAT: 【假活告警】hb_sensor_attitude 已停滞 2953 ms（阈值 2000 ms）`；
+  - 恢复发布后 `W IMU FIFO 样本恢复更新（age=37 ms）`、`HEARTBEAT 已恢复`、
+    健康位恢复 0x00、IMU 回到 20 Hz；全程无 panic/无重启。
+- **最终正式固件 40 s 复核**（`.workbuddy/log_m814_final.txt`，ELF 同 `2da381f5…`）：
+  `frames=3822`、`dup=0/3821`、`seq_err=0`、`imu_hwm=1668 B`、`ovf=0 err=0`、IMU 20 Hz。
+- 旁注：注入版测试第一次 capture 出现一次传感器异常启动（`int1_isr=0`、仅 1 s 超时兜底
+  唤醒、数据恒定 `dup=163/163`，持续 ~1 s 发布一次），再次冷启动即恢复正常，与本次
+  改动无关（属既有硬件状态偶发，未改变本轮判定）；该次数据亦被本门控记录留档。
+
+## 遗留
+
+- 阈值 1500 ms 为工程取值（覆盖 1s 超时兜底路径）；如需更快检出可另立专项评估。
+- 旧版 `pub=41,361,385` 维持「未完全证明」；M8-1.3.2 / M7.1.6.2 封存基线不变
+  （本轮新增改动为 M8-1.4，属新里程碑）。

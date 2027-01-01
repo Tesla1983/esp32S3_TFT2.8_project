@@ -92,6 +92,18 @@ static const char *TAG3 = "BUTTON";
 #define IMU_DT_MIN_S 0.001f
 #define IMU_DT_MAX_S 0.100f
 
+/* ── M8-1.4：FIFO 最新样本的新鲜度/过期门限 ──
+   FIFO 按 50 帧水印突发发布（100/104 Hz 下约每 480~500 ms 一批），主循环 50 ms
+   取一次最新样本 ⇒ 两次突发之间 fresh=false 是正常现象，不能按"每拍必须 fresh"
+   判定失效（否则姿态更新会掉到 ~2 Hz）。
+   因此采用两层判据：
+     · 姿态解算用"最新样本 + 零阶保持"，但仅当距上次发布 age ≤ 1500 ms；
+       超龄后不再把旧样本当新帧处理（不进姿态解算、不计帧、不再直读兜底）；
+     · 业务心跳 HB_SENSOR_ATTITUDE 只在 fresh（有新发布样本）或直读路径时喂，
+       FIFO 停发后由 heartbeat_report 按 2 s 预算报告假活。
+   阈值 1500 ms 覆盖 1 个水印周期(~500ms) + 1s INT1 超时兜底 + 调度抖动。 */
+#define IMU_SAMPLE_STALE_US (1500LL * 1000LL)
+
 /* 【第四梯队 · 去重】原先这里有一份与 `gui_draw.h` 的 `gui_clampf()`
    **逐字相同**的 `imu_clampf()`，而 gui_draw.h 的注释却写"全工程只有这一份
    实现"—— 两份实现是事实，那条注释不准确。本批删掉本文件这份，改用共享实现
@@ -167,6 +179,9 @@ static lsm6ds3_t *s_lsm6ds3 __attribute__((unused)) = NULL;
  *   失败无副作用），取到即置位 —— 让判据与判据的来源合一。
  */
 static volatile bool s_imu_fifo_ready = false;
+
+/* M8-1.4：FIFO 样本超龄（陈旧）状态，用于边沿日志（避免每拍刷屏）。仅主循环访问。 */
+static bool s_imu_stale_active = false;
 
 /**
  * @brief LSM6DS3 INT1（FIFO 水印到达）的 GPIO ISR。
@@ -1210,6 +1225,7 @@ static void sensor_display_task(void *pvParameters) {
       lsm6ds3_gyro_t gyro_cal;
       float chip_temp_c = 0.0f;
       bool have_frame = false;
+      bool imu_fresh = false; /* M8-1.4：FIFO 路径下本拍是否读到新发布样本 */
 
 #if APP_IMU_FIFO_SOURCE
       /* ── FIFO 路径（纯内存读，无 SPI、无阻塞、无锁）──
@@ -1234,29 +1250,55 @@ static void sensor_display_task(void *pvParameters) {
          取到就置位。这样"首次成功取到帧"既是判据本身、又是判据的来源。 */
       {
         imu_sample_t smp;
-        if (imu_source_get_latest(&smp, NULL) == ESP_OK) {
-          have_frame = true;
-          acc_cal.x_g = smp.accel_g[0];
-          acc_cal.y_g = smp.accel_g[1];
-          acc_cal.z_g = smp.accel_g[2];
-          gyro_cal.x_dps = smp.gyro_dps[0];
-          gyro_cal.y_dps = smp.gyro_dps[1];
-          gyro_cal.z_dps = smp.gyro_dps[2];
-          chip_temp_c = smp.chip_temp_c;
+        bool fresh = false;
+        if (imu_source_get_latest(&smp, &fresh) == ESP_OK) {
+          /* M8-1.4：只把"未超龄"的发布样本当作当前可用帧。
+             smp.timestamp_us 是软件处理并发布的时刻（非硬件采样时间戳），
+             用它判断"多久没有新发布"：>1500ms 视为 FIFO 发布已停滞。 */
+          const int64_t age_us = (int64_t)now_imu_us - smp.timestamp_us;
+          if (age_us <= IMU_SAMPLE_STALE_US) {
+            have_frame = true;
+            imu_fresh = fresh;
+            acc_cal.x_g = smp.accel_g[0];
+            acc_cal.y_g = smp.accel_g[1];
+            acc_cal.z_g = smp.accel_g[2];
+            gyro_cal.x_dps = smp.gyro_dps[0];
+            gyro_cal.y_dps = smp.gyro_dps[1];
+            gyro_cal.z_dps = smp.gyro_dps[2];
+            chip_temp_c = smp.chip_temp_c;
 
-          /* 首次取到帧 ⇒ 此刻才敢宣布"FIFO 路径真的可用"，
-             从下一拍起主循环彻底不再发 SPI。
-             置位必须**在成功取到数据之后**，这是本标志防"静默失效"的
-             关键（见其声明注释）：若 INT1 没接 / 任务没跑，这里永远
-             取不到帧，标志保持 false，自动回退直读，姿态不会冻结。 */
-          if (!s_imu_fifo_ready) {
-            s_imu_fifo_ready = true;
-            const imu_source_status_t st = imu_source_get_status();
-            ESP_LOGI(TAG,
-                     "IMU FIFO 路径确认可用（首帧已产出）：已发布 %u 帧、"
-                     "批读 %u 次、溢出 %u、错误 %u",
-                     (unsigned)st.published, (unsigned)st.batch_count,
-                     (unsigned)st.overrun_count, (unsigned)st.read_error_count);
+            if (s_imu_stale_active) {
+              s_imu_stale_active = false;
+              ESP_LOGW(TAG, "IMU FIFO 样本恢复更新（age=%lld ms）",
+                       (long long)(age_us / 1000));
+            }
+
+            /* 首次取到帧 ⇒ 此刻才敢宣布"FIFO 路径真的可用"，
+               从下一拍起主循环彻底不再发 SPI。
+               置位必须**在成功取到数据之后**，这是本标志防"静默失效"的
+               关键（见其声明注释）：若 INT1 没接 / 任务没跑，这里永远
+               取不到帧，标志保持 false，自动回退直读，姿态不会冻结。 */
+            if (!s_imu_fifo_ready) {
+              s_imu_fifo_ready = true;
+              const imu_source_status_t st = imu_source_get_status();
+              ESP_LOGI(TAG,
+                       "IMU FIFO 路径确认可用（首帧已产出）：已发布 %u 帧、"
+                       "批读 %u 次、溢出 %u、错误 %u",
+                       (unsigned)st.published, (unsigned)st.batch_count,
+                       (unsigned)st.overrun_count, (unsigned)st.read_error_count);
+            }
+          } else if (s_imu_fifo_ready) {
+            /* FIFO 路径已确认可用，但距上次发布已超过阈值：
+               不再把旧样本当新帧（不进姿态解算/不计帧/喂心跳），
+               由心跳 2s 预算与超龄日志暴露故障。 */
+            if (!s_imu_stale_active) {
+              s_imu_stale_active = true;
+              ESP_LOGE(TAG,
+                       "IMU FIFO 样本超龄（age=%lld ms > %lld ms）：暂停姿态更新，"
+                       "等待恢复",
+                       (long long)(age_us / 1000),
+                       (long long)(IMU_SAMPLE_STALE_US / 1000));
+            }
           }
         }
         /* 取不到（环缓还空着）⇒ have_frame 保持 false，本拍走直读兜底。
@@ -1280,7 +1322,11 @@ static void sensor_display_task(void *pvParameters) {
          超时取 50 ms（= 主循环一拍）：拿不到锁说明 FIFO 任务正忙，
          本拍跳过姿态更新即可（下一拍再说），**绝不能阻塞等待**，
          否则 I2C 的 1 s 超时叠加起来会把整拍拖长、拖垮采样率。 */
-      if (!have_frame) {
+      if (!have_frame
+#if APP_IMU_FIFO_SOURCE
+          && !s_imu_fifo_ready /* M8-1.4：FIFO 已确认可用后，超龄不得用直读兜底掩盖停滞 */
+#endif
+      ) {
 #if APP_IMU_FIFO_SOURCE
         const bool bus_locked = imu_source_lock_bus_ex(50u, IMU_LOCK_CALLER_SENSOR);
         if (bus_locked) {
@@ -1407,7 +1453,14 @@ static void sensor_display_task(void *pvParameters) {
               "hb_sensor_attitude ... did not reset the watchdog in time"
            —— 而阶段 2a 的任务级订阅此刻毫无反应（任务仍在 50ms 节拍里
            正常喂狗）。这正是"任务活着但业务已死"的假活场景。 */
-        heartbeat_feed(HB_SENSOR_ATTITUDE);
+        /* M8-1.4 P1：FIFO 路径只在"有新发布样本"时喂姿态心跳：
+           FIFO 按水印突发发布（~2 次/s），fresh 每次新发布会真一拍，
+           喂狗间隔约 500 ms 远小于 2 s 预算；若 FIFO 停发，最后一次喂狗后
+           2 s 由 heartbeat_report 报假活（不再被旧样本无限续命）。
+           直读路径/启动期（s_imu_fifo_ready=false）每拍是实采样本，仍每拍喂。 */
+        if (!s_imu_fifo_ready || imu_fresh) {
+          heartbeat_feed(HB_SENSOR_ATTITUDE);
+        }
       } else {
         /* 本拍没拿到可用的 IMU 数据。按**运行时**状态区分语义：
              · FIFO 路径已确认可用（s_imu_fifo_ready=true）：

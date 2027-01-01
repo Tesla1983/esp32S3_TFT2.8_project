@@ -248,7 +248,7 @@ typedef struct {
     float gyro_dps[3];  /**< [0]=X [1]=Y [2]=Z，单位 dps，**已扣驱动零偏** */
     float chip_temp_c;  /**< 芯片温度（℃）。见下方「关于温度」的说明 */
     int64_t timestamp_us; /**< 读出时刻（esp_timer µs） */
-    uint32_t seq;       /**< 全局递增帧序号（由计数器读出，非硬件时间戳） */
+    uint32_t seq;       /**< 全局递增帧序号（与发布计数一致，首帧 1，严格 +1；非硬件采样时间戳） */
 } imu_sample_t;
 
 /**
@@ -313,6 +313,9 @@ typedef struct {
     uint32_t post_level_gt_pre; /* 排空后 level_after > 排空前 level 的轮数（仅此含义，非「无水位失配」判据） */
     uint32_t frame_pair_total;  /* 相邻已发布帧原始六字对比总数（独立新鲜度取证） */
     uint32_t frame_pair_identical; /* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
+    /* ── M8-1.4 ── */
+    uint32_t seq_errors;        /* 发布序号自检错误数（应恒为 0；首帧 1，后续严格 +1） */
+    uint32_t task_stack_hwm_bytes; /* FIFO 采样任务栈历史最低剩余（字节，uxTaskGetStackHighWaterMark） */
 } imu_source_status_t;
 
 /* ══════════════════════════════════════════════════════════════════════════
