@@ -58,18 +58,79 @@ jobs:
           cp main/password.h.example main/password.h
           cp main/mqtt_secret.h.example main/mqtt_secret.h
 
+      - name: Install Blood 0.0.28 (pinned SHA256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/blood
+          curl -sSL --retry 5 --retry-delay 5 \
+            -o /tmp/blood-0.0.28-linux-x86_64.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood-0.0.28-linux-x86_64.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood-0.0.28-linux-x86_64.tar.gz -C /opt/blood
+          BLOOD=$(find /opt/blood -type f -name blood -perm -u+x | head -1)
+          test -n "$BLOOD"
+          "$BLOOD" --version
+          echo "BLOOD_BIN=$BLOOD" >> "$GITHUB_ENV"
+
+      - name: Install esp-clang esp-21.1.3_20260408 (SHA256 from toolchain.lock.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 单一来源：SHA256 从 tools/blood/toolchain.lock.json 读取（M3.1.1）
+          LOCK_SHA=$(python3 -c "import json;print(json.load(open('tools/blood/toolchain.lock.json'))['esp_clang']['sha256']['linux-x86_64'])")
+          TAG=$(python3 -c "import json;print(json.load(open('tools/blood/toolchain.lock.json'))['esp_clang']['version'])")
+          curl -sSL --retry 5 --retry-delay 5 -o /tmp/esp-clang.tar.xz \
+            "https://github.com/espressif/llvm-project/releases/download/${TAG}/clang-${TAG}-x86_64-linux-gnu.tar.xz"
+          echo "${LOCK_SHA}  /tmp/esp-clang.tar.xz" | sha256sum -c -
+          mkdir -p /opt/esp-clang
+          python3 -c "import tarfile; tarfile.open('/tmp/esp-clang.tar.xz').extractall('/opt/esp-clang')"
+          du -sh /opt/esp-clang
+
+      - name: Locate esp-clang and xtensa ar
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          CLANG=$(find /opt/esp-clang -path '*/bin/clang' \( -type f -o -type l \) | head -1)
+          AR=$(command -v xtensa-esp32s3-elf-ar || true)
+          if [ -z "${AR:-}" ]; then
+            AR=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -type f -name 'xtensa-esp32s3-elf-ar' 2>/dev/null | head -1 || true)
+          fi
+          test -n "$AR"; test -n "$CLANG"
+          echo "XTENSA_AR=$AR" >> "$GITHUB_ENV"
+          echo "ESP_CLANG=$CLANG" >> "$GITHUB_ENV"
+
+      - name: Build libblood.a (strict IR rewrite + rt surgery)
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          python tools/blood/build_esp32s3.py \
+            --blood "$BLOOD_BIN" \
+            --package tests/blood/probe \
+            --entry m1_probe.main \
+            --work .workbuddy/blood/build \
+            --out tests/blood/esp32s3_app/blood/libblood.a \
+            --clang "$ESP_CLANG" \
+            --ar "$XTENSA_AR"
+          ls -la tests/blood/esp32s3_app/blood/libblood.a
+
       - name: Build firmware
         shell: bash
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh"
           # 构建开关与仓库当前交付固件配置一致：
-          #   ③ EC11 测试屏 + ④ LoRa 信息屏开启；AUTOSHOW/MQTT/基准默认关闭
-          #   （见 main/CMakeLists.txt 顶部说明）
+          #   ③ EC11 测试屏 + ④ LoRa 信息屏开启；AUTOSHOW/MQTT/基准默认关闭；
+          #   2027-01-01 S3 起正式固件默认接入 Blood 影子旁路 ON 候选
+          #   （APP_LORA_SHADOW=1 / APP_LORA_CORE=1，见 docs/blood-shadow-bypass.md §15）
           idf.py \
             -DAPP_EC11_TEST=1 \
             -DAPP_EC11_AUTOSHOW=0 \
             -DAPP_LORA_TEST=1 \
+            -DAPP_LORA_SHADOW=1 \
+            -DAPP_LORA_CORE=1 \
             -DAPP_MQTT_REPORT=0 \
             -DAPP_RUN_LVGL_BENCHMARK=0 \
             build
@@ -99,7 +160,7 @@ jobs:
           run_id=${GITHUB_RUN_ID}
           built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           idf_version=v6.1 (espressif/idf:v6.1)
-          flags=APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0
+          flags=APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW=1 APP_LORA_CORE=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0
           credentials=placeholder (password.h.example / mqtt_secret.h.example)
           flash=python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 esp32S3_TFT2.8_project-${SAFE_VERSION}-merged.bin
           EOF

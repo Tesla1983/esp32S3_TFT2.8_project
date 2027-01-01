@@ -471,7 +471,8 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 - ON 冻结构建命令：
   `python .workbuddy/run_idf.py build -DAPP_LORA_SHADOW=1 -DAPP_LORA_TEST=1 -DAPP_LORA_SHADOW_SELFTEST=0 -DAPP_LORA_CORE=1`
   （Executor/consumer 默认值已是 core1/p2、core1/p1；如改过需显式传回）。
-- 交付默认仍为 **OFF**（`APP_LORA_SHADOW=0`），ON 为冻结候选方案，未自动接入产线。
+- 交付默认，S3 定稿时为 **OFF**（`APP_LORA_SHADOW=0`）；2027-01-01 晚按用户指示已将
+  ON 候选接入正式固件（正式固件默认 = ON，见 §15；OFF 仍可 `-DAPP_LORA_SHADOW=0` 回退）。
 
 ### 14.3 告警阈值与判定
 
@@ -502,10 +503,48 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 
 ### 14.4 里程碑状态与后续
 
-- S0/S1A/S1B/S2A/S2B/S3 **全部完成**；S3 结论：验收项满足，冻结 ON 候选方案，
-  默认交付保持 OFF。
+- S0/S1A/S1B/S2A/S2B/S3 **全部完成**；S3 结论：验收项满足，冻结 ON 候选方案。
+  2027-01-01 晚按用户指示将 ON 候选接入正式固件（默认 = ON，详见 §15；OFF 保留为回退）。
 - 未覆盖边界：`ok_rej`/`rej_ok` 真实流量 0 样本（需构造分歧帧）；`pl_max` 单次极值
   阈值口径按 §8 字面不适用（基线自身亦尖峰），已按均值 + tick 量级解释记录；
   旧版 `pub=41,361,385` 仍维持「未完全证明」。
-- 板上状态：已恢复 OFF 默认固件并 20 s 复核（`frames=1630 dup=0/1629 seq_err=0 ovf=0 err=0`，
-  `pl_avg=31µs`，LoRa ACK 正常，引导完成）。
+- 板上状态（S3 收尾时）：已恢复 OFF 默认固件并 20 s 复核（`frames=1630 dup=0/1629
+  seq_err=0 ovf=0 err=0`，`pl_avg=31µs`，LoRa ACK 正常，引导完成）；随后接入 ON 正式
+  固件的状态与验证见 §15。
+
+---
+
+## 15. 正式固件接入 ON 候选（2027-01-01）
+
+按用户指示，S3 定稿后将冻结的 ON 候选接入正式固件默认配置并验证：
+
+### 默认值变更
+
+- 根 `CMakeLists.txt`：`APP_LORA_SHADOW` 默认 `0 → 1`（正式固件启用 Shadow ON）；
+  `APP_LORA_CORE` 默认 `-1 → 1`（lora_task 显式 core1；其余 Exec/Cons 默认即 core1/p2、
+  core1/p1 不变）；`APP_LORA_SHADOW_SELFTEST` 仍默认 `0`（交付必须 0）。
+- `main/CMakeLists.txt`：`APP_LORA_TEST` 默认 `0 → 1`（ON 需要 LoRa 任务/④屏；CI 原本已显式传 1）。
+- 回退：`-DAPP_LORA_SHADOW=0` 重编即 OFF 基线（无 Blood 符号，ELF 基线 `1bf40ce3…`）；
+  `-DAPP_LORA_TEST=0` 时影子初始化自动禁用（`LORASH: APP_LORA_SHADOW=1 但 APP_LORA_TEST=0`）。
+- `.github/workflows/firmware.yml`：CI 构建前增加 Blood 0.0.28 / esp-clang 21.1.3 安装 +
+  `tools/blood/build_esp32s3.py` 生成 `libblood.a`（与 `blood.yml` 同锁定 SHA256），
+  build 开关补 `APP_LORA_SHADOW=1 APP_LORA_CORE=1`（否则干净 clone 缺 libblood.a 会 FATAL）。
+
+### 正式固件验证（2027-01-01 21:0x）
+
+- 构建：`python .workbuddy/run_idf.py build -DAPP_LORA_SHADOW=1 -DAPP_LORA_TEST=1 -DAPP_LORA_CORE=1 -DAPP_LORA_SHADOW_SELFTEST=0`
+  （其余默认 EXEC core1/p2、CONS core1/p1）；**ELF SHA256 = `ad7c268384584039e58628a3eee7786f5002ff0a2c51dc225038e890147b04ea`**（与冻结候选 `2bb7528a…` 代码一致，
+  哈希差异来自 git 版本字符串随 S3 提交前进）。已烧录至板。
+- 60 s 接入验证（日志 `.workbuddy/log_formal_on_verify.txt`）：
+  - `app_init` ELF `ad7c26838…`；`lora_task 运行记录：core=1 prio=3 stack=3072 cfg_core=1`；
+    `LORASH: 影子旁路就绪：静态队列 16 深、消费者 core1/p1、stack 4096 B；Executor 初始化+smoke test 通过`。
+  - 影子：`prod=98 proc=98 drop=0 dis=0 qmax=1 | ok_ok=98 rej_rej=0 ok_rej=0 rej_ok=0 fdiff=0 trap=0 execfail=0 | why_*=0 unk_type=0 sh_hwm=3032`
+  - Executor：`ex_n=100 ex_done=100 ex_fail=0 ex_traps=0 ex_hwm=11484 | ex_wait_avg=16 ex_exec_avg=65 ex_e2e_avg=486 ex_notify_avg=37 | inflight_max=1 qpend_max=0`
+  - C 干扰：`pl_n=294 pl_avg=36µs pl_max=172µs | uart_reads=211 uart_gap_max=1029524µs uart_buf_max=33`
+  - LoRa 真实流量：ROUND 8/9 `TX=80/90 ACK=80/90 RETRY=0 FAIL=0 CRC_ERR=0 DUP=0 THIS=10/10`
+  - IMU：`int1_isr=112`（≈2/s）、`frames=5808`（≈104/s 口径正常）、`dup=0/5807`、`seq_err=0`、`ovf=0 err=0`、`imu_hwm=1912 B`。
+  - 启动期 LSM6DS3：既有偶发硬件慢启动 —— attempt 1/2 `300ms 内未达完整帧 6 字`（ST2=0x10, DIFF=0），
+    attempt 3 按 EV_BOOT 流程自愈成功（`BOOT 完成证据：EV_BOOT 1→0（第 5 ms）`，`fifo_start 成功（尝试 3），总耗时 850ms`）；
+    与 ON 影子无关（S2B 2h 长稳同样硬件路径曾正常），IMU 首帧 456ms。
+- 结论：ON 候选已接入正式固件默认构建并通过 60 s 接入验证；板上运行正式 ON 固件
+  （ELF `ad7c2683…`）。后续任何开关/调度/驱动变更须按里程碑重新回归（S2B 类长稳复跑）。

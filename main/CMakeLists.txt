@@ -19,21 +19,22 @@ set(APP_EC11_AUTOSHOW "0" CACHE STRING
     "诊断用：上电自动切到 ③ EC11 测试屏一次（正常保持 0）")
 
 # ── TP1110-MK20 LoRa / UART1 自检 + ④ 信息屏（2026-11-14）──────────────
-# 默认 0 ⇒ lora_probe.c / gui_lora.c 编进来但只是空 stub：不占 UART1、
-# 不建任务、不建屏 ⇒ 已验收固件的运行行为逐字节不变。
-# 打开：idf.py -DAPP_LORA_TEST=1 build
+# 默认 1（2027-01-01 起正式固件含 LoRa 链路与 Blood 影子旁路；见 docs/blood-shadow-bypass.md S3）：
+#   lora_probe.c / gui_lora.c 编译真实任务与④信息屏，UART1(GPIO17/18) 被占用。
+# 回退关闭：idf.py -DAPP_LORA_TEST=0 build（空 stub，不占 UART1、不建任务/屏，行为同旧 OFF）。
 # 接线：GPIO17(U1TXD)→模块 AT_RXD / GPIO18(U1RXD)←AT_TXD / GPIO16→RST
 #       🔴 RST 本轮保持高阻不驱动；VCC 仅 3.3V；先装天线。
 #       🔴 两个文件**无条件**进 SRCS、宏**无条件**定义 0/1、
 #          esp_driver_uart **无条件**进依赖表：与 EC11 同样的理由
 #          （条件 SRCS / 条件 requires 在增量重配时不刷新，见下方注释）。
-set(APP_LORA_TEST "0" CACHE STRING
-    "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认关闭，不改变既有行为）")
+set(APP_LORA_TEST "1" CACHE STRING
+    "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认 1=正式固件；0=空 stub 回退）")
 
-# ── M8-1.5 Blood LoRa 接收链影子旁路（2027-01-01，默认 0）───────────────
-# 默认 0 ⇒ lora_shadow.c 为空 stub（OFF 不引入 blood_bridge/libblood.a 链接与符号，
-#           不改变默认固件行为）；打开需连 APP_LORA_TEST=1 与真实 LoRa 硬件。
-# 设计见 docs/blood-shadow-bypass.md（S0=开关+空 stub+调用点接入）。
+# ── M8-1.5 Blood LoRa 接收链影子旁路（2027-01-01，默认 1=正式固件 ON 候选）──
+# 2027-01-01 S3 定稿后正式固件默认接入 ON 候选（调度：lora core1/p3 + Executor
+# core1/p2 + consumer core1/p1；S2B 2h 长稳通过）。
+# 回退 OFF：-DAPP_LORA_SHADOW=0 重编（lora_shadow.c 空 stub、不链接 blood_bridge/
+#           libblood.a、无 Blood 符号；OFF 基线 ELF 1bf40ce3…）。
 # APP_LORA_SHADOW CACHE 变量已在根 CMakeLists.txt（project() 之前）定义，供 blood_bridge
 # 组件与 main 共同读取（避免组件依赖图缓存看不到主组件后设的变量）。
 set(APP_LORA_SHADOW_LIBBLOOD "${CMAKE_SOURCE_DIR}/tests/blood/esp32s3_app/blood/libblood.a"
@@ -149,7 +150,7 @@ if(APP_LORA_SHADOW)
     # Executor 调度参数（core1/p2，非默认 p6）由 blood_bridge 组件内部在 APP_LORA_SHADOW=1
     # 时以编译宏注入。
     target_link_libraries(${COMPONENT_LIB} INTERFACE "${APP_LORA_SHADOW_LIBBLOOD}")
-    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（S1A）；libblood=${APP_LORA_SHADOW_LIBBLOOD}")
+    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（正式固件 ON 候选，S3 定稿）；libblood=${APP_LORA_SHADOW_LIBBLOOD}")
 else()
     message(STATUS "APP_LORA_SHADOW=OFF：影子旁路不编译，不链接 Blood、OFF 固件行为不变")
 endif()
