@@ -106,11 +106,15 @@ extern "C" {
  * 合法档位只有 10/25/50/100/200/400/800（**与传感器 ODR 不是同一套编码**，
  * 详见 IMU_SOURCE_SENSOR_ODR_HZ 的说明）。
  *
- * ⚠️ 名义 100 Hz ≠ 硬件实际 104 Hz（M8-1.3.1 澄清）：
- *   `LSM6DS3_ODR_FIFO_100HZ` = 0x20 ⇒ FIFO_CTRL5.ODR_FIFO[3:0] = 0100，
- *   按 LSM6DS3 官方数据手册该编码的实际速率是 **104 Hz**。
- *   因此本项目所有"100 Hz"字样指名义配置，硬件上限与稳态发布率
- *   应对齐 104 Hz（50 帧水印 ⇒ 理论 104/50 = 2.08 次/s 通知）。
+ * ⚠️ FIFO 速率口径（M8-1.3.2 核对）：`LSM6DS3_ODR_FIFO_100HZ` = 0x20 ⇒
+ *   FIFO_CTRL5.ODR_FIFO[3:0] = 0100。ST 文档对该编码存在口径差异：
+ *     · 原版 LSM6DS3 数据手册 DocID026899 Rev 8 Table 35：0100 = 104 Hz；
+ *     · 原版 LSM6DS3 AN4650 DocID027415 Rev 1 Table 62：0100 = 100 Hz；
+ *     · LSM6DS3TR-C 数据手册 DocID030071 Rev 3 Table 41：0100 = 104 Hz。
+ *   宏名中的 "100HZ" 只是历史命名/名义配置；本板实测稳态约 103.8 帧/s，
+ *   与 104 Hz 档一致。表注：若传感器 ODR 低于所选 FIFO ODR，FIFO ODR
+ *   会被限制为该传感器 ODR。传感器 ODR 配 104 Hz、水印 50 帧 ⇒
+ *   理论通知率 104/50 ≈ 2.08 次/s（按 AN4650 的 100 Hz 口径为 2.00 次/s）。
  *
  * 取 100 Hz 的理由：
  *   · 相对主循环的 20 Hz 有 5 倍余量 —— **这是"取最新帧"能成立的前提**：
@@ -306,7 +310,7 @@ typedef struct {
     uint16_t ovr_last_diff;     /* 出现 OVR 上升沿时的 DIFF_FIFO 原始值 */
     uint32_t post_status_error; /* 排空后 lsm6ds3_fifo_status 失败次数（M8-1.3.1） */
     uint32_t level_before_max;  /* 排空前水位峰值（字） */
-    uint32_t level_mismatch;    /* 排空后 level_after > level_before 的轮数（期间新灌数） */
+    uint32_t post_level_gt_pre; /* 排空后 level_after > 排空前 level 的轮数（仅此含义，非「无水位失配」判据） */
     uint32_t frame_pair_total;  /* 相邻已发布帧原始六字对比总数（独立新鲜度取证） */
     uint32_t frame_pair_identical; /* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
 } imu_source_status_t;

@@ -82,7 +82,8 @@ typedef struct {
      *               含执行器写回结果/栈采样/统计/xSemaphoreGive/调用方恢复与
      *               计时开销，**不是纯调度唤醒延迟**
      * notify      = 真正的 signal→resume：xSemaphoreGive 前 → xSemaphoreTake 返回后
-     * e2e         = blood_executor_run 入口 → 返回前
+     * e2e         = blood_executor_run 入口 → 调用方从 xSemaphoreTake 恢复瞬间
+     *               （不含之后的结果复制、统计更新、归还空闲槽位）
      * inflight_max    = 执行器 dequeue 时观察到的在途请求数（执行中 + 队列等待中）
      * queue_pending_max = 同次采样中纯等待的请求**数量**（不是微秒耗时；M7.1.6.1 更名） */
     uint32_t n_samples;

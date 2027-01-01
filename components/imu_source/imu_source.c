@@ -155,7 +155,7 @@ static int64_t s_last_publish_us = 0;
 /* ── M8-1.3.1 独立取证：排空后状态错误 + 批次水位/样本新鲜度 ── */
 static uint32_t s_post_status_error = 0u;   /* 排空后 lsm6ds3_fifo_status 失败次数 */
 static uint32_t s_level_before_max = 0u;    /* 排空前水位峰值（字） */
-static uint32_t s_level_mismatch = 0u;      /* level_after > level_before 的轮次（排空期间新灌数） */
+static uint32_t s_post_level_gt_pre = 0u;   /* 排空后 level_after > 排空前 level 的轮数（仅此含义，非完整水位一致性判据） */
 static uint32_t s_frame_pair_total = 0u;    /* 批内相邻原始帧对比总数（独立新鲜度取证） */
 static uint32_t s_frame_pair_identical = 0u;/* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
 
@@ -464,7 +464,7 @@ static void imu_source_task(void *arg) {
                     s_fifo_last_level_raw = level_after;
                     s_last_level = level_after;
                     if (level_after > s_max_level) s_max_level = level_after;
-                    if (level_after > level) s_level_mismatch++;
+                    if (level_after > level) s_post_level_gt_pre++;
                     /* 两个快照统一 OVR/FULL 观测，由 s_ovr_prev 去重，
                        避免排空后溢出被漏计或同一事件重复计数。 */
                     fifo_observe_status((uint8_t)((status_after >> 8) & 0xFFu), level_after);
@@ -696,7 +696,7 @@ imu_source_status_t imu_source_get_status(void) {
     st.ovr_last_diff = s_ovr_last_diff;
     st.post_status_error = s_post_status_error;
     st.level_before_max = s_level_before_max;
-    st.level_mismatch = s_level_mismatch;
+    st.post_level_gt_pre = s_post_level_gt_pre;
     st.frame_pair_total = s_frame_pair_total;
     st.frame_pair_identical = s_frame_pair_identical;
 

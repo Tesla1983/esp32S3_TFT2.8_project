@@ -42,6 +42,7 @@ typedef struct {
     int64_t submit_us;         /* M7.1.5：提交时刻（esp_timer_get_time） */
     int64_t start_us;          /* M7.1.5：执行器取到请求的时刻 */
     int64_t notify_us;         /* M7.1.6.1：xSemaphoreGive 前的时刻 */
+    int64_t call_start_us;     /* M7.1.6.2：紧邻 blood_bridge_call 前的时刻 */
     uint32_t exec_us;          /* M7.1.6：纯 Blood 执行耗时，供调用方扣减 */
 } exec_req_t;
 
@@ -63,8 +64,9 @@ static void executor_task(void *arg)
         uint32_t queued = (uint32_t)uxQueueMessagesWaiting(s_req_q);
         uint32_t inflight = queued + 1u; /* 含本请求（正在执行） */
         blood_bridge_trap_info_t ti;
+        req->call_start_us = esp_timer_get_time(); /* M7.1.6.2：剔除排队深度采样开销 */
         int rc = blood_bridge_call(req->fn, req->arg, &ti);
-        uint32_t exec_us = (uint32_t)(esp_timer_get_time() - start_us); /* 纯 Blood 执行 */
+        uint32_t exec_us = (uint32_t)(esp_timer_get_time() - req->call_start_us); /* 纯 Blood 执行 */
         req->exec_us = exec_us;
         req->rc = rc;
         req->info = ti;
