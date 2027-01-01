@@ -360,3 +360,31 @@ exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
 2. core0 三负载（Wi-Fi 单独 / USB 单独 / Wi-Fi+USB）基线与长尾差异；
 3. 最后接真实 LoRa 接收旁路（C 正常接收校验后复制帧→非阻塞有界队列→Blood；
    记录 produced/dropped/processed、队列最大水位、Executor 等待耗时、C 主链接收处理时间变化）。
+
+---
+
+# M7.1 性能优化（2027-01-01，M7.1.1-M7.1.4 完成）
+
+## 结论
+
+- **正式 CRC 实现切换为 16 项半字节查表**（`lproto_crc16`）：64B 15→11µs（-27%），
+  build 19→14µs、parse 20→15µs（同口径随 CRC 同步改善）。
+- **ABBA 交错基线**（C/Blood 交替、6 轮中位数、多载荷 8/16/32/64B）：
+  crc64 C=7µs vs Blood=11µs ⇒ **差距从 4-7.5× 收窄到 ~1.6×**。
+- 无分支掩码版实测 16µs 反而更慢，弃用（保留导出作 A/B 记录）。
+- 逐位版保留为 `blood_lp_crc16_bit` 参照实现（回归差分锚点）。
+
+## 验收
+
+- 1200 帧伪随机载荷 × 3 变体与 C `lp_crc16` 逐帧差分全等（sink 全等）；
+- build/parse 全量 M7 差分、CONC 16000/16000、EXEC 1200、M6 200 全过；
+- 唯一 FAIL 为已知 std.Map Xtensa 缺陷（未变）；
+- 测试固件 ELF `见 .workbuddy/log_m71_final.txt`；主固件已恢复。
+
+## 方法论记录
+
+- 基准必须 ABBA 交错：单轮顺序测量会把 icache/时序漂移算进某个实现
+  （实测同一 C 函数顺序测 4µs、交错测 9-11µs）。
+- C 参照必须用 CMakeLists 单独 -O2 的 `lp_crc16`，app 内联函数按 -Og 编译会虚增 16 倍。
+- Blood 前端可达性：`--emit ir` 以 `main()` 为根，新增 @export 必须在 main() 内
+  触达，否则对象文件不含该符号（链接期 undefined reference）。

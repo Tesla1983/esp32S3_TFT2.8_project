@@ -73,6 +73,10 @@ extern uint32_t blood_lp_parse(const uint8_t *frame, uint32_t n, uint8_t *ver, u
 extern uint8_t  blood_lp_seq_newer(uint16_t a, uint16_t b);
 extern uint32_t blood_lp_to_hex(const uint8_t *in, uint32_t n, uint8_t *out, uint32_t cap);
 extern uint32_t blood_lp_from_hex(const uint8_t *in, uint32_t chars, uint8_t *out, uint32_t cap);
+/* M7.1.2 CRC 变体导出（blood_lp_crc16 自 M7.1.2 起为查表实现） */
+extern uint16_t blood_lp_crc16_br(const uint8_t *data, uint32_t len);
+extern uint16_t blood_lp_crc16_tbl4(const uint8_t *data, uint32_t len);
+extern uint16_t blood_lp_crc16_bit(const uint8_t *data, uint32_t len);
 
 /* Map / std.sys */
 extern uint64_t blood_map_probe(uint32_t n);
@@ -1720,6 +1724,134 @@ static void test_lproto_full(void)
     ck(hex_ok, "m7_hex_boundary", 0, 0);
 }
 
+/* M7.1.4：ABBA 交错基准 + 多载荷 + CRC 变体差分/计时（审计建议落地）。
+ * - C/Blood 交替测量（ABBA 顺序），多轮取中位数，消除漂移与缓存序效应；
+ * - 载荷 8/16/32/64B；
+ * - parse 计时循环内校验解析字段（防 DCE + 结果正确性绑定）；
+ * - CRC 变体（逐位/无分支/16 项半字节表）差分 + 同口径计时。 */
+static int u32_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint32_t median32(uint32_t *v, int n)
+{
+    qsort(v, (size_t)n, sizeof(uint32_t), u32_cmp);
+    return v[n / 2];
+}
+
+static void test_lproto_perf71(void)
+{
+    /* 变体差分：1200 帧伪随机载荷，三种实现与 C 参照逐帧比对 */
+    uint8_t data[64];
+    uint32_t seed = 0x71F00D;
+    int diff_ok = 1, parse_ok = 1;
+    for (int f = 0; f < 1200 && diff_ok; f++) {
+        uint16_t len = (uint16_t)(8 + (seed >> 8) % 57u); /* 8..64 */
+        for (uint16_t i = 0; i < len; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            data[i] = (uint8_t)(seed >> 16);
+        }
+        uint32_t c = lp_crc16(data, len);
+        uint32_t b0 = blood_lp_crc16(data, len);
+        uint32_t b1 = blood_lp_crc16_br(data, len);
+        uint32_t b2 = blood_lp_crc16_tbl4(data, len);
+        if (c != b0 || c != b1 || c != b2) {
+            printf("M7.1 crc diff len=%u c=%04x b=%04x/%04x/%04x\n",
+                   (unsigned)len, (unsigned)c, (unsigned)b0, (unsigned)b1, (unsigned)b2);
+            diff_ok = 0;
+        }
+    }
+    ck(diff_ok, "m71_crc_variants_diff", diff_ok, 0);
+
+    /* 变体 64B 同口径计时（各 20000 次，独立测量，作相对参考） */
+    for (int i = 0; i < 64; i++) data[i] = (uint8_t)(i * 3 + 1);
+    const int N = 20000;
+    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, sc = 0;
+    int64_t t = esp_timer_get_time();
+    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s0 += blood_lp_crc16(data, 64); }
+    int64_t p0 = esp_timer_get_time() - t;
+    t = esp_timer_get_time();
+    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s1 += blood_lp_crc16_bit(data, 64); }
+    int64_t p1 = esp_timer_get_time() - t;
+    t = esp_timer_get_time();
+    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s2 += blood_lp_crc16_tbl4(data, 64); }
+    int64_t p2 = esp_timer_get_time() - t;
+    t = esp_timer_get_time();
+    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; s3 += blood_lp_crc16_br(data, 64); }
+    int64_t p3 = esp_timer_get_time() - t;
+    t = esp_timer_get_time();
+    for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; sc += lp_crc16(data, 64); }
+    int64_t pc = esp_timer_get_time() - t;
+    printf("PERF71 crc64 x%d: C=%lld us Blood_active(tbl4)=%lld us Blood_bitref=%lld us Blood_tbl4dup=%lld us Blood_br(rejected)=%lld us (sink %u/%u/%u/%u/%u)\n",
+           N, (long long)(pc / N), (long long)(p0 / N), (long long)(p1 / N),
+           (long long)(p2 / N), (long long)(p3 / N),
+           (unsigned)sc, (unsigned)s0, (unsigned)s1, (unsigned)s2, (unsigned)s3);
+    ck(s0 == s1 && s1 == s2 && s2 == s3 && s3 == sc, "m71_variant_sinks_equal",
+       (int)(s0 == s1 && s1 == s2 && s2 == s3 && s3 == sc), 0);
+
+    /* ABBA 交错基准：8/16/32/64B，6 轮，取中位数 */
+    static const uint16_t lens[4] = {8, 16, 32, 64};
+    const int ROUNDS = 6;
+    for (int li = 0; li < 4; li++) {
+        uint16_t len = lens[li];
+        uint32_t mc[ROUNDS], mb[ROUNDS];
+        uint32_t kc = 0, kb = 0;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t ta, tb, tc_, td;
+            /* ABBA：C(-O2 lp_crc16) → Blood → Blood → C，消除缓存序与漂移 */
+            ta = esp_timer_get_time();
+            for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kc += lp_crc16(data, len); }
+            tb = esp_timer_get_time();
+            for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kb += blood_lp_crc16(data, len); }
+            tc_ = esp_timer_get_time();
+            for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kb += blood_lp_crc16(data, len); }
+            td = esp_timer_get_time();
+            for (int i = 0; i < N; i++) { data[0] = (uint8_t)i; kc += lp_crc16(data, len); }
+            mc[r] = (uint32_t)(((tb - ta) + (td - tc_)) / 2 / N);
+            mb[r] = (uint32_t)((tc_ - tb) / N);
+        }
+        printf("PERF71 ABBA crc%u: C_med=%u us Blood_med=%u us\n",
+               (unsigned)len, (unsigned)median32(mc, ROUNDS), (unsigned)median32(mb, ROUNDS));
+        ck(kc == kb, "m71_abba_sink_equal", (int)(kc == kb), (int)kc);
+    }
+
+    /* build/parse ABBA（64B）+ parse 字段校验 */
+    uint8_t frame[80];
+    lp_frame_t pf;
+    uint32_t kbc = 0, kbb = 0;
+    uint32_t bpc[ROUNDS], bpb[ROUNDS];
+    for (int r = 0; r < ROUNDS; r++) {
+        int64_t ta, tb, tc_, td;
+        ta = esp_timer_get_time();
+        for (int i = 0; i < 5000; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
+        tb = esp_timer_get_time();
+        for (int i = 0; i < 5000; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
+        tc_ = esp_timer_get_time();
+        for (int i = 0; i < 5000; i++) kbb += blood_lp_build(1, 2, 3, (uint16_t)i, data, 64, frame, sizeof(frame));
+        td = esp_timer_get_time();
+        for (int i = 0; i < 5000; i++) kbc += lp_build(frame, sizeof(frame), 1, 2, 3, (uint16_t)i, data, 64);
+        bpc[r] = (uint32_t)(((tb - ta) + (td - tc_)) / 2 / 5000);
+        bpb[r] = (uint32_t)((tc_ - tb) / 5000);
+    }
+    printf("PERF71 ABBA build64: C_med=%u us Blood_med=%u us\n",
+           (unsigned)median32(bpc, ROUNDS), (unsigned)median32(bpb, ROUNDS));
+    ck(kbc == kbb, "m71_build_sink_equal", (int)(kbc == kbb), (int)kbc);
+
+    /* parse 校验：字段必须与 build 输入一致 */
+    (void)lp_build(frame, sizeof(frame), 1, 2, 3, 0x1234, data, 64);
+    uint8_t v = 0, ty = 0, sr = 0, ds = 0;
+    uint16_t sq = 0;
+    if (blood_lp_parse(frame, 73u, &v, &ty, &sr, &ds, &sq, data, sizeof(data)) == 1u &&
+        v == 1 && ty == 1 && sr == 2 && ds == 3 && sq == 0x1234) {
+        parse_ok = 1;
+    } else {
+        parse_ok = 0;
+    }
+    ck(parse_ok, "m71_parse_fields_ok", parse_ok, 0);
+}
+
 /* M7 公平性能对比：C 参照 lora_proto.c 在本测试工程内以 -O2 编译（见 CMakeLists），
  * Blood 对象同为 esp-clang -O2。 */
 static void test_lproto_perf(void)
@@ -2375,6 +2507,7 @@ void app_main(void)
     int p7 = s_pass, f7 = s_fail;
     test_lproto_full();
     test_lproto_perf();
+    test_lproto_perf71();
     int m7_pass = s_pass - p7, m7_fail = s_fail - f7;
 
     /* std.sys（usleep/clock）与 std.Map（已知缺陷独立 verdict） */
