@@ -466,3 +466,28 @@ M7.1.6.2 口径收尾（复审后）：`exec_us` 起点改到新增的 `call_sta
 （即上述残差）除执行完成后开销外，还包含 `start_us → call_start_us`
 之间的少量执行器准备时间。日志
 `.workbuddy/log_m7161.txt`；测量框架封存。
+
+## M7.1.6.2 封存（2027-01-01）
+
+**状态：正式封存，冻结改动**（审计认可 `call_start_us` 边界、`e2e` 定义与
+`notify_us` 测量，明确「不再继续做性能优化」）。
+
+- 代码基线：`e68f5fa`（`components/blood_bridge/blood_executor.c`、`blood_bridge.h`）；
+  文档基线：`a34ab78`。
+- 复测数据（`tests/blood/esp32s3_app`，日志 `.workbuddy/log_m7162.txt`，
+  3200 作业 `pass=3200 fail=0 traps=0`，唯一 FAIL 为已知 std.Map 缺陷）：
+
+| 提交者 | pool | wait avg/max | exec avg/max | residual avg | notify avg/max | e2e avg/max | inflight / pending |
+|---|---|---|---|---|---|---|---|
+| 1 | 4 µs | 12 / 18 µs | 537 / 2386 µs | 300 µs | 39 / 99 µs | 854 / 2756 µs | 1 / 0 |
+| 3 | 4 µs | 12 / 18 µs | 531 / 2450 µs | 2036 µs | 1775 / 5757 µs | 2584 / 7829 µs | 1 / 0 |
+
+- 指标口径封版：`exec_us` = `call_start_us → blood_bridge_call 返回`；
+  `e2e` = `blood_executor_run` 入口 → 调用方从 `xSemaphoreTake` 恢复瞬间；
+  `post_exec_residual` = `e2e − pool − wait − exec`（含 `start_us→call_start_us`
+  准备时间、写回/栈采样/统计/通知/恢复）；`notify_us` = `xSemaphoreGive` 前 →
+  `xSemaphoreTake` 返回后独立计时；`queue_pending_max` 为请求数量（非 µs）。
+- 最终结论：单执行器串行化无队列积压（`inflight_max=1`、`queue_pending_max=0`），
+  3 提交者 e2e 增量主要来自完成通知→调用方恢复的调度延迟（notify avg 1775 µs，
+  占 residual 2036 µs 的 87%），执行器侧排队 `wait_avg=12 µs`。
+- 后续变更视作新里程碑，须重新跑 ABBA 性能基准与 3200 作业验收。
