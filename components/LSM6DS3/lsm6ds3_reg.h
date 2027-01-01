@@ -264,7 +264,7 @@ extern "C" {
 #define LSM6DS3_ODR_FIFO_10HZ            0x08u
 #define LSM6DS3_ODR_FIFO_25HZ            0x10u
 #define LSM6DS3_ODR_FIFO_50HZ            0x18u
-#define LSM6DS3_ODR_FIFO_100HZ           0x20u
+#define LSM6DS3_ODR_FIFO_100HZ           0x20u   /* 名义 100Hz；ODR_FIFO=0100 实际 104Hz（LSM6DS3 datasheet） */
 #define LSM6DS3_ODR_FIFO_200HZ           0x28u
 #define LSM6DS3_ODR_FIFO_400HZ           0x30u
 #define LSM6DS3_ODR_FIFO_800HZ           0x38u

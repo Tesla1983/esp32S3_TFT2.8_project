@@ -41,6 +41,7 @@ typedef struct {
     SemaphoreHandle_t done;
     int64_t submit_us;         /* M7.1.5：提交时刻（esp_timer_get_time） */
     int64_t start_us;          /* M7.1.5：执行器取到请求的时刻 */
+    int64_t notify_us;         /* M7.1.6.1：xSemaphoreGive 前的时刻 */
     uint32_t exec_us;          /* M7.1.6：纯 Blood 执行耗时，供调用方扣减 */
 } exec_req_t;
 
@@ -82,7 +83,8 @@ static void executor_task(void *arg)
                            ? (uint32_t)(start_us - req->submit_us) : 0u;
         if (s_stats.n_samples == 0u) {
             s_stats.pool_min_us = s_stats.wait_min_us = s_stats.exec_min_us =
-                s_stats.comp_min_us = s_stats.e2e_min_us = UINT32_MAX;
+                s_stats.residual_min_us = s_stats.notify_min_us =
+                s_stats.e2e_min_us = UINT32_MAX;
         }
         if (wait_us > s_stats.wait_max_us) s_stats.wait_max_us = wait_us;
         if (wait_us < s_stats.wait_min_us) s_stats.wait_min_us = wait_us;
@@ -91,9 +93,10 @@ static void executor_task(void *arg)
         s_stats.wait_sum_us += wait_us;
         s_stats.exec_sum_us += exec_us;
         if (inflight > s_stats.inflight_max) s_stats.inflight_max = inflight;
-        if (queued > s_stats.queue_wait_max) s_stats.queue_wait_max = queued;
+        if (queued > s_stats.queue_pending_max) s_stats.queue_pending_max = queued;
         s_stats.n_samples++;
         taskEXIT_CRITICAL(&s_stats_mux);
+        req->notify_us = esp_timer_get_time(); /* M7.1.6.1：通知发出前瞬间 */
         xSemaphoreGive(req->done);
     }
 }
@@ -256,25 +259,33 @@ int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t
         return 0;
     }
     (void)xSemaphoreTake(req->done, portMAX_DELAY);
+    const int64_t resume_us = esp_timer_get_time(); /* M7.1.6.1：调用方恢复瞬间 */
     int rc = req->rc;
     if (info) *info = req->info;
-    /* M7.1.6：分段统计（pool / wait / exec / completion / e2e） */
+    /* M7.1.6 / M7.1.6.1：分段统计（pool / wait / exec / residual / notify / e2e） */
     taskENTER_CRITICAL(&s_stats_mux);
     uint32_t pool_us = (uint32_t)(req->submit_us - entry_us);
-    uint32_t e2e_us = (uint32_t)(esp_timer_get_time() - entry_us);
+    uint32_t e2e_us = (uint32_t)(resume_us - entry_us);
     if (pool_us > s_stats.pool_max_us) s_stats.pool_max_us = pool_us;
     if (pool_us < s_stats.pool_min_us) s_stats.pool_min_us = pool_us;
     s_stats.pool_sum_us += pool_us;
     if (e2e_us > s_stats.e2e_max_us) s_stats.e2e_max_us = e2e_us;
     if (e2e_us < s_stats.e2e_min_us) s_stats.e2e_min_us = e2e_us;
     s_stats.e2e_sum_us += e2e_us;
-    /* completion_wakeup = e2e - pool - wait - exec（逐样本精确扣减） */
+    /* post_exec_residual = e2e - pool - wait - exec（逐样本精确扣减的残差，
+     * 含写回/栈采样/统计/通知与恢复，不能等同于纯唤醒延迟） */
     uint32_t w = (req->start_us > req->submit_us) ? (uint32_t)(req->start_us - req->submit_us) : 0u;
-    uint32_t comp = (e2e_us > pool_us + w + req->exec_us)
-                    ? (e2e_us - pool_us - w - req->exec_us) : 0u;
-    if (comp > s_stats.comp_max_us) s_stats.comp_max_us = comp;
-    if (comp < s_stats.comp_min_us) s_stats.comp_min_us = comp;
-    s_stats.comp_sum_us += comp;
+    uint32_t residual = (e2e_us > pool_us + w + req->exec_us)
+                        ? (e2e_us - pool_us - w - req->exec_us) : 0u;
+    if (residual > s_stats.residual_max_us) s_stats.residual_max_us = residual;
+    if (residual < s_stats.residual_min_us) s_stats.residual_min_us = residual;
+    s_stats.residual_sum_us += residual;
+    /* 真正独立的 signal→resume 计时：xSemaphoreGive 前 → xSemaphoreTake 返回后 */
+    uint32_t notify_us = (req->notify_us > 0 && resume_us > req->notify_us)
+                         ? (uint32_t)(resume_us - req->notify_us) : 0u;
+    if (notify_us > s_stats.notify_max_us) s_stats.notify_max_us = notify_us;
+    if (notify_us < s_stats.notify_min_us) s_stats.notify_min_us = notify_us;
+    s_stats.notify_sum_us += notify_us;
     taskEXIT_CRITICAL(&s_stats_mux);
     xQueueSend(s_free_q, &req, portMAX_DELAY);
     return rc;
@@ -296,11 +307,11 @@ void blood_executor_stats_reset(void)
     taskENTER_CRITICAL(&s_stats_mux);
     s_stats.n_samples = 0u;
     s_stats.pool_sum_us = s_stats.wait_sum_us = s_stats.exec_sum_us =
-        s_stats.comp_sum_us = s_stats.e2e_sum_us = 0u;
+        s_stats.residual_sum_us = s_stats.notify_sum_us = s_stats.e2e_sum_us = 0u;
     s_stats.pool_max_us = s_stats.wait_max_us = s_stats.exec_max_us =
-        s_stats.comp_max_us = s_stats.e2e_max_us = 0u;
+        s_stats.residual_max_us = s_stats.notify_max_us = s_stats.e2e_max_us = 0u;
     s_stats.pool_min_us = s_stats.wait_min_us = s_stats.exec_min_us =
-        s_stats.comp_min_us = s_stats.e2e_min_us = UINT32_MAX;
-    s_stats.inflight_max = s_stats.queue_wait_max = 0u;
+        s_stats.residual_min_us = s_stats.notify_min_us = s_stats.e2e_min_us = UINT32_MAX;
+    s_stats.inflight_max = s_stats.queue_pending_max = 0u;
     taskEXIT_CRITICAL(&s_stats_mux);
 }

@@ -152,6 +152,12 @@ static volatile uint32_t s_batch_max_us = 0u; /* M8-1：单轮排空最大耗时
 static uint16_t s_last_level = 0u;
 static uint16_t s_max_level = 0u;
 static int64_t s_last_publish_us = 0;
+/* ── M8-1.3.1 独立取证：排空后状态错误 + 批次水位/样本新鲜度 ── */
+static uint32_t s_post_status_error = 0u;   /* 排空后 lsm6ds3_fifo_status 失败次数 */
+static uint32_t s_level_before_max = 0u;    /* 排空前水位峰值（字） */
+static uint32_t s_level_mismatch = 0u;      /* level_after > level_before 的轮次（排空期间新灌数） */
+static uint32_t s_frame_pair_total = 0u;    /* 批内相邻原始帧对比总数（独立新鲜度取证） */
+static uint32_t s_frame_pair_identical = 0u;/* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
 
 /** 最近一次成功读到的芯片温度（℃）—— 温度读失败时沿用此值。
     由 FIFO 任务写、主循环只读单个 float（原子性由 32 位对齐写保证）。 */
@@ -210,8 +216,23 @@ static void ring_publish(const imu_sample_t *s) {
  * 所以"该批所有帧共用同一个温度"在物理上是**正确**的，不是偷懒。
  */
 static void publish_batch(const int16_t *words, uint16_t frames, float temp_c) {
+    /* M8-1.3.1 独立新鲜度取证：与上一帧原始六字逐字比较。
+     * 传感器静止时量化后仍可能出现偶发同值帧，故只作统计不触发控制流；
+     * 若 FIFO 空读重复返回最后一个样本，identical/total 会趋近 100%。 */
+    static int16_t s_prev_raw[IMU_SOURCE_WORDS_PER_FRAME];
+    static bool s_have_prev_raw = false;
     for (uint16_t f = 0u; f < frames; f++) {
         const int16_t *w = &words[(size_t)f * IMU_SOURCE_WORDS_PER_FRAME];
+        if (s_have_prev_raw) {
+            bool same = true;
+            for (uint16_t k = 0u; k < IMU_SOURCE_WORDS_PER_FRAME; k++) {
+                if (w[k] != s_prev_raw[k]) { same = false; break; }
+            }
+            s_frame_pair_total++;
+            if (same) s_frame_pair_identical++;
+        }
+        memcpy(s_prev_raw, w, sizeof(s_prev_raw));
+        s_have_prev_raw = true;
 
         /* FIFO 内每帧的硬件排列顺序（与既有注释一致）：
              G_X G_Y G_Z A_X A_Y A_Z */
@@ -243,6 +264,38 @@ static void publish_batch(const int16_t *words, uint16_t frames, float temp_c) {
 }
 
 /**
+ * @brief 观测一次 FIFO_STATUS2 快照中的 OVR / FULL 位（M8-1.3.1）。
+ *
+ * 排空前与排空后两个快照都经此函数统一处理，OVR 通过 s_ovr_prev 去重：
+ *   · s_overrun / ovr_poll_hit = 采样到 OVR=1 的次数（同一事件可重复命中）；
+ *   · s_ovr_rise / ovr_rise_count = **采样到的 OVR 位 0→1 转换次数**，
+ *     并非 ST 数据手册定义的"真实独立物理溢出事件数"（同一物理溢出若
+ *     跨越两次快照且中间被清位，仍可能被计为两次上升沿，只能作上界参考）。
+ * ST 定义：OVR=1 表示 FIFO 已满并至少覆盖过一个旧样本；FULL=1 表示
+ * 下一组数据写入将使 FIFO 变满。
+ */
+static void fifo_observe_status(uint8_t s2, uint16_t level) {
+    if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
+        s_overrun++;
+        const bool rise = !s_ovr_prev;
+        s_ovr_prev = true;
+        if (rise) {
+            s_ovr_rise++;
+            s_ovr_last_status2 = s2;
+            s_ovr_last_diff = level;
+            ESP_LOGW(TAG,
+                     "FIFO 溢出位上升沿 %lu 次（OVR=1 观察 %lu 次）"
+                     " ST2=0x%02X DIFF=%u",
+                     (unsigned long)s_ovr_rise, (unsigned long)s_overrun,
+                     (unsigned)s2, (unsigned)level);
+        }
+    } else {
+        s_ovr_prev = false;
+    }
+    if (s2 & LSM6DS3_FIFO_STATUS_FULL_FLAG) s_ovr_full_seen++;
+}
+
+/**
  * @brief FIFO 采样任务主体。
  *
  * ⚠️⚠️ 关于 drain 循环的**硬性上限**（实机踩过的大坑，改动前务必读完）：
@@ -268,6 +321,13 @@ static void publish_batch(const int16_t *words, uint16_t frames, float temp_c) {
  *   ② **水位门槛**：只有水位仍 ≥ 水印（说明又攒够一整批）才继续排，
  *      不足一批就直接回去等中断 —— 那点零头留给下一次通知，不追。
  * 满足任一退出条件即 `break`，回到 ulTaskNotifyTake 让出 CPU。
+ *
+ * 区分两段历史（勿混为一谈）：
+ *   · 上面的 `goto drain` 是**最早**的无出口紧循环，由迭代上限彻底封死；
+ *   · 2e5a643 版本虽有 IMU_SOURCE_MAX_DRAIN_ROUNDS=2 上限，但排空后用
+ *     **排空前旧 level** 判断续轮，因此几乎每轮都会多做一次无谓的第二轮
+ *     状态探测（多一次 LIR 锁存清除），并非无限循环；M8-1.3 改为读
+ *     排空后的新水位，才消除这一额外探测。
  */
 static void imu_source_task(void *arg) {
     (void)arg;
@@ -327,26 +387,10 @@ static void imu_source_task(void *arg) {
             if (level > s_max_level) {
                 s_max_level = level;
             }
+            if (level > s_level_before_max) s_level_before_max = level;
 
-            if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
-                s_overrun++;
-                const bool rise = !s_ovr_prev;
-                s_ovr_prev = true;
-                if (rise) {
-                    s_ovr_rise++;
-                    s_ovr_last_status2 = s2;
-                    s_ovr_last_diff = level;
-                }
-                /* CONTINUOUS 模式自动覆盖最旧数据，不重配 FIFO；只记录并继续读。 */
-                ESP_LOGW(TAG,
-                         "FIFO 溢出（读得太慢），观察 %lu 次 / 上升沿 %lu 次 "
-                         "ST2=0x%02X DIFF=%u",
-                         (unsigned long)s_overrun, (unsigned long)s_ovr_rise,
-                         (unsigned)s2, (unsigned)level);
-            } else {
-                s_ovr_prev = false;
-            }
-            if (s2 & LSM6DS3_FIFO_STATUS_FULL_FLAG) s_ovr_full_seen++;
+            /* CONTINUOUS 模式自动覆盖最旧数据，不重配 FIFO；只记录并继续读。 */
+            fifo_observe_status(s2, level);
 
             /* 只取完整帧，零头留在 FIFO 里等下一批（避免帧错位）。 */
             uint16_t frames = (uint16_t)(level / IMU_SOURCE_WORDS_PER_FRAME);
@@ -398,14 +442,20 @@ static void imu_source_task(void *arg) {
                 remaining = (uint16_t)(remaining - n);
             }
 
-            /* ── 排空后新水位（M8-1.3 P1）──
+            /* ── 排空后新水位（M8-1.3 / M8-1.3.1 P1）──
                仍在总线锁内重新读一次 FIFO_STATUS 取得真实剩余水位，
-               禁止用排空前的旧 level 决定是否继续下一轮：
-               旧逻辑读到 300 字→读走 300 字→仍按旧 300 字判断→自激排空循环。 */
-            uint16_t level_after = level;
+               禁止用排空前的旧 level 决定是否继续下一轮。
+               2e5a643 旧版受 IMU_SOURCE_MAX_DRAIN_ROUNDS=2 限制，
+               旧 level 判断只造成无谓的第二轮状态探测（额外清 LIR 锁存），
+               不是无限循环；M8-1.3 消除该额外探测。
+               M8-1.3.1：排空后状态读失败必须计 s_read_error 并退出本轮，
+               绝不能沿用旧 level 误判还有积压（post_status_ok 标志）。 */
+            uint16_t level_after = 0u;
+            bool post_status_ok = false;
             if (!read_failed) {
                 uint16_t status_after = 0u;
                 if (lsm6ds3_fifo_status(s_dev, &status_after) == ESP_OK) {
+                    post_status_ok = true;
                     s_fifo_status_ok++;
                     s_fifo_last_status_raw = status_after;
                     level_after = (uint16_t)((((status_after >> 8) & LSM6DS3_FIFO_STATUS2_LEVEL_MASK) << 8) |
@@ -414,6 +464,14 @@ static void imu_source_task(void *arg) {
                     s_fifo_last_level_raw = level_after;
                     s_last_level = level_after;
                     if (level_after > s_max_level) s_max_level = level_after;
+                    if (level_after > level) s_level_mismatch++;
+                    /* 两个快照统一 OVR/FULL 观测，由 s_ovr_prev 去重，
+                       避免排空后溢出被漏计或同一事件重复计数。 */
+                    fifo_observe_status((uint8_t)((status_after >> 8) & 0xFFu), level_after);
+                } else {
+                    s_post_status_error++;
+                    s_read_error++;
+                    read_failed = true;
                 }
             }
             imu_source_unlock_bus();
@@ -423,7 +481,7 @@ static void imu_source_task(void *arg) {
                 if (batch_us > s_batch_max_us) s_batch_max_us = batch_us;
             }
 
-            if (read_failed) {
+            if (read_failed || !post_status_ok) {
                 break;
             }
 
@@ -636,6 +694,11 @@ imu_source_status_t imu_source_get_status(void) {
     st.notify_merged = s_notify_merged;
     st.ovr_last_status2 = s_ovr_last_status2;
     st.ovr_last_diff = s_ovr_last_diff;
+    st.post_status_error = s_post_status_error;
+    st.level_before_max = s_level_before_max;
+    st.level_mismatch = s_level_mismatch;
+    st.frame_pair_total = s_frame_pair_total;
+    st.frame_pair_identical = s_frame_pair_identical;
 
     return st;
 }

@@ -74,20 +74,26 @@ typedef struct {
     uint32_t traps;
     uint32_t stack_hwm_bytes;  /* 最近一次采样的执行器任务栈高水位（字节） */
     int      last_trap_kind;
-    /* M7.1.5 / M7.1.6 端到端分段耗时（微秒）：
+    /* M7.1.5 / M7.1.6 / M7.1.6.1 端到端分段耗时（微秒）与队列数量：
      * pool_wait   = blood_executor_run 入口 → 取到空闲槽位
      * wait        = 入队 → 执行器取出（请求队列等待）
      * exec        = blood_bridge_call 纯执行（不含结果拷贝/栈采样）
-     * completion  = 完成通知 → 调用方恢复运行（e2e - pool - wait - exec）
+     * residual    = post_exec_residual = e2e - pool - wait - exec 的残差，
+     *               含执行器写回结果/栈采样/统计/xSemaphoreGive/调用方恢复与
+     *               计时开销，**不是纯调度唤醒延迟**
+     * notify      = 真正的 signal→resume：xSemaphoreGive 前 → xSemaphoreTake 返回后
      * e2e         = blood_executor_run 入口 → 返回前
-     * inflight_max = 执行器 dequeue 时观察到的在途请求数（执行中 + 队列等待中）
-     * queue_wait_max = 同次采样中纯等待的请求数（不含执行中） */
+     * inflight_max    = 执行器 dequeue 时观察到的在途请求数（执行中 + 队列等待中）
+     * queue_pending_max = 同次采样中纯等待的请求**数量**（不是微秒耗时；M7.1.6.1 更名） */
     uint32_t n_samples;
-    uint64_t pool_sum_us, wait_sum_us, exec_sum_us, comp_sum_us, e2e_sum_us;
-    uint32_t pool_max_us, wait_max_us, exec_max_us, comp_max_us, e2e_max_us;
-    uint32_t pool_min_us, wait_min_us, exec_min_us, comp_min_us, e2e_min_us;
+    uint64_t pool_sum_us, wait_sum_us, exec_sum_us;
+    uint64_t residual_sum_us, notify_sum_us, e2e_sum_us;
+    uint32_t pool_max_us, wait_max_us, exec_max_us;
+    uint32_t residual_max_us, notify_max_us, e2e_max_us;
+    uint32_t pool_min_us, wait_min_us, exec_min_us;
+    uint32_t residual_min_us, notify_min_us, e2e_min_us;
     uint32_t inflight_max;
-    uint32_t queue_wait_max;
+    uint32_t queue_pending_max;
 } blood_executor_stats_t;
 
 /* 创建 Executor 任务与队列；返回 0 成功，<0 失败。可重复调用（幂等）。

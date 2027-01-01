@@ -477,13 +477,15 @@ void diag_periodic(void) {
     const uint32_t age_us =
         imu.last_publish_us ? (uint32_t)((now_us - imu.last_publish_us) / 1u) : 0u;
     ESP_LOGI("DIAG_RT",
-             "sensor cycles=%lu work_max_plain=%luus work_max_report=%luus "
+             "t_us=%lld sensor cycles=%lu work_max_plain=%luus work_max_report=%luus "
              "over50=%lu | imu int1_isr=%lu notify_lost=%lu wake=n%lu/t%lu "
              "rounds=%lu st_ok=%lu lvl_ok=%lu empty=%lu frames=%lu "
              "first_pub=%dus st_raw=0x%04x lvl_raw=%lu | lock fifo=%lu/%lu/%lu/%luus "
              "sensor=%lu/%lu/%lu/%luus | batch_max=%luus hold_max=%luus "
              "ovf=%lu err=%lu pub=%lu level=%lu age=%luus "
-             "ovr_rise=%lu full=%lu merged=%lu ovr_st2=0x%02x ovr_diff=%lu",
+             "ovr_rise=%lu full=%lu merged=%lu ovr_st2=0x%02x ovr_diff=%lu "
+             "post_err=%lu dup=%lu/%lu lvl_mis=%lu lvl_bmax=%lu",
+             (long long)now_us,
              (unsigned long)rt.cycles,
              (unsigned long)rt.work_max_plain_us,
              (unsigned long)rt.work_max_report_us,
@@ -519,7 +521,12 @@ void diag_periodic(void) {
              (unsigned long)imu.fifo_full_seen,
              (unsigned long)imu.notify_merged,
              (unsigned)imu.ovr_last_status2,
-             (unsigned long)imu.ovr_last_diff);
+             (unsigned long)imu.ovr_last_diff,
+             (unsigned long)imu.post_status_error,
+             (unsigned long)imu.frame_pair_identical,
+             (unsigned long)imu.frame_pair_total,
+             (unsigned long)imu.level_mismatch,
+             (unsigned long)imu.level_before_max);
   }
 
   /* ── 1. 各任务栈水位 ──

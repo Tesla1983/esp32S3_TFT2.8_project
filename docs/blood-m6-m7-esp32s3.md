@@ -444,6 +444,17 @@ exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
 | 1 | 4 µs | 12 / 18 µs | 537 / 2385 µs | 297 µs | 852 / 2745 µs | 1 / 0 |
 | 3 | 6 µs | 13 / 2431 µs | 532 / 2452 µs | **2025 µs** | 2577 / 7818 µs | 1 / 0 |
 
-结论：3 提交者 e2e 增量的绝大部分落在 `completion_wakeup`（完成通知→调用方
-恢复运行的调度延迟），而非执行器排队；请求队列纯等待峰值恒 0。日志
-`.workbuddy/log_m716.txt`。
+结论（M7.1.6.1 复审更正）：`comp` 不是纯唤醒延迟，其残差还含结果写回、
+栈水位采样、统计更新、`xSemaphoreGive` 与调用方恢复/计时开销，已于
+M7.1.6.1 更名为 `post_exec_residual_us`，并把数量指标 `queue_wait_max` 更名为
+`queue_pending_max`（纯等待请求**数量**，不是微秒）。新增独立
+`notify_us`（`xSemaphoreGive` 前 → `xSemaphoreTake` 返回后）精确测量真实
+信号→恢复延迟：
+
+| 提交者 | pool | wait avg/max | exec avg/max | residual avg | **notify avg/max** | e2e avg/max | inflight_max / queue_pending_max |
+|---|---|---|---|---|---|---|---|
+| 1 | 5 µs | 11 / 18 µs | 534 / 2384 µs | 296 µs | **38 / 100 µs** | 848 / 2742 µs | 1 / 0 |
+| 3 | 6 µs | 11 / 22 µs | 529 / 2446 µs | 2022 µs | **1763 / 5603 µs** | 2569 / 7316 µs | 1 / 0 |
+
+实测证实残差中约 87%（1763/2022µs）确为并发调度唤醒延迟，剩余 ~259µs 是
+写回/统计/通知固有开销。日志 `.workbuddy/log_m7161.txt`；测量框架封存。

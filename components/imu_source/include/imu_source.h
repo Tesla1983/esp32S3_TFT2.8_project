@@ -106,6 +106,12 @@ extern "C" {
  * 合法档位只有 10/25/50/100/200/400/800（**与传感器 ODR 不是同一套编码**，
  * 详见 IMU_SOURCE_SENSOR_ODR_HZ 的说明）。
  *
+ * ⚠️ 名义 100 Hz ≠ 硬件实际 104 Hz（M8-1.3.1 澄清）：
+ *   `LSM6DS3_ODR_FIFO_100HZ` = 0x20 ⇒ FIFO_CTRL5.ODR_FIFO[3:0] = 0100，
+ *   按 LSM6DS3 官方数据手册该编码的实际速率是 **104 Hz**。
+ *   因此本项目所有"100 Hz"字样指名义配置，硬件上限与稳态发布率
+ *   应对齐 104 Hz（50 帧水印 ⇒ 理论 104/50 = 2.08 次/s 通知）。
+ *
  * 取 100 Hz 的理由：
  *   · 相对主循环的 20 Hz 有 5 倍余量 —— **这是"取最新帧"能成立的前提**：
  *     余量越大，主循环每次取到的新数据越"新鲜"，姿态更新越平滑；
@@ -291,13 +297,18 @@ typedef struct {
     int32_t  first_publish_delay_us; /* 首帧发布距 init 完成（<0 = 尚未发布） */
     uint16_t fifo_last_status_raw;   /* 最近一次 FIFO_STATUS 原始值 */
     uint16_t fifo_last_level_raw;    /* 最近一次 FIFO_LEVEL 原始值 */
-    /* ── M8-1.3 取证：OVR 语义去重 + 通知合并 ── */
-    uint32_t ovr_poll_hit;      /* 读到 OVR=1 的次数（可能重复采样同一事件） */
-    uint32_t ovr_rise_count;    /* OVR 0→1 上升沿次数（独立溢出事件） */
-    uint32_t fifo_full_seen;    /* FIFO_FULL 位被观察到的次数 */
+    /* ── M8-1.3 / M8-1.3.1 取证：OVR 语义去重 + 通知合并 + 独立新鲜度 ── */
+    uint32_t ovr_poll_hit;      /* 采样到 OVR=1 的次数（前后两快照合计，可能重复命中同一事件） */
+    uint32_t ovr_rise_count;    /* 采样到的 OVR 位 0→1 转换次数（非真实独立物理溢出事件数，仅作上界） */
+    uint32_t fifo_full_seen;    /* FIFO_FULL 位被观察到的次数（前后两快照合计，未去重） */
     uint32_t notify_merged;     /* ulTaskNotifyTake 合并的通知数（返回值-1 累计） */
-    uint16_t ovr_last_status2;  /* 出现 OVR 时的 STATUS2 原始值 */
-    uint16_t ovr_last_diff;     /* 出现 OVR 时的 DIFF_FIFO 原始值 */
+    uint16_t ovr_last_status2;  /* 出现 OVR 上升沿时的 STATUS2 原始值 */
+    uint16_t ovr_last_diff;     /* 出现 OVR 上升沿时的 DIFF_FIFO 原始值 */
+    uint32_t post_status_error; /* 排空后 lsm6ds3_fifo_status 失败次数（M8-1.3.1） */
+    uint32_t level_before_max;  /* 排空前水位峰值（字） */
+    uint32_t level_mismatch;    /* 排空后 level_after > level_before 的轮数（期间新灌数） */
+    uint32_t frame_pair_total;  /* 相邻已发布帧原始六字对比总数（独立新鲜度取证） */
+    uint32_t frame_pair_identical; /* 六字完全相同的相邻帧数（FIFO 空读重复样本指标） */
 } imu_source_status_t;
 
 /* ══════════════════════════════════════════════════════════════════════════
