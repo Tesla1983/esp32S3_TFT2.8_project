@@ -206,6 +206,15 @@ esp_err_t lsm6ds3_configure_custom(
     const lsm6ds3_config_t *cfg
 );
 
+/**
+ * @brief 按 config 计算 CTRL1_XL / CTRL2_G 的期望编码（不写寄存器）。
+ *
+ * 与 lsm6ds3_configure_custom() 的写值逐位同构（M8-1.2.1 供 FIFO 启动
+ * 读回校验计算期望值用）：加速计禁用 = 0x00，陀螺仪禁用 = 0x00。
+ */
+esp_err_t lsm6ds3_build_ctrl12(const lsm6ds3_config_t *cfg,
+                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g);
+
 /* ============================ 批量读取 ============================ */
 
 /**

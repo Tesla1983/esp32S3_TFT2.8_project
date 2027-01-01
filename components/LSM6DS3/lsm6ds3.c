@@ -573,6 +573,39 @@ void lsm6ds3_config_defaults(lsm6ds3_config_t *cfg) {
   cfg->accel_odr_off = false;
 }
 
+esp_err_t lsm6ds3_build_ctrl12(const lsm6ds3_config_t *cfg,
+                               uint8_t *ctrl1_xl, uint8_t *ctrl2_g) {
+  if (cfg == NULL || ctrl1_xl == NULL || ctrl2_g == NULL) {
+    return ESP_ERR_INVALID_ARG;
+  }
+  uint8_t accel_odr = 0u, accel_fs = 0u, accel_bw = 0u;
+  uint8_t gyro_odr = 0u, gyro_fs = 0u;
+  float accel_mg = 0.0f;
+  float gyro_mdps = 0.0f;
+  esp_err_t ret;
+  if (cfg->accel_enabled) {
+    ret = map_accel_odr(cfg->accel_odr_hz, &accel_odr);
+    if (ret != ESP_OK) return ret;
+    ret = map_accel_fs(cfg->accel_range_g, &accel_fs, &accel_mg);
+    if (ret != ESP_OK) return ret;
+    ret = map_accel_bw(cfg->accel_bw_hz, &accel_bw);
+    if (ret != ESP_OK) return ret;
+    *ctrl1_xl = (uint8_t)(accel_odr | accel_fs | accel_bw);
+  } else {
+    *ctrl1_xl = 0u;
+  }
+  if (cfg->gyro_enabled) {
+    ret = map_gyro_odr(cfg->gyro_odr_hz, &gyro_odr);
+    if (ret != ESP_OK) return ret;
+    ret = map_gyro_fs(cfg->gyro_range_dps, &gyro_fs, &gyro_mdps);
+    if (ret != ESP_OK) return ret;
+    *ctrl2_g = (uint8_t)(gyro_odr | gyro_fs);
+  } else {
+    *ctrl2_g = 0u;
+  }
+  return ESP_OK;
+}
+
 esp_err_t lsm6ds3_configure_custom(lsm6ds3_t *dev,
                                    const lsm6ds3_config_t *cfg) {
   if (dev == NULL || cfg == NULL) {

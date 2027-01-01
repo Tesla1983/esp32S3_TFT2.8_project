@@ -11,18 +11,26 @@ static const char *TAG = "LSM6DS3";
 
 #define LSM6DS3_FIFO_BURST_WORDS 64u
 
-/* ── FIFO 启动自愈（M8-1.2，2027-01）────────────────────────────────
+static void fifo_delay_ms(uint32_t ms); /* 定义见下方 M8-1.2.1 说明块 */
+
+/* ── FIFO 启动自愈（M8-1.2 / M8-1.2.1，2027-01）──────────────────────
  * M8-1.1 取证结论：`lsm6ds3_fifo_start` 的写序列逐笔返回 ESP_OK，
  * 但芯片侧偶发（实测复现率 1/3 冷启动）FIFO 硬件并未真正开始灌数：
- *   boot2 现场：INT1 从未触发（int1_isr=0）、FIFO 水位恒 0（frames=0）、
- *   FIFO_STATUS2 停在 WATERMARK 标志锁存（st_raw=0x1000）。
+ *   故障现场：INT1 从未触发（int1_isr=0）、FIFO 水位恒 0（frames=0）、
+ *   FIFO_STATUS2 停在 EMPTY 位锁存。
  * 写成功 ≠ 生效。因此启动流程改为三道闸：
  *   ① 写序列（原逻辑）；
- *   ② 关键寄存器读回校验（FIFO_CTRL1/2/5、INT1_CTRL.FTH、TAP_CFG1.LIR）；
+ *   ② 关键寄存器读回校验（CTRL1_XL/CTRL2_G/FIFO_CTRL1-5、INT1_CTRL、TAP_CFG1）；
  *   ③ 等 FIFO 真实灌数（100 Hz ODR 下首字 ≤ ~20 ms，给 200 ms 窗口）。
- * 任一道闸不过 → 写 BYPASS 复位 FIFO → 重试，最多 3 次；仍失败
- * 返回 ESP_ERR_INVALID_RESPONSE（区别于参数错与总线错），调用方
- * （imu_source）按既有契约回退直读路径并记录故障计数。 */
+ * 任一道闸不过 → 按三档恢复阶梯重试，最多 6 次尝试：
+ *   尝试 1：BYPASS + SWRESET（configure_custom 内置）；
+ *   尝试 2+：传感器 Power-down 周期（50ms；尝试 4+ 加长到 200ms）；
+ *   尝试 3+：按 ST AN5130 官方流程执行 BOOT 重启（陀螺 Power-down +
+ *            加速度计高性能模式 + BOOT=1 + 15ms），并轮询 BOOT 位自清
+ *            作为完成证据。BOOT 与 SW_RESET 必须串行（数据手册要求）。
+ * 6 次仍失败返回 ESP_ERR_INVALID_RESPONSE（区别于参数错与总线错），
+ * 调用方（imu_source）按既有契约回退直读路径并记录故障计数。
+ * SPI 总线错误不重试、不误触发恢复，原样上报（M8-1.2.1 P2 修正）。 */
 
 static int16_t fifo_le_i16(const uint8_t *p) {
   return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -53,8 +61,9 @@ esp_err_t lsm6ds3_fifo_configure(lsm6ds3_t *dev, const lsm6ds3_fifo_config_t *cf
   if (cfg->mode != LSM6DS3_FIFO_MODE_BYPASS) {
     ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL5, LSM6DS3_FIFO_MODE_BYPASS);
     if (ret != ESP_OK) return ret;
-    /* 数据手册建议：BYPASS 后留出稳定时间再重配 FIFO（M8-1.2） */
-    vTaskDelay(pdMS_TO_TICKS(5));
+    /* 数据手册建议：BYPASS 后留出稳定时间再重配 FIFO（M8-1.2；
+     * 100Hz tick 下 pdMS_TO_TICKS(5)=0，走 fifo_delay_ms 保证 ≥1 tick） */
+    fifo_delay_ms(5);
   }
   ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_FIFO_CTRL1, (uint8_t)cfg->threshold);
   if (ret != ESP_OK) return ret;
@@ -128,6 +137,14 @@ static esp_err_t fifo_start_sequence(lsm6ds3_t *dev, const lsm6ds3_fifo_start_co
                             LSM6DS3_INT_CTRL_FTH, LSM6DS3_INT_CTRL_FTH);
 }
 
+/* CONFIG_FREERTOS_HZ=100 下 pdMS_TO_TICKS(5)=0，vTaskDelay(0) 等于不让出。
+ * 统一走这里：不足 1 tick 的延时强制 1 tick（M8-1.2.1 P2 修正）。 */
+static void fifo_delay_ms(uint32_t ms) {
+  TickType_t ticks = pdMS_TO_TICKS(ms);
+  if (ticks == 0) ticks = 1;
+  vTaskDelay(ticks);
+}
+
 /* ② 寄存器读回校验：逐字节比对启动后关键寄存器的实际值。
  * 失败时打印 寄存器名/期望/实际，供取证（M8-1.2）。 */
 static esp_err_t fifo_reg_expect(lsm6ds3_t *dev, const char *name, uint8_t reg,
@@ -146,10 +163,36 @@ static esp_err_t fifo_reg_expect(lsm6ds3_t *dev, const char *name, uint8_t reg,
   return ESP_OK;
 }
 
-static esp_err_t fifo_start_verify(lsm6ds3_t *dev, uint16_t threshold_words,
+static esp_err_t fifo_start_verify(lsm6ds3_t *dev,
+                                   const lsm6ds3_fifo_start_config_t *cfg,
+                                   uint16_t threshold_words,
                                    uint8_t ctrl5_expect) {
-  esp_err_t ret = fifo_reg_expect(dev, "FIFO_CTRL5", LSM6DS3_REG_FIFO_CTRL5,
-                                  ctrl5_expect, 0xFFu);
+  /* M8-1.2.1 P1：六字帧解析前提 = 双通道按预期进 FIFO，因此
+   * CTRL1_XL/CTRL2_G/FIFO_CTRL3/4 必须一并读回；期望值由配置参数
+   * 计算，不写死 0x09 之类的魔数。 */
+  uint8_t ctrl1_xl = 0u, ctrl2_g = 0u;
+  esp_err_t ret = lsm6ds3_build_ctrl12(&cfg->sensor, &ctrl1_xl, &ctrl2_g);
+  if (ret != ESP_OK) return ret;
+  uint8_t ctrl3_expect = 0u;
+  if (cfg->sensor.gyro_enabled)
+    ctrl3_expect |= (uint8_t)((cfg->gyro_decimation & 7u) << 3);
+  if (cfg->sensor.accel_enabled)
+    ctrl3_expect |= (uint8_t)(cfg->accel_decimation & 7u);
+
+  ret = fifo_reg_expect(dev, "CTRL1_XL", LSM6DS3_REG_CTRL1_XL,
+                        ctrl1_xl, 0xFFu);
+  if (ret != ESP_OK) return ret;
+  ret = fifo_reg_expect(dev, "CTRL2_G", LSM6DS3_REG_CTRL2_G,
+                        ctrl2_g, 0xFFu);
+  if (ret != ESP_OK) return ret;
+  ret = fifo_reg_expect(dev, "FIFO_CTRL3", LSM6DS3_REG_FIFO_CTRL3,
+                        ctrl3_expect, 0xFFu);
+  if (ret != ESP_OK) return ret;
+  ret = fifo_reg_expect(dev, "FIFO_CTRL4", LSM6DS3_REG_FIFO_CTRL4,
+                        0x00u, 0xFFu);
+  if (ret != ESP_OK) return ret;
+  ret = fifo_reg_expect(dev, "FIFO_CTRL5", LSM6DS3_REG_FIFO_CTRL5,
+                        ctrl5_expect, 0xFFu);
   if (ret != ESP_OK) return ret;
   ret = fifo_reg_expect(dev, "FIFO_CTRL1", LSM6DS3_REG_FIFO_CTRL1,
                         (uint8_t)(threshold_words & 0xFFu), 0xFFu);
@@ -166,28 +209,70 @@ static esp_err_t fifo_start_verify(lsm6ds3_t *dev, uint16_t threshold_words,
 
 /* ③ 等待 FIFO 真实开始灌数：水位出现第一个非零读数即算成功。
  * FIFO ODR 100 Hz ⇒ 首字最迟 ~20 ms，200 ms 窗口留足余量。
- * 轮询本身读 FIFO_STATUS1/2，正好把 LIR 锁存标志一并清掉。 */
+ * 轮询本身读 FIFO_STATUS1/2，正好把 LIR 锁存标志一并清掉。
+ * 返回值语义（M8-1.2.1 P2）：
+ *   ESP_OK                    水位非零，FIFO 已灌数；
+ *   ESP_ERR_INVALID_RESPONSE  读成功但 200ms 内水位恒 0（芯片未灌数）；
+ *   其他（SPI 总线错误）      原样上报，调用方不得当作「未灌数」恢复。 */
 static esp_err_t fifo_start_wait_filling(lsm6ds3_t *dev) {
   for (int i = 0; i < 20; ++i) { /* 20 × 10 ms = 200 ms */
     uint16_t words = 0u;
     esp_err_t ret = lsm6ds3_fifo_level(dev, &words);
-    if (ret != ESP_OK) return ret;
+    if (ret != ESP_OK) return ret; /* SPI 错误：区分于未灌数 */
     if (words > 0u) return ESP_OK;
-    vTaskDelay(pdMS_TO_TICKS(10));
+    fifo_delay_ms(10);
   }
   return ESP_ERR_INVALID_RESPONSE; /* 水位恒 0 = 芯片侧未灌数（M8-1.1 故障签名） */
 }
 
+/* BOOT 重启（M8-1.2.1 P1）：严格按 ST AN5130 官方 reboot flow 执行——
+ *   ① 陀螺仪 Power-down（CTRL2_G = 0）；
+ *   ② 加速度计保持高性能模式（ODR 非 0、无低功耗位）；
+ *   ③ CTRL3_C.BOOT = 1（重载 NVM 修剪参数；不改控制寄存器内容）；
+ *   ④ 等 15ms（AN5130 固定等待），并轮询 BOOT 位自清作为完成证据
+ *      （自清未观察到不判失败——BOOT 语义不是寄存器复位，随后仍有
+ *      SW_RESET + 读回校验兜底）。
+ * 数据手册要求 BOOT 与 SW_RESET 串行执行，本函数返回后才走
+ * fifo_start_sequence（内含 SWRESET），不会并发。 */
+static esp_err_t fifo_boot_reboot(lsm6ds3_t *dev) {
+  esp_err_t ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL2_G, 0u);
+  if (ret != ESP_OK) return ret;
+  /* 加速度计高性能模式：恢复 ODR（非 power-down）即满足 AN5130 前提。
+   * ODR 编码取 104Hz 档（与启动配置一致）；LPen 位在 CTRL6_C，本驱动
+   * 从不置位，无需处理。 */
+  ret = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL1_XL,
+                          (uint8_t)(LSM6DS3_ODR_XL_104HZ));
+  if (ret != ESP_OK) return ret;
+  ret = lsm6ds3_reg_modify(dev, LSM6DS3_REG_CTRL3_C,
+                           LSM6DS3_CTRL3_BOOT, LSM6DS3_CTRL3_BOOT);
+  if (ret != ESP_OK) return ret;
+  fifo_delay_ms(15); /* AN5130 固定等待 */
+  /* 完成证据：轮询 BOOT 位自清（≤50ms）。观察到自清 = BOOT 确已执行。 */
+  for (int i = 0; i < 5; ++i) {
+    uint8_t v = 0u;
+    ret = lsm6ds3_read_regs(dev, LSM6DS3_REG_CTRL3_C, &v, 1u);
+    if (ret != ESP_OK) return ret;
+    if ((v & LSM6DS3_CTRL3_BOOT) == 0u) {
+      ESP_LOGI(TAG, "BOOT 自清已观察到（BOOT 完成证据 #%d 次）", i);
+      return ESP_OK;
+    }
+    fifo_delay_ms(10);
+  }
+  ESP_LOGW(TAG, "BOOT 位 50ms 内未自清（继续 SW_RESET 流程，读回校验兜底）");
+  return ESP_OK;
+}
+
 /* 失败现场取证：dump 全部关键寄存器（M8-1.2）。
- * FIFO_STATUS 读 2 字节：STATUS2 含 DIFF_FIFO[9:8]、WATERMARK 锁存、OVR 标志。 */
+ * FIFO_STATUS 读 2 字节；ST2 位定义以本组件 lsm6ds3_reg.h 为准
+ * （bit7=WTM/6=OVR/5=FULL/4=EMPTY、DIFF[11:8]=bit3:0，经数月实测校准）。 */
 static void fifo_dump_forensic(lsm6ds3_t *dev) {
-  uint8_t r[8];
-  const char *names[8] = {"CTRL1", "CTRL2", "CTRL3", "CTRL4",
-                          "CTRL5", "INT1",  "TAP1",  "FS12"};
-  const uint8_t regs[8] = {
+  uint8_t r[7];
+  const char *names[7] = {"CTRL1", "CTRL2", "CTRL3", "CTRL4",
+                          "CTRL5", "INT1",  "TAP1"};
+  const uint8_t regs[7] = {
       LSM6DS3_REG_FIFO_CTRL1, LSM6DS3_REG_FIFO_CTRL2, LSM6DS3_REG_FIFO_CTRL3,
       LSM6DS3_REG_FIFO_CTRL4, LSM6DS3_REG_FIFO_CTRL5, LSM6DS3_REG_INT1_CTRL,
-      LSM6DS3_REG_TAP_CFG1, LSM6DS3_REG_FIFO_STATUS1};
+      LSM6DS3_REG_TAP_CFG1};
   for (int i = 0; i < 7; ++i) {
     if (lsm6ds3_read_regs(dev, regs[i], &r[i], 1u) != ESP_OK) r[i] = 0xFFu;
     ESP_LOGE(TAG, "forensic %s=0x%02X", names[i], (unsigned)r[i]);
@@ -195,9 +280,14 @@ static void fifo_dump_forensic(lsm6ds3_t *dev) {
   uint8_t st[2] = {0xFFu, 0xFFu};
   if (lsm6ds3_read_regs(dev, LSM6DS3_REG_FIFO_STATUS1, st, sizeof(st)) != ESP_OK)
     st[0] = st[1] = 0xFFu;
-  ESP_LOGE(TAG, "forensic FS12 ST1=0x%02X ST2=0x%02X (DIFF16=%u)",
+  /* M8-1.2.1 P2：高位掩码与 fifo_level() 同源（0x0F），不再截断。 */
+  ESP_LOGE(TAG,
+           "forensic FS12 ST1=0x%02X ST2=0x%02X (DIFF=%u EMPTY=%u WTM=%u OVR=%u)",
            (unsigned)st[0], (unsigned)st[1],
-           (unsigned)(((st[1] & 0x03u) << 8) | st[0]));
+           (unsigned)(((st[1] & LSM6DS3_FIFO_STATUS2_LEVEL_MASK) << 8) | st[0]),
+           (unsigned)((st[1] & LSM6DS3_FIFO_STATUS_EMPTY_FLAG) ? 1u : 0u),
+           (unsigned)((st[1] & LSM6DS3_FIFO_STATUS_WTM_FLAG) ? 1u : 0u),
+           (unsigned)((st[1] & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) ? 1u : 0u));
 }
 
 esp_err_t lsm6ds3_fifo_start(lsm6ds3_t *dev, const lsm6ds3_fifo_start_config_t *cfg) {
@@ -216,25 +306,25 @@ esp_err_t lsm6ds3_fifo_start(lsm6ds3_t *dev, const lsm6ds3_fifo_start_config_t *
   const uint8_t ctrl5_expect = (uint8_t)(odr_enc | (cfg->fifo_mode & 7u));
 
   esp_err_t last_err = ESP_OK;
+  const TickType_t t0 = xTaskGetTickCount();
   for (int attempt = 1; attempt <= 6; ++attempt) {
     ESP_LOGW(TAG, "fifo_start 尝试 %d/6", attempt);
-    /* ── 逐级升级的自愈前置 ──
-     * 实测（M8-1.2 取证）：故障 boot 内 SWRESET 后寄存器全部正确、
-     * 传感器本体在出数（直读路径 20Hz 正常），但 FIFO 引擎不灌数。
-     * 升级阶梯：≥2 加传感器断电周期（≥4 加长到 200ms）；≥3 加 BOOT 位。 */
+    /* ── 三档恢复阶梯（M8-1.2.1）──
+     * 尝试 1：BYPASS + SWRESET（configure_custom 内置）；
+     * 尝试 2+：传感器 Power-down 周期（50ms；尝试 4+ 加长到 200ms）；
+     * 尝试 3+：AN5130 官方 BOOT 流程（独立于 SWRESET，串行执行）。 */
     if (attempt >= 2) {
-      /* ① 传感器断电：CTRL1_XL/CTRL2_G 写 0（ODR=0 = power-down） */
       esp_err_t e = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL1_XL, 0u);
       if (e == ESP_OK) e = lsm6ds3_write_reg(dev, LSM6DS3_REG_CTRL2_G, 0u);
-      if (e != ESP_OK) return e;
-      vTaskDelay(pdMS_TO_TICKS(attempt >= 4 ? 200 : 50));
+      if (e != ESP_OK) return e; /* 总线错误不恢复 */
+      fifo_delay_ms(attempt >= 4 ? 200u : 50u);
     }
     if (attempt >= 3) {
-      /* ② BOOT 位：重启传感器内存内容（数据手册 CTRL3_C bit7） */
-      esp_err_t e = lsm6ds3_reg_modify(dev, LSM6DS3_REG_CTRL3_C,
-                                       LSM6DS3_CTRL3_BOOT, LSM6DS3_CTRL3_BOOT);
-      if (e != ESP_OK) return e;
-      vTaskDelay(pdMS_TO_TICKS(10));
+      esp_err_t e = fifo_boot_reboot(dev);
+      if (e != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT 流程总线错误(%s)，终止恢复", esp_err_to_name(e));
+        return e;
+      }
     }
     /* 先强制 BYPASS，保证每次尝试都从干净状态开始（连续模式下
      * 复写 CTRL5 不会清空 OSM/内部指针状态）。 */
@@ -244,24 +334,39 @@ esp_err_t lsm6ds3_fifo_start(lsm6ds3_t *dev, const lsm6ds3_fifo_start_config_t *
     last_err = fifo_start_sequence(dev, cfg, threshold_words, odr_enc);
     if (last_err != ESP_OK) return last_err; /* 总线级错误：重试无意义，直接上报 */
 
-    last_err = fifo_start_verify(dev, threshold_words, ctrl5_expect);
+    last_err = fifo_start_verify(dev, cfg, threshold_words, ctrl5_expect);
     if (last_err == ESP_ERR_INVALID_RESPONSE && attempt < 6) {
-      vTaskDelay(pdMS_TO_TICKS(20));
+      fifo_delay_ms(20);
       continue;
     }
     if (last_err != ESP_OK) {
       fifo_dump_forensic(dev); /* 读回失败最终现场 */
+      ESP_LOGE(TAG, "fifo_start 失败于读回校验（尝试 %d），总耗时 %ums",
+               attempt, (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
       return last_err;
     }
 
     last_err = fifo_start_wait_filling(dev);
     if (last_err == ESP_OK) {
-      ESP_LOGI(TAG, "fifo_start 成功（尝试 %d）", attempt);
+      ESP_LOGI(TAG, "fifo_start 成功（尝试 %d），总耗时 %ums",
+               attempt, (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
       return ESP_OK;
+    }
+    if (last_err != ESP_ERR_INVALID_RESPONSE) {
+      /* M8-1.2.1 P2：SPI 读失败 ≠ 未灌数，不得误触发恢复阶梯 */
+      fifo_dump_forensic(dev);
+      ESP_LOGE(TAG, "fifo_start 失败于 SPI 读(%s)，总耗时 %ums",
+               esp_err_to_name(last_err),
+               (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+      return last_err;
     }
     ESP_LOGE(TAG, "attempt %d: 200ms 内水位恒 0（未灌数）", attempt);
     fifo_dump_forensic(dev);
-    if (attempt == 6) return last_err; /* 6 次仍未灌数：按 M8-1.1 契约上报 */
+    if (attempt == 6) {
+      ESP_LOGE(TAG, "fifo_start 6 次恢复全部失败，总耗时 %ums",
+               (unsigned)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+      return last_err; /* 按 M8-1.1 契约上报，调用方回退直读 */
+    }
     /* 未灌数 → 回到循环顶部 BYPASS 后重来 */
   }
   return last_err;
