@@ -30,6 +30,13 @@ set(APP_EC11_AUTOSHOW "0" CACHE STRING
 set(APP_LORA_TEST "0" CACHE STRING
     "编译 UART1 LoRa 自检任务 + ④ LoRa 信息屏（默认关闭，不改变既有行为）")
 
+# ── M8-1.5 Blood LoRa 接收链影子旁路（2027-01-01，默认 0）───────────────
+# 默认 0 ⇒ lora_shadow.c 为空 stub（OFF 不引入 blood_bridge/libblood.a 链接与符号，
+#           不改变默认固件行为）；打开需连 APP_LORA_TEST=1 与真实 LoRa 硬件。
+# 设计见 docs/blood-shadow-bypass.md（S0=开关+空 stub+调用点接入）。
+set(APP_LORA_SHADOW "0" CACHE STRING
+    "编译 Blood LoRa 接收链影子旁路（默认关闭；S0 空 stub，S1A 起接 Blood）")
+
 # ── MQTT 上报通道（2026-11-26 起默认关闭）──────────────────────────────
 # 背景：broker（203.195.211.64:1883）已下线，未关闭时客户端每 60 s 重连一次
 # 并打 `esp-tls: Connection reset by peer`，把"串口日志 = 回归基线"这条资产污染了。
@@ -60,7 +67,7 @@ set(APP_SRCS
     # #if APP_LORA_TEST 门控（OFF 时 8 个空 stub）⇒ 避开条件 SRCS 陷阱。
     # lora_proto：空口应用层帧（SOF/SEQ/CRC16/ACK），纯函数、无全局状态，
     # 与 RA6E2 侧 src/lora/lora_proto.c 逐字节同构（两树刻意复制，改必同步）。
-    "lora_probe.c" "gui_lora.c" "lora_proto.c"
+    "lora_probe.c" "gui_lora.c" "lora_proto.c" "lora_shadow.c"
     # LVGL 自定义分配器（CONFIG_LV_USE_CUSTOM_MALLOC=y 时必须提供 5 个 *_core）：
     # 把界面对象全部放 PSRAM，内部堆不再被几百个小块劈碎（2026-11-26 !HEAP 修复）。
     "lvgl_mem_psram.c"
@@ -115,11 +122,17 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_EC11_TEST=${APP_EC11_TEST}
                            APP_EC11_AUTOSHOW=${APP_EC11_AUTOSHOW}
                            APP_LORA_TEST=${APP_LORA_TEST}
+                           APP_LORA_SHADOW=${APP_LORA_SHADOW}
                            APP_MQTT_REPORT=${APP_MQTT_REPORT})
 if(APP_LORA_TEST)
     message(STATUS "APP_LORA_TEST=ON：UART1(GPIO17/18) LoRa 自检 + ④ 信息屏启用；RST(GPIO16) 保持高阻不驱动")
 else()
     message(STATUS "APP_LORA_TEST=OFF：LoRa 自检与 ④ 信息屏均为空 stub，UART1 不占用")
+endif()
+if(APP_LORA_SHADOW)
+    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（S0 空 stub）")
+else()
+    message(STATUS "APP_LORA_SHADOW=OFF：影子旁路为空 stub，不链接 Blood、OFF 固件行为不变")
 endif()
 if(APP_MQTT_REPORT)
     message(STATUS "APP_MQTT_REPORT=ON：MQTT 上报通道编入（需要可达的 broker）")

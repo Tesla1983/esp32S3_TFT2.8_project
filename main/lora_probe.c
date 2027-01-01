@@ -1,5 +1,6 @@
 #include "lora_probe.h"
 #include "lora_proto.h"
+#include "lora_shadow.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -369,7 +370,13 @@ static void process_line(char *line, uint16_t want_seq, bool *acked) {
     (void)src;
     (void)has_src;
 
-    if (!lp_parse(raw, raw_len, &fr)) {
+    const bool c_ok = lp_parse(raw, raw_len, &fr);
+#if APP_LORA_SHADOW
+    /* M8-1.5 S0：C 权威解析结果已出、业务分支之前投递影子（含 C 拒绝帧；
+       c_ok=false 时 fr 字段未定义，影子只可读 raw 与 c_ok）。 */
+    lora_shadow_offer(raw, raw_len, c_ok, &fr, src, has_src, rssi, has_rssi);
+#endif
+    if (!c_ok) {
         portENTER_CRITICAL(&s_mux);
         s_snap.crc_err++;
         portEXIT_CRITICAL(&s_mux);
