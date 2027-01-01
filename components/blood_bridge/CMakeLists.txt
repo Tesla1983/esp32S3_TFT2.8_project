@@ -31,6 +31,11 @@ else()
         endif()
         target_compile_definitions(${COMPONENT_LIB} PRIVATE
             BLOOD_EXECUTOR_CORE=${APP_LORA_SHADOW_EXEC_CORE}
-            BLOOD_EXECUTOR_PRIORITY=${APP_LORA_SHADOW_EXEC_PRIO})
+            BLOOD_EXECUTOR_PRIORITY=${APP_LORA_SHADOW_EXEC_PRIO}
+            # 正式固件（主工程）编译掉 test_* 钩子，避免误用/减小体积
+            BLOOD_EXECUTOR_TEST_API=0)
+    else()
+        # 独立测试工程（tests/blood/esp32s3_app）保留 test_* 钩子用于 M5.1.x 验证
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE BLOOD_EXECUTOR_TEST_API=1)
     endif()
 endif()

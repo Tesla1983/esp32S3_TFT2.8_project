@@ -121,8 +121,52 @@ def _is_known_intrinsic(name: str) -> bool:
     return any(name.startswith(p) for p in KNOWN_INTRINSIC_PREFIXES)
 
 
+# M7 已证实：std.Map 在 Xtensa 上存在代码生成缺陷（VM 正确、实板 lookup/contains/remove
+# 失效，n>=500 时 trap 桥也无法恢复）⇒ 构建期门禁拒绝任何 std.Map 使用。
+# 唯一豁免：探针包中用于 known-fail 回归跟踪的 map_probe 测试函数（符号含 .map_probe$），
+# 以及 std.Map 库函数自身的 define/declare（被 map_probe 触达时生成）；其余任何函数块
+# 引用 std.Map 一律拒绝（防止未来序列化/缓存/解析模块误用）。
+STD_MAP_ALLOWED_FN_RE = re.compile(
+    r"^blood\$(?:[^@]*\.map_probe\$|std\.(?:Map\.|MapKeyMatch_|map_))")
+STD_MAP_LIB_DECL_RE = re.compile(r"^declare\b.*@blood\$std\.Map\.")
+
+
+def _std_map_gate(ll: str, where: str) -> None:
+    """构建期 std.Map 门禁（M8-1.5 审计补齐）：按 define 块扫描 std.Map 引用。"""
+    hits: list[str] = []
+    cur_fn: str | None = None
+    cur_has = False
+
+    def flush() -> None:
+        nonlocal cur_has
+        if cur_has:
+            if cur_fn is None or not STD_MAP_ALLOWED_FN_RE.search(cur_fn):
+                hits.append(cur_fn or "<outside-define>")
+        cur_has = False
+
+    for line in ll.splitlines():
+        m = re.match(r"^define\s+.*@([^\s(]+)\(", line)
+        if m:
+            flush()
+            cur_fn = m.group(1)
+        elif line.startswith("}"):
+            flush()
+            cur_fn = None
+        if "std.Map" in line:
+            if cur_fn is None and STD_MAP_LIB_DECL_RE.match(line.strip()):
+                continue  # 库函数声明本身允许（使用方在各自函数块里受检）
+            cur_has = True
+    flush()
+    uniq = list(dict.fromkeys(hits))
+    if uniq:
+        raise BloodIRError(
+            f"{where}: IR 门禁拒绝 std.Map 使用（Xtensa 代码生成缺陷 known-fail，"
+            f"仅 map_probe 测试函数豁免）：" + ", ".join(uniq[:10]))
+
+
 def validate_before(ll: str, where: str, is_rt: bool = False) -> None:
-    """改写前门禁：未知 intrinsic / wasm 内存 / 异常属性组 => 直接抛错。"""
+    """改写前门禁：未知 intrinsic / wasm 内存 / 异常属性组 / std.Map => 直接抛错。"""
+    _std_map_gate(ll, where)
     bad: list[str] = []
     for m in re.finditer(r"@(llvm\.[A-Za-z0-9_.]+)\(", ll):
         name = m.group(1)

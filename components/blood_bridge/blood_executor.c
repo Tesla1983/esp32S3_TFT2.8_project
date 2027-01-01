@@ -29,6 +29,9 @@
 #ifndef BLOOD_EXECUTOR_CORE
 #define BLOOD_EXECUTOR_CORE 1
 #endif
+#ifndef BLOOD_EXECUTOR_TEST_API
+#define BLOOD_EXECUTOR_TEST_API 1
+#endif
 
 #define EXEC_QUEUE_LEN 8
 #define EXEC_SLOT_NUM  8
@@ -113,12 +116,15 @@ static void executor_task(void *arg)
 static volatile int s_init_state;
 static portMUX_TYPE s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* ── 测试钩子（M5.1.1/M5.1.2，正式集成不调用）────────────────────────── */
+/* ── 测试钩子（M5.1.1/M5.1.2，正式集成不调用；正式主工程构建已编译掉）────── */
+#if BLOOD_EXECUTOR_TEST_API
 static volatile int s_inject_fail_at = -1; /* 1=req_q 2=free_q 3=首个信号量 4=任务 */
+#endif
 static int s_cfg_core = BLOOD_EXECUTOR_CORE;
 static int s_cfg_prio = BLOOD_EXECUTOR_PRIORITY;
 static uint32_t s_cfg_stack = BLOOD_EXECUTOR_STACK_BYTES;
 
+#if BLOOD_EXECUTOR_TEST_API
 /* M5.1.2：init 前配置调度参数（组合实测用）。未配置时用编译期默认。 */
 void blood_executor_test_set_sched(int core, int prio, uint32_t stack_bytes)
 {
@@ -158,6 +164,7 @@ void blood_executor_test_reset(void)
     s_init_state = 0;
     taskEXIT_CRITICAL(&s_init_mux);
 }
+#endif /* BLOOD_EXECUTOR_TEST_API */
 
 int blood_executor_init(void)
 {
@@ -176,13 +183,18 @@ int blood_executor_init(void)
 
     int rc = 0;
     s_task = NULL;
-    s_req_q = (s_inject_fail_at == 1) ? NULL
+#if BLOOD_EXECUTOR_TEST_API
+#define BLOOD_TEST_INJECT(p) (s_inject_fail_at == (p))
+#else
+#define BLOOD_TEST_INJECT(p) (0)
+#endif
+    s_req_q = BLOOD_TEST_INJECT(1) ? NULL
               : xQueueCreate(EXEC_QUEUE_LEN, sizeof(exec_req_t *));
-    s_free_q = (rc == 0 && s_inject_fail_at != 2)
+    s_free_q = (rc == 0 && !BLOOD_TEST_INJECT(2))
                ? xQueueCreate(EXEC_SLOT_NUM, sizeof(exec_req_t *)) : NULL;
     if (!s_req_q || !s_free_q) rc = -1;
     for (int i = 0; rc == 0 && i < EXEC_SLOT_NUM; i++) {
-        s_slots[i].done = (i == 0 && s_inject_fail_at == 3)
+        s_slots[i].done = (i == 0 && BLOOD_TEST_INJECT(3))
                           ? NULL : xSemaphoreCreateBinary();
         if (!s_slots[i].done) rc = -2;
     }
@@ -193,14 +205,17 @@ int blood_executor_init(void)
         }
     }
     if (rc == 0) {
-        BaseType_t ok = (s_inject_fail_at == 4)
+        BaseType_t ok = BLOOD_TEST_INJECT(4)
                         ? pdFAIL : xTaskCreatePinnedToCore(executor_task, "blood_exec",
                                                 (uint32_t)s_cfg_stack, NULL,
                                                 (UBaseType_t)s_cfg_prio, &s_task,
                                                 (BaseType_t)s_cfg_core);
         if (ok != pdPASS) rc = -4;
     }
+#undef BLOOD_TEST_INJECT
+#if BLOOD_EXECUTOR_TEST_API
     s_inject_fail_at = -1; /* 注入只影响一次 init 调用 */
+#endif
     if (rc == 0) {
         memset(&s_stats, 0, sizeof(s_stats));
         taskENTER_CRITICAL(&s_init_mux);

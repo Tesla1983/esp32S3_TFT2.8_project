@@ -548,3 +548,58 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
     与 ON 影子无关（S2B 2h 长稳同样硬件路径曾正常），IMU 首帧 456ms。
 - 结论：ON 候选已接入正式固件默认构建并通过 60 s 接入验证；板上运行正式 ON 固件
   （ELF `ad7c2683…`）。后续任何开关/调度/驱动变更须按里程碑重新回归（S2B 类长稳复跑）。
+
+---
+
+## 17. 审计复审与加固（2027-01-01 晚）
+
+复审输入：一份基于 S1 之前旧快照的审计（"受限可用，需先 OFF 基线/静态队列/降级"）。
+对照当前仓库，其多数风险建议在 S0–S3 已落地；实查后仍成立并已修复的两点：
+
+### 17.1 std.Map 构建期 IR 门禁（`tools/blood/ir2xtensa.py`）
+
+- 新增 `_std_map_gate()`（在 `validate_before` 中调用）：按 `define` 函数块扫描，
+  任何函数块引用 `std.Map` 直接 `BloodIRError` 拒绝构建。
+- 唯一豁免：已知失败探针函数 `map_probe`（符号含 `.map_probe$`）及其触达的
+  `std.Map.* / std.MapKeyMatch_* / std.map_*` 库自身定义与库函数 `declare`。
+- 自测：`map_probe`/库定义/库 declare 放行；普通函数 `foo` 引用与全局引用拒绝。
+- 用新门禁重建 `tests/blood/probe` 包：`40 shards, compiled 39 failed 0`，
+  `libblood.a` sha256 仍为 `db1a13363010ea13fc891972587cf4556e453e5c5029de809b2e14d15aeb0924`
+  （1,510,436 B，与门禁前逐字节一致，不改变已验证二进制）。
+
+### 17.2 正式固件编译掉 `blood_executor_test_*` 钩子
+
+- `components/blood_bridge/CMakeLists.txt`：正式主工程（`APP_LORA_SHADOW` 已定义）置
+  `BLOOD_EXECUTOR_TEST_API=0`；独立测试工程（未定义）置 1。
+- `blood_bridge.h` / `blood_executor.c`：测试钩子（`test_set_sched/shutdown/fail_at/reset`）
+  与 `s_inject_fail_at` / 注入判断按宏编译；正式构建无任何 test hook 符号
+  （`nm | grep -c blood_executor_test_` = 0）。正式调度仅由 CMake CACHE 宏注入；
+  测试工程重新编译通过（钩子保留用于 M5.1.x 验证）。
+
+### 17.3 其余审计项核对（均已满足或属旧快照）
+
+- 单执行上下文/强制 `blood_executor_run()`/禁 ISR 与 lora 直调：满足（唯一 Blood 调用点
+  `lora_shadow.c::shadow_blood_entry`，仅 Executor 回调内执行；`lora_shadow.c` 不暴露直调 API）。
+- 注入点在 C `lp_parse` 判定后、reject 分支前、`c_ok=false` 不读 fr 字段：满足
+  （`lora_probe.c::process_line` / `lora_shadow_offer` 只 c_ok 时拷贝 c_frame）。
+- 静态队列/静态栈/丢新计数/实测耗时/Executor 初始化失败仅禁影子：S1A/S1B/S2B 已实现并实测。
+- 审计建议的「条件 `PRIV_REQUIRES`」与本仓库实测相反：条件依赖会被 IDF 依赖缓存吞掉，
+  现方案为无条件依赖 + 组件内 OFF 只注册占位源 `blood_bridge_off.c`
+  （OFF ELF `1bf40ce3…` 中 `blood/lora_shadow` 符号 0）；ON/OFF 两份冻结验收已留档。
+- **24–72 h 正式验收**：仍未执行（`docs/stability-acceptance.md §5` 待办）；
+  S2B 2 h01m38s 已通过，正式 24 h 仍需按脚本由用户独立终端启动采集（`tools/soak_24h.py`）。
+
+### 17.4 新正式固件验证
+
+- 变更后重编：ELF SHA256 `220bca9b23703f3ef22831cb8968738b643945d41d57bc5586d84d239afb9d`，
+  `.bin` 2,193,744 B（比上一版 `ad7c2683…` 少 144 B：移除 test hooks）。已烧录。
+- 60 s 接入验证（`log_audit_verify`）：`LORASH` 就绪（core1/p1、静态栈 4096）与
+  `lora_task core=1/p3`；`prod=proc=ok_ok=98 drop=0 dis=0 qmax=1`、
+  `rej_rej/ok_rej/rej_ok/fdiff/trap/execfail=0`、`sh_hwm=3032`；
+  `ex_n=100 ex_done=100 ex_fail=0 ex_traps=0 ex_hwm=11484`、`wait16/exec64/e2e549/notify36µs`；
+  `pl_n=296 pl_avg=37µs pl_max=163µs uart_gap_max=1.02s uart_buf_max=33`；
+  ROUND 8/9 `TX=80/90 ACK=80/90 RETRY=0 FAIL=0 CRC_ERR=0`；IMU `frames=5813 dup=0/5812
+  seq_err=0 ovf=0 err=0`。启动期 LSM6DS3 仍为已知偶发慢启动（attempt 1/2 未达 6 字，
+  attempt 3 EV_BOOT 自愈成功 840 ms）。
+- 独立测试工程（含 test hooks）重新编译通过；CI `firmware.yml` 的 libblood 构建路径
+  同样受门禁保护且当前 probe 包通过。

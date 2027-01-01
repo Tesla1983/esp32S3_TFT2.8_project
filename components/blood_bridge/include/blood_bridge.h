@@ -106,7 +106,12 @@ int blood_executor_init(void);
 int blood_executor_init_state(void);
 #define BLOOD_EXEC_INIT_CLAIMED (-5)
 
-/* ── 测试钩子（M5.1.1，正式集成禁止调用）──────────────────────────────────
+#ifndef BLOOD_EXECUTOR_TEST_API
+#define BLOOD_EXECUTOR_TEST_API 1  /* 独立测试工程默认保留；正式主工程组件由 CMake 置 0 编译掉 */
+#endif
+
+#if BLOOD_EXECUTOR_TEST_API
+/* ── 测试钩子（M5.1.1，正式集成禁止调用；正式主工程构建已编译掉）─────────────
  * fail_at: 1=req_q 创建失败 2=free_q 3=首个信号量 4=Executor 任务创建失败；
  * 只影响下一次 init。reset: 把状态机归零以便重试（注入路径已回滚干净）。 */
 void blood_executor_test_fail_at(int fail_at);
@@ -117,6 +122,7 @@ void blood_executor_test_reset(void);
 void blood_executor_test_set_sched(int core, int prio, uint32_t stack_bytes);
 /* 无在途请求时安全关停（业务侧先保证无提交者），状态归零可重新 init。 */
 void blood_executor_test_shutdown(void);
+#endif /* BLOOD_EXECUTOR_TEST_API */
 
 /* 默认调度参数（与 blood_executor.c 编译期默认一致）：core1 / p6 / 12288B。 */
 #define BLOOD_EXECUTOR_DEFAULT_CORE   1
