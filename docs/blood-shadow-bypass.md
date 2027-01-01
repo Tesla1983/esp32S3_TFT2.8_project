@@ -771,14 +771,17 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 
 - **SELFTEST=2（field_diff）**：`SELFTEST DIFF-FUSE PASS: mode=2 fused=1 fdiff=1 ok_rej=0 rej_ok=0 difflog=1 proc=8`；
   日志 `DIFF#1 id=8 bucket=2 len=13 ... | C:ok ... | B:ok=1 ...`；`ROUND 6 TX=60 ACK=60` 继续。
+- **SELFTEST=3（ok_rej，补测）**：`SELFTEST DIFF-FUSE PASS: mode=3 fused=1 fdiff=0 ok_rej=1 rej_ok=0 difflog=1 proc=8`；
+  日志 `DIFF#1 id=8 bucket=3 len=13 ... | C:ok ... | B:ok=1 ...`；熔断后 `ROUND 7 TX=70 ACK=70` 继续；
+  `fskip=68` 持续增长而 Executor `ex_n=10` 恒定（=8 processed + 2 smoke），证明熔断后未再产生 Executor/Blood 调用。
 - **SELFTEST=4（rej_ok）**：`SELFTEST DIFF-FUSE PASS: mode=4 fused=1 fdiff=0 ok_rej=0 rej_ok=1 difflog=1 proc=8`；
   日志 `DIFF#1 ... bucket=4 ... | C:reject | B:ok=0 ...`；`ROUND 7 TX=70 ACK=70` 继续。
-  （mode 3=ok_rej 与 mode 2 共用 `c_ok=true` 日志分支与同一熔断路径，未单独板测。）
-- **正式 ON 构建（SELFTEST=0）**：ELF `00f0802c24b5624ce09cdb422f6390e25c93b68f183961fa574be79565a6af44`
-  （已烧录；较 `feb79375…` 变化来自 SELFTEST 条件编译块行号/debug 信息）。30 s 复核 `log_a4_final`：
-  `prod=proc=42 drop=0 fused=0 fskip=0 fdrain=0 hb=46 pdelta=2`、`ok_ok=42`、ROUND 4
-  `TX=40 ACK=40 RETRY=0 FAIL=0`、IMU `int1_isr=54 rounds=0 frames=2784 dup=0/2783
-  seq_err=0 ovf=0 err=0`。
+  三种模式共用同一强制桶/熔断代码，现已全部单独板测通过（`log_a4_st2/st4`、`log_a5_st3`）。
+- **正式 ON 构建（SELFTEST=0）**：最新重编 ELF `21ce058ebd94ee104f0837ff27bf927130e9bc2495b4b22ccae8f1a6ad5c0a68`
+  （已烧录；`log_a5_final` 30 s 复核：`prod=proc=42 drop=0 fused=0 fskip=0 fdrain=0 hb=46 pdelta=2`、
+  `ok_ok=42`、Executor `ex_n=44`、ROUND 4 `TX=40 ACK=40 RETRY=0 FAIL=0`、IMU `int1_isr=52 rounds=0
+  frames=2683 dup=0/2682 seq_err=0 ovf=0 err=0`；FIFO 走已知 attempt 3 EV_BOOT 自愈）。
+  此前同配置构建 `00f0802c…`（`log_a4_final`）行为一致。
 - **OFF 两组合（含 `--bin`）本地 PASS**：
   - `SHADOW=0 TEST=1`：`APP_LORA_SHADOW=['0'] APP_LORA_TEST=['1']`，无 libblood/真实桥接对象/map 残留/.bin 无标记；
   - `SHADOW=1 TEST=0`（`APP_LORA_SHADOW_LIBBLOOD` 指向不存在路径）：`APP_LORA_SHADOW=['0'] APP_LORA_TEST=['0']`，同上。
@@ -787,5 +790,6 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 
 - **正式 24–72 h 整机长稳验收**：尚未执行（仅有 S2B 2h01m38s 影子长稳）；**按用户要求，收到明确指示后再启动**。
 - 掉电冷启动矩阵（多轮 USB 断电重启）待后续批次；当前只有单次掉电复核 `log_a3_powercycle`。
+  **审计建议的 10 轮断电冷启动本轮按用户要求暂不做**，留作独立后续验收项。
 - 真实流量 `ok_rej/rej_ok/field_diff` 仍 0 样本（结构性原因见 20.1，故用 SELFTEST 强制注入验证）。
 - 旧版 `pub=41,361,385` 完整因果仍标「未完全证明」；`pl_max` 单次极值口径按 §19 记录。
