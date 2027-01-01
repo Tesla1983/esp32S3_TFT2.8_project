@@ -30,12 +30,19 @@
 #define APP_LORA_TEST 0
 #endif
 
+#ifndef APP_LORA_SHADOW_CONS_CORE
+#define APP_LORA_SHADOW_CONS_CORE 1
+#endif
+#ifndef APP_LORA_SHADOW_CONS_PRIO
+#define APP_LORA_SHADOW_CONS_PRIO 1
+#endif
+
 static const char *TAG = "LORASH";
 
 #define LORA_SHADOW_Q_LEN            16u
 #define LORA_SHADOW_TASK_STACK_BYTES 4096u
-#define LORA_SHADOW_TASK_PRIO        1
-#define LORA_SHADOW_TASK_CORE        1 /* APP_CPU：避开 sensor/IMU(同核 p2/p3) 之外的低优先级消费 */
+#define LORA_SHADOW_TASK_PRIO        APP_LORA_SHADOW_CONS_PRIO
+#define LORA_SHADOW_TASK_CORE        APP_LORA_SHADOW_CONS_CORE /* S2A：CACHE 可配（默认 core1/p1） */
 
 typedef struct {
     uint8_t raw[LP_MAX_FRAME];

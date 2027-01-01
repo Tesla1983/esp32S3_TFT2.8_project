@@ -132,6 +132,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_LORA_TEST=${APP_LORA_TEST}
                            APP_LORA_SHADOW=${APP_LORA_SHADOW}
                            APP_LORA_SHADOW_SELFTEST=${APP_LORA_SHADOW_SELFTEST}
+                           APP_LORA_CORE=${APP_LORA_CORE}
+                           APP_LORA_SHADOW_CONS_CORE=${APP_LORA_SHADOW_CONS_CORE}
+                           APP_LORA_SHADOW_CONS_PRIO=${APP_LORA_SHADOW_CONS_PRIO}
                            APP_MQTT_REPORT=${APP_MQTT_REPORT})
 if(APP_LORA_TEST)
     message(STATUS "APP_LORA_TEST=ON：UART1(GPIO17/18) LoRa 自检 + ④ 信息屏启用；RST(GPIO16) 保持高阻不驱动")

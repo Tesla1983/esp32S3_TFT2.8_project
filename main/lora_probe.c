@@ -51,6 +51,10 @@
 
 static const char *TAG = "LORA";
 
+#ifndef APP_LORA_CORE
+#define APP_LORA_CORE -1
+#endif
+
 #define LORA_UART            UART_NUM_1
 #define LORA_TX_GPIO         GPIO_NUM_17
 #define LORA_RX_GPIO         GPIO_NUM_18
@@ -820,6 +824,10 @@ static void lora_task(void *arg) {
     uint8_t  fail_streak = 0;
     bool     at_ok;
 
+    ESP_LOGI(TAG, "lora_task 运行记录：core=%d prio=%d stack=%d cfg_core=%d",
+             (int)xTaskGetCoreID(NULL), LORA_TASK_PRIO, LORA_TASK_STACK,
+             (int)APP_LORA_CORE);
+
     /* 让模块先完成自己的上电启动；期间 RX 缓冲已在驱动里，数据不会丢。 */
     vTaskDelay(pdMS_TO_TICKS(LORA_BOOT_DELAY_MS));
 
@@ -1002,9 +1010,14 @@ void lora_probe_start(void) {
     portEXIT_CRITICAL(&s_mux);
     s_started = true;
 
-    const BaseType_t ok = xTaskCreate(lora_task, "lora_probe",
-                                      LORA_TASK_STACK, NULL,
-                                      LORA_TASK_PRIO, NULL);
+    const BaseType_t ok = (APP_LORA_CORE >= 0)
+        ? xTaskCreatePinnedToCore(lora_task, "lora_probe",
+                                  LORA_TASK_STACK, NULL,
+                                  LORA_TASK_PRIO, NULL,
+                                  (BaseType_t)APP_LORA_CORE)
+        : xTaskCreate(lora_task, "lora_probe",
+                      LORA_TASK_STACK, NULL,
+                      LORA_TASK_PRIO, NULL);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "自检任务创建失败：UART1 已占用但无探针");
         portENTER_CRITICAL(&s_mux);

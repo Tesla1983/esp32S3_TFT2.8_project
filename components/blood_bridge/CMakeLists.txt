@@ -22,7 +22,15 @@ else()
         WHOLE_ARCHIVE
     )
     if(DEFINED APP_LORA_SHADOW)
+        # S2A：调度参数来自项目级 CACHE（根 CMakeLists 定义，默认 core1/p2）
+        if(NOT DEFINED APP_LORA_SHADOW_EXEC_CORE)
+            set(APP_LORA_SHADOW_EXEC_CORE 1)
+        endif()
+        if(NOT DEFINED APP_LORA_SHADOW_EXEC_PRIO)
+            set(APP_LORA_SHADOW_EXEC_PRIO 2)
+        endif()
         target_compile_definitions(${COMPONENT_LIB} PRIVATE
-            BLOOD_EXECUTOR_CORE=1 BLOOD_EXECUTOR_PRIORITY=2)
+            BLOOD_EXECUTOR_CORE=${APP_LORA_SHADOW_EXEC_CORE}
+            BLOOD_EXECUTOR_PRIORITY=${APP_LORA_SHADOW_EXEC_PRIO})
     endif()
 endif()

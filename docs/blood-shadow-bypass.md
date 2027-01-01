@@ -333,3 +333,58 @@ ex_exec_avg=59 ex_e2e_avg=1134 ex_notify_avg=484 | ex_inflight_max=1 ex_qpend_ma
 - 调度 A/B：先记录 `lora_task` 实际核心（当前 `xTaskCreate` 未固定核，需 `xTaskGetCoreID`），
   再跑 core/优先级候选矩阵；S2B 按 §9 做 30min/2h 长跑与四类桶覆盖。
 - `pl_max` 阈值口径复评（单次 max 易被 OS 抖动支配）。
+
+---
+
+## 12. S2A 调度候选矩阵（2027-01-01）
+
+### 参数化（全部仅测试构建改，默认值保持已验证基线）
+
+根 `CMakeLists.txt`（`project()` 前）新增 CACHE：`APP_LORA_CORE`（默认 `-1` = 不绑定，
+`xTaskCreate`；0/1 = `xTaskCreatePinnedToCore`）、`APP_LORA_SHADOW_EXEC_CORE`（默认 1）、
+`APP_LORA_SHADOW_EXEC_PRIO`（默认 2，注入 `blood_bridge` 的 `BLOOD_EXECUTOR_*`）、
+`APP_LORA_SHADOW_CONS_CORE`（默认 1）、`APP_LORA_SHADOW_CONS_PRIO`（默认 1）。
+`lora_task` 启动时打印 `lora_task 运行记录：core=… prio=… stack=… cfg_core=…`。
+
+**`lora_task` 实际核心记录**：未绑定（`APP_LORA_CORE=-1`）时 `xTaskCreate` 创建的任务
+`xTaskGetCoreID(NULL)` 返回 **2147483647 = `tskNO_AFFINITY`（0x7FFFFFFF）**，表示未绑定、
+可被调度到任一核（不是固定在 core0）。因此按 `core=0` / `core=1` 显式绑定各跑一轮矩阵。
+
+### 矩阵（每候选 55 s 真实 TP1110-MK20 ACK 流量，APP_LORA_SHADOW=1 APP_LORA_TEST=1 SELFTEST=0）
+
+Exec core 固定 1、consumer core 固定 1（本矩阵变量：lora core × Exec prio p2/p3 ×
+consumer prio p1/p2），加 OFF 默认基线参考（S1B：`pl_avg 29-33µs`，`uart_gap≈0.88s`，
+`uart_buf=33`）。
+
+| 候选（lora / Exec / Cons） | lora 实测 core | prod/proc/drop/qmax | pl_avg/pl_max µs | uart_gap_ms / buf | ex wait / exec / e2e / notify µs | work_max_plain µs | ROUND TX/ACK/FAIL |
+|---|---|---|---|---|---|---|---|
+| 默认未绑定 / c1p2 / c1p1 | NO_AFFINITY | 78/78/0/1 | 40 / 267 | 879 / 33 | 404 / 69 / 1129 / 86 | 61141 | 70/70/0 |
+| c0 / c1p2 / c1p1 | 0 | 75/75/0/1 | 42 / 552 | 900 / 33 | 782 / 70 / 1828 / 467 | 70303 | 70/70/0 |
+| c1 / c1p2 / c1p1 | 1 | 83/83/0/1 | **35 / 126** | 897 / 33 | **94 / 66 / 649 / 36** | 11137 | 80/80/0 |
+| c0 / c1p3 / c1p1 | 0 | 90/90/0/1 | 40 / 242 | 889 / 33 | 14 / 67 / 628 / 36 | 97652 | 90/90/0 |
+| c0 / c1p2 / c1p2 | 0 | 92/92/0/1 | 40 / 241 | 920 / 33 | 26 / 68 / 626 / 30 | 47258 | 90/90/0 |
+| c0 / c1p3 / c1p2 | 0 | 91/91/0/1 | 39 / 154 | 910 / 33 | 14 / 67 / 624 / 34 | 11308 | 90/90/0 |
+| c1 / c1p3 / c1p1 | 1 | 84/84/0/1 | 35 / 148 | 1020 / 33 | 546 / 66 / 1026 / 43 | 53787 | 80/80/0 |
+| c1 / c1p2 / c1p2 | 1 | 86/86/0/1 | 36 / 158 | 1030 / 33 | 187 / 66 / 788 / 34 | 8373 | 80/80/0 |
+| c1 / c1p3 / c1p2 | 1 | 90/90/0/1 | 35 / 156 | 1030 / 33 | 409 / 66 / 1014 / 44 | 15517 | 90/90/0 |
+
+所有候选：`ok_ok=prod`、`rej_rej/ok_rej/rej_ok/fdiff/trap/execfail=0`、`drop=0`、`qmax=1`、
+`seq_err=0`、`dup=0`、IMU 20Hz、`int1_isr`≈2/s、`ovf=0 err=0`，无 panic/TWDT；
+`sh_hwm=3032 B`、`ex_hwm=11484~11488 B`、`imu_hwm=1672~1916 B` 均在安全余量内；
+`work_max_plain` 在第 2 候选出现 61~98ms 离群（OFF 基线自身也曾 63.6ms），属系统调度抖动
+而非候选差异；`work_max_report` 200~330ms 各候选均有（既有 GUI/上报路径长尾）。
+
+### 选定结果
+
+**最终调度 = 候选 `c1e2n1`：`lora_task` 绑定 core1 / p3 / 3072B；
+Blood Executor core1 / p2 / 12288B；影子消费者 core1 / p1 / 4096B（静态栈）。**
+依据：该候选 `process_line` 均值最低（35µs，与其它 core1 候选相同）、单次 max 最低
+（126µs）、Executor 段耗时最低（wait 94 / exec 66 / e2e 649 / notify 36 µs），
+`work_max_plain` 11ms 无异常长尾。代价：三个影子相关任务与 sensor(p3)/imu(p2) 同挤 core1，
+但 55s 实测未见 IMU/FIFO 指标恶化；S2B 用 2h 长跑最终确认。
+
+**注意**：`APP_LORA_CORE` 默认仍为 `-1`（不改变 OFF 基线行为）；最终 ON 部署/长跑构建显式
+传 `-DAPP_LORA_SHADOW=1 -DAPP_LORA_TEST=1 -DAPP_LORA_SHADOW_SELFTEST=0 -DAPP_LORA_CORE=1
+-DAPP_LORA_SHADOW_EXEC_CORE=1 -DAPP_LORA_SHADOW_EXEC_PRIO=2
+-DAPP_LORA_SHADOW_CONS_CORE=1 -DAPP_LORA_SHADOW_CONS_PRIO=1`。
+日志：`.workbuddy/log_s2a_<候选>.txt`；矩阵脚本 `.workbuddy/tmp/s2a_matrix.sh`。
