@@ -885,13 +885,16 @@ static void test_executor_e2e(void)
             pass += ctx[i].pass; fail += ctx[i].fail; traps += ctx[i].traps;
         }
         printf("EXEC_E2E workers=%d jobs=%u pass=%u fail=%u traps=%u "
-               "wait_avg=%llu wait_max=%u exec_avg=%llu exec_max=%u "
-               "e2e_avg=%llu e2e_max=%u depth_max=%u hwm=%u\n",
+               "pool_avg=%llu wait_avg=%llu wait_max=%u exec_avg=%llu exec_max=%u "
+               "comp_avg=%llu e2e_avg=%llu e2e_max=%u inflight_max=%u queue_wait_max=%u hwm=%u\n",
                workers[ci], (unsigned)total_jobs, (unsigned)pass, (unsigned)fail, (unsigned)traps,
+               (unsigned long long)(st.pool_sum_us / st.n_samples),
                (unsigned long long)(st.wait_sum_us / st.n_samples), (unsigned)st.wait_max_us,
                (unsigned long long)(st.exec_sum_us / st.n_samples), (unsigned)st.exec_max_us,
+               (unsigned long long)(st.comp_sum_us / st.n_samples),
                (unsigned long long)(st.e2e_sum_us / st.n_samples), (unsigned)st.e2e_max_us,
-               (unsigned)st.queue_depth_max, (unsigned)st.stack_hwm_bytes);
+               (unsigned)st.inflight_max, (unsigned)st.queue_wait_max,
+               (unsigned)st.stack_hwm_bytes);
         ck(st.n_samples == total_jobs && pass == total_jobs && fail == 0 &&
            traps == 0, "m715_e2e_ok",
            (int)(pass + fail + traps), (int)total_jobs);

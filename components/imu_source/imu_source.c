@@ -139,7 +139,13 @@ static uint32_t s_write_idx = 0u;          /* 写者私有：下一个写入槽�
 
 /* ── 统计（只由写者更新，读者只读，故无需原子操作） ── */
 static uint32_t s_published = 0u;
-static uint32_t s_overrun = 0u;
+static uint32_t s_overrun = 0u;      /* 兼容旧字段：OVR 位被观察到次数 */
+static uint32_t s_ovr_rise = 0u;     /* M8-1.3：OVR 上升沿次数 */
+static bool s_ovr_prev = false;      /* 上一次状态采样时 OVR 位 */
+static uint32_t s_ovr_full_seen = 0u;
+static uint32_t s_notify_merged = 0u;
+static uint16_t s_ovr_last_status2 = 0u;
+static uint16_t s_ovr_last_diff = 0u;
 static uint32_t s_read_error = 0u;
 static uint32_t s_batch_count = 0u;
 static volatile uint32_t s_batch_max_us = 0u; /* M8-1：单轮排空最大耗时 */
@@ -274,9 +280,13 @@ static void imu_source_task(void *arg) {
     int16_t words[IMU_SOURCE_MAX_BURST_FRAMES * IMU_SOURCE_WORDS_PER_FRAME];
 
     while (1) {
-        /* 等 INT1 通知；超时兜底见头文件说明。 */
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_SOURCE_WAIT_TIMEOUT_MS)) > 0) {
+        /* 等 INT1 通知；超时兜底见头文件说明。
+         * M8-1.3：ulTaskNotifyTake(pdTRUE) 返回被清除的通知累计数，
+         * >1 说明期间发生了通知合并，单独记录以区分真实中断频率。 */
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_SOURCE_WAIT_TIMEOUT_MS));
+        if (notified > 0u) {
             s_fifo_wake_notify++;
+            if (notified > 1u) s_notify_merged += notified - 1u;
         } else {
             s_fifo_wake_timeout++;
         }
@@ -295,9 +305,11 @@ static void imu_source_task(void *arg) {
             }
             const int64_t batch_t0 = esp_timer_get_time(); /* M8-1：整轮排空耗时 */
 
-            /* ── 检查溢出 ──
-               溢出意味着硬件 FIFO 已满并被覆盖 ⇒ 有数据永久丢失。
-               CONTINUOUS 模式下这是"读得太慢"的告警，不是致命错误。 */
+            /* ── 单次状态读取（M8-1.3 P1）──
+               从同一次 FIFO_STATUS1/2 事务提取 OVR/FULL 与 DIFF_FIFO，
+               不再在排空前调用 lsm6ds3_fifo_level() 二次读状态：
+               驱动启用 TAP_CFG1.LIR=1，读 FIFO_STATUS 会清中断锁存，
+               水位仍 ≥ 水印时二次读取可能令 INT1 反复重新置位，形成 ISR 风暴。 */
             uint16_t status = 0u;
             if (lsm6ds3_fifo_status(s_dev, &status) != ESP_OK) {
                 s_read_error++;
@@ -307,28 +319,34 @@ static void imu_source_task(void *arg) {
             s_fifo_status_ok++;
             s_fifo_last_status_raw = status;
             const uint8_t s2 = (uint8_t)((status >> 8) & 0xFFu);
-
-            if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
-                s_overrun++;
-                /* 不重新配置 FIFO —— CONTINUOUS 模式会自动继续写，
-                   重新配置反而会丢掉正在写入的这段。只记录并继续读。 */
-                ESP_LOGW(TAG, "FIFO 溢出（读得太慢），累计 %lu 次",
-                         (unsigned long)s_overrun);
-            }
-
-            /* ── 读当前水位 ── */
-            uint16_t level = 0u;
-            if (lsm6ds3_fifo_level(s_dev, &level) != ESP_OK) {
-                s_read_error++;
-                imu_source_unlock_bus();
-                break;
-            }
+            uint16_t level = (uint16_t)((((status >> 8) & LSM6DS3_FIFO_STATUS2_LEVEL_MASK) << 8) |
+                                        (status & LSM6DS3_FIFO_STATUS1_LEVEL_MASK));
             s_fifo_level_ok++;
             s_fifo_last_level_raw = level;
             s_last_level = level;
             if (level > s_max_level) {
                 s_max_level = level;
             }
+
+            if (s2 & LSM6DS3_FIFO_STATUS_OVERRUN_FLAG) {
+                s_overrun++;
+                const bool rise = !s_ovr_prev;
+                s_ovr_prev = true;
+                if (rise) {
+                    s_ovr_rise++;
+                    s_ovr_last_status2 = s2;
+                    s_ovr_last_diff = level;
+                }
+                /* CONTINUOUS 模式自动覆盖最旧数据，不重配 FIFO；只记录并继续读。 */
+                ESP_LOGW(TAG,
+                         "FIFO 溢出（读得太慢），观察 %lu 次 / 上升沿 %lu 次 "
+                         "ST2=0x%02X DIFF=%u",
+                         (unsigned long)s_overrun, (unsigned long)s_ovr_rise,
+                         (unsigned)s2, (unsigned)level);
+            } else {
+                s_ovr_prev = false;
+            }
+            if (s2 & LSM6DS3_FIFO_STATUS_FULL_FLAG) s_ovr_full_seen++;
 
             /* 只取完整帧，零头留在 FIFO 里等下一批（避免帧错位）。 */
             uint16_t frames = (uint16_t)(level / IMU_SOURCE_WORDS_PER_FRAME);
@@ -380,6 +398,24 @@ static void imu_source_task(void *arg) {
                 remaining = (uint16_t)(remaining - n);
             }
 
+            /* ── 排空后新水位（M8-1.3 P1）──
+               仍在总线锁内重新读一次 FIFO_STATUS 取得真实剩余水位，
+               禁止用排空前的旧 level 决定是否继续下一轮：
+               旧逻辑读到 300 字→读走 300 字→仍按旧 300 字判断→自激排空循环。 */
+            uint16_t level_after = level;
+            if (!read_failed) {
+                uint16_t status_after = 0u;
+                if (lsm6ds3_fifo_status(s_dev, &status_after) == ESP_OK) {
+                    s_fifo_status_ok++;
+                    s_fifo_last_status_raw = status_after;
+                    level_after = (uint16_t)((((status_after >> 8) & LSM6DS3_FIFO_STATUS2_LEVEL_MASK) << 8) |
+                                             (status_after & LSM6DS3_FIFO_STATUS1_LEVEL_MASK));
+                    s_fifo_level_ok++;
+                    s_fifo_last_level_raw = level_after;
+                    s_last_level = level_after;
+                    if (level_after > s_max_level) s_max_level = level_after;
+                }
+            }
             imu_source_unlock_bus();
             {
                 const uint32_t batch_us =
@@ -391,14 +427,11 @@ static void imu_source_task(void *arg) {
                 break;
             }
 
-            /* 闸门 ②：只有水位仍 ≥ 水印（又攒够一整批）才继续排。
-               不足一批 ⇒ 退出，让出 CPU 等下一次 INT1。
-               ⚠️ 这里的判断**不能用 "> 0"** —— 稳态下 100 Hz 灌数据
-               会使残留水位永远 > 0，那就是无出口循环（见函数头注释）。 */
-            if (level < IMU_SOURCE_WATERMARK_FRAMES * IMU_SOURCE_WORDS_PER_FRAME) {
+            /* 闸门 ②：只有排空后的新水位仍 ≥ 水印才继续排（M8-1.3 修正）。 */
+            if (level_after < IMU_SOURCE_WATERMARK_FRAMES * IMU_SOURCE_WORDS_PER_FRAME) {
                 break;
             }
-            s_fifo_rounds++; /* 完整走完一轮排空 */
+            s_fifo_rounds++; /* 真实后续积压才计入额外排空轮 */
         }
     }
 }
@@ -597,6 +630,12 @@ imu_source_status_t imu_source_get_status(void) {
             ? -1 : (int32_t)((s_first_publish_us - s_init_done_us) / 1u);
     st.fifo_last_status_raw = s_fifo_last_status_raw;
     st.fifo_last_level_raw = s_fifo_last_level_raw;
+    st.ovr_poll_hit = s_overrun;
+    st.ovr_rise_count = s_ovr_rise;
+    st.fifo_full_seen = s_ovr_full_seen;
+    st.notify_merged = s_notify_merged;
+    st.ovr_last_status2 = s_ovr_last_status2;
+    st.ovr_last_diff = s_ovr_last_diff;
 
     return st;
 }

@@ -482,7 +482,8 @@ void diag_periodic(void) {
              "rounds=%lu st_ok=%lu lvl_ok=%lu empty=%lu frames=%lu "
              "first_pub=%dus st_raw=0x%04x lvl_raw=%lu | lock fifo=%lu/%lu/%lu/%luus "
              "sensor=%lu/%lu/%lu/%luus | batch_max=%luus hold_max=%luus "
-             "ovf=%lu err=%lu pub=%lu level=%lu age=%luus",
+             "ovf=%lu err=%lu pub=%lu level=%lu age=%luus "
+             "ovr_rise=%lu full=%lu merged=%lu ovr_st2=0x%02x ovr_diff=%lu",
              (unsigned long)rt.cycles,
              (unsigned long)rt.work_max_plain_us,
              (unsigned long)rt.work_max_report_us,
@@ -513,7 +514,12 @@ void diag_periodic(void) {
              (unsigned long)imu.read_error_count,
              (unsigned long)imu.published,
              (unsigned long)imu.last_level_words,
-             (unsigned long)age_us);
+             (unsigned long)age_us,
+             (unsigned long)imu.ovr_rise_count,
+             (unsigned long)imu.fifo_full_seen,
+             (unsigned long)imu.notify_merged,
+             (unsigned)imu.ovr_last_status2,
+             (unsigned long)imu.ovr_last_diff);
   }
 
   /* ── 1. 各任务栈水位 ──

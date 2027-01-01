@@ -134,3 +134,48 @@
   `rounds` ~375k（~312/s），而传感器 ODR 仅 104Hz ⇒ 存在高频 ISR/排空循环，
   可能是 OVR 周期性触发的相关因素。当前姿态数据连续、无功能退化，
   故仅记录为新 P2 观察项，不在本轮改动 imu_source 排空策略。
+
+---
+
+# M8-1.3 根因定位与修复：INT1 自激排空循环（2027-01-01）
+
+## 审计假设与实证 RCA
+
+审计指出两个代码缺陷，实板数据证实二者叠加即完整解释三大异常：
+
+1. **排空前二次读 FIFO_STATUS**：原流程先 `lsm6ds3_fifo_status()` 查 OVR，
+   再调 `lsm6ds3_fifo_level()`（内部又读一次 FIFO_STATUS），然后才读 FIFO 数据。
+   驱动启用 `TAP_CFG1.LIR=1`，读状态即清中断锁存；水位仍 ≥ 水印时 INT1 立刻
+   重新置位 ⇒ 重复上升沿 ⇒ ISR 风暴。
+2. **排空后使用旧 `level` 判断**：`frames = level/6` 读走全部数据后，
+   `if (level < 水印) break` 用的仍是排空前旧值（如 300），恒不成立 ⇒
+   反复进入下一轮排空，形成「ISR↔排空」自激循环。
+
+三项异常全部由此解释：`int1_isr≈20k/s`（预期 2/s）、`rounds≈312/s`、
+`pub≈34,468 帧/s`（100 Hz ODR 下物理不可能；`Δpub == Δframes == 41,361,385`
+确认不是抄录错，而是固件真的重复发布了不可能数量的帧）。`ovf=22` 是周期
+性真实溢出，但旧计数只统计 OVR 位被观察到次数，未做上升沿去重。
+
+## 修复（M8-1.3）
+
+- `imu_source.c`：排空前只用**一次** `lsm6ds3_fifo_status()` 提取 OVR/FULL 与
+  `level`；排空后在**同一把总线锁内**重读状态取得 `level_after`，仅当新水位
+  仍 ≥ 水印才进入下一轮，`s_fifo_rounds` 只计入真实后续积压轮次。
+- OVR 语义拆分：`ovr_poll_hit`（旧 `ovf`）、`ovr_rise_count`（0→1 上升沿）、
+  `fifo_full_seen`、首次上升沿 `STATUS2/DIFF` 快照；`notify_merged` 记录
+  `ulTaskNotifyTake` 合并的通知数。DIAG_RT 追加这五项。
+
+## 实测对照
+
+| 指标 | 修复前（20 min 长测） | 修复后（60 s 核验） |
+|---|---|---|
+| `int1_isr` | ~20,000 /s | **114 / 60s ≈ 1.9 /s**（理论 100/50=2/s ✓） |
+| `wake` / `merged` | 718 /s | **n114/t0，merged=0**（一中断一唤醒） |
+| `rounds` | ~312 /s | **0** |
+| `frames=pub` | ~34,468 /s | **5825 / ~57s ≈ 102 /s**（≈100 Hz ODR ✓） |
+| `ovf` / `ovr_rise` | 22 / 20 min | **0 / 0** |
+
+日志 `.workbuddy/log_m813_check.txt`；5 分钟稳态复核
+`.workbuddy/log_m813_5m.txt`：`int1_isr=595`（≈2.0/s 精确理论值）、
+`wake=n595/t0 merged=0`、`rounds=0`、`frames=pub=30871`（≈103 帧/s）、
+`ovf=ovr_rise=full=err=0`、TWDT=0。M8-1 长测异常已闭环。

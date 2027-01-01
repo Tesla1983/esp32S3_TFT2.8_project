@@ -430,3 +430,20 @@ exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
   背压天然有界，不会出现队列爆满或无界排队。
 - 3 提交者 `wait_max=1487µs` 来自三任务竞争调度，而非请求队列积压。
 - 3200 作业 `pass=3200 fail=0 traps=0`；日志 `.workbuddy/log_m715b.txt`。
+
+## M7.1.6 测量精度修正（审计 P2）
+
+- `queue_depth_max` 改名 `inflight_max`（执行中+等待中在途数），另设
+  `queue_wait_max`（纯等待数）；`exec_us` 时间戳收紧到 `blood_bridge_call()`
+  返回瞬间，不再包含结果拷贝/栈高水位采样。
+- `e2e` 起点前移到 `blood_executor_run()` 入口（含 `pool_wait_us` 空闲槽位等待），
+  新增 `completion_wakeup_us = e2e - pool - wait - exec`（逐样本扣减）。
+
+| 提交者 | pool | wait avg/max | exec avg/max | comp avg | e2e avg/max | inflight_max / queue_wait_max |
+|---|---|---|---|---|---|---|
+| 1 | 4 µs | 12 / 18 µs | 537 / 2385 µs | 297 µs | 852 / 2745 µs | 1 / 0 |
+| 3 | 6 µs | 13 / 2431 µs | 532 / 2452 µs | **2025 µs** | 2577 / 7818 µs | 1 / 0 |
+
+结论：3 提交者 e2e 增量的绝大部分落在 `completion_wakeup`（完成通知→调用方
+恢复运行的调度延迟），而非执行器排队；请求队列纯等待峰值恒 0。日志
+`.workbuddy/log_m716.txt`。

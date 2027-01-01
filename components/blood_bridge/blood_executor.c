@@ -41,6 +41,7 @@ typedef struct {
     SemaphoreHandle_t done;
     int64_t submit_us;         /* M7.1.5：提交时刻（esp_timer_get_time） */
     int64_t start_us;          /* M7.1.5：执行器取到请求的时刻 */
+    uint32_t exec_us;          /* M7.1.6：纯 Blood 执行耗时，供调用方扣减 */
 } exec_req_t;
 
 static QueueHandle_t s_req_q;      /* exec_req_t* */
@@ -58,9 +59,12 @@ static void executor_task(void *arg)
         if (xQueueReceive(s_req_q, &req, portMAX_DELAY) != pdTRUE || !req) continue;
         int64_t start_us = esp_timer_get_time();
         req->start_us = start_us;
-        uint32_t depth = (uint32_t)uxQueueMessagesWaiting(s_req_q) + 1u; /* 含本请求 */
+        uint32_t queued = (uint32_t)uxQueueMessagesWaiting(s_req_q);
+        uint32_t inflight = queued + 1u; /* 含本请求（正在执行） */
         blood_bridge_trap_info_t ti;
         int rc = blood_bridge_call(req->fn, req->arg, &ti);
+        uint32_t exec_us = (uint32_t)(esp_timer_get_time() - start_us); /* 纯 Blood 执行 */
+        req->exec_us = exec_us;
         req->rc = rc;
         req->info = ti;
         uint32_t hwm = (uint32_t)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
@@ -73,12 +77,12 @@ static void executor_task(void *arg)
             s_stats.jobs_done++;
         }
         s_stats.stack_hwm_bytes = hwm;
-        /* M7.1.5：排队等待 + 执行耗时（执行器侧样本） */
+        /* M7.1.6：排队等待 + 纯执行耗时 + 在途/纯等待深度 */
         uint32_t wait_us = (start_us > req->submit_us)
                            ? (uint32_t)(start_us - req->submit_us) : 0u;
-        uint32_t exec_us = (uint32_t)(esp_timer_get_time() - start_us);
         if (s_stats.n_samples == 0u) {
-            s_stats.wait_min_us = s_stats.exec_min_us = s_stats.e2e_min_us = UINT32_MAX;
+            s_stats.pool_min_us = s_stats.wait_min_us = s_stats.exec_min_us =
+                s_stats.comp_min_us = s_stats.e2e_min_us = UINT32_MAX;
         }
         if (wait_us > s_stats.wait_max_us) s_stats.wait_max_us = wait_us;
         if (wait_us < s_stats.wait_min_us) s_stats.wait_min_us = wait_us;
@@ -86,7 +90,8 @@ static void executor_task(void *arg)
         if (exec_us < s_stats.exec_min_us) s_stats.exec_min_us = exec_us;
         s_stats.wait_sum_us += wait_us;
         s_stats.exec_sum_us += exec_us;
-        if (depth > s_stats.queue_depth_max) s_stats.queue_depth_max = depth;
+        if (inflight > s_stats.inflight_max) s_stats.inflight_max = inflight;
+        if (queued > s_stats.queue_wait_max) s_stats.queue_wait_max = queued;
         s_stats.n_samples++;
         taskEXIT_CRITICAL(&s_stats_mux);
         xSemaphoreGive(req->done);
@@ -233,6 +238,7 @@ int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t
         if (info) *info = reject;
         return 0;
     }
+    int64_t entry_us = esp_timer_get_time(); /* M7.1.6：含空闲槽位等待 */
     exec_req_t *req = NULL;
     if (xQueueReceive(s_free_q, &req, portMAX_DELAY) != pdTRUE || !req) {
         if (info) *info = reject;
@@ -243,24 +249,32 @@ int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t
     req->rc = 0;
     memset(&req->info, 0, sizeof(req->info));
     (void)xSemaphoreTake(req->done, 0); /* 清掉可能残留的旧计数 */
-    req->submit_us = esp_timer_get_time();
+    req->submit_us = esp_timer_get_time(); /* 入队起点（槽位已取得） */
     if (xQueueSend(s_req_q, &req, portMAX_DELAY) != pdTRUE) {
         xQueueSend(s_free_q, &req, portMAX_DELAY);
         if (info) *info = reject;
         return 0;
     }
     (void)xSemaphoreTake(req->done, portMAX_DELAY);
-    int64_t done_us = esp_timer_get_time();
     int rc = req->rc;
     if (info) *info = req->info;
-    /* M7.1.5：端到端耗时（提交→完成通知）与队列峰值深度 */
+    /* M7.1.6：分段统计（pool / wait / exec / completion / e2e） */
     taskENTER_CRITICAL(&s_stats_mux);
-    uint32_t e2e_us = (done_us > req->submit_us)
-                      ? (uint32_t)(done_us - req->submit_us) : 0u;
+    uint32_t pool_us = (uint32_t)(req->submit_us - entry_us);
+    uint32_t e2e_us = (uint32_t)(esp_timer_get_time() - entry_us);
+    if (pool_us > s_stats.pool_max_us) s_stats.pool_max_us = pool_us;
+    if (pool_us < s_stats.pool_min_us) s_stats.pool_min_us = pool_us;
+    s_stats.pool_sum_us += pool_us;
     if (e2e_us > s_stats.e2e_max_us) s_stats.e2e_max_us = e2e_us;
-    if (s_stats.n_samples == 0u || e2e_us < s_stats.e2e_min_us)
-        s_stats.e2e_min_us = e2e_us;
+    if (e2e_us < s_stats.e2e_min_us) s_stats.e2e_min_us = e2e_us;
     s_stats.e2e_sum_us += e2e_us;
+    /* completion_wakeup = e2e - pool - wait - exec（逐样本精确扣减） */
+    uint32_t w = (req->start_us > req->submit_us) ? (uint32_t)(req->start_us - req->submit_us) : 0u;
+    uint32_t comp = (e2e_us > pool_us + w + req->exec_us)
+                    ? (e2e_us - pool_us - w - req->exec_us) : 0u;
+    if (comp > s_stats.comp_max_us) s_stats.comp_max_us = comp;
+    if (comp < s_stats.comp_min_us) s_stats.comp_min_us = comp;
+    s_stats.comp_sum_us += comp;
     taskEXIT_CRITICAL(&s_stats_mux);
     xQueueSend(s_free_q, &req, portMAX_DELAY);
     return rc;
@@ -281,9 +295,12 @@ void blood_executor_stats_reset(void)
 {
     taskENTER_CRITICAL(&s_stats_mux);
     s_stats.n_samples = 0u;
-    s_stats.wait_sum_us = s_stats.exec_sum_us = s_stats.e2e_sum_us = 0u;
-    s_stats.wait_max_us = s_stats.exec_max_us = s_stats.e2e_max_us = 0u;
-    s_stats.wait_min_us = s_stats.exec_min_us = s_stats.e2e_min_us = UINT32_MAX;
-    s_stats.queue_depth_max = 0u;
+    s_stats.pool_sum_us = s_stats.wait_sum_us = s_stats.exec_sum_us =
+        s_stats.comp_sum_us = s_stats.e2e_sum_us = 0u;
+    s_stats.pool_max_us = s_stats.wait_max_us = s_stats.exec_max_us =
+        s_stats.comp_max_us = s_stats.e2e_max_us = 0u;
+    s_stats.pool_min_us = s_stats.wait_min_us = s_stats.exec_min_us =
+        s_stats.comp_min_us = s_stats.e2e_min_us = UINT32_MAX;
+    s_stats.inflight_max = s_stats.queue_wait_max = 0u;
     taskEXIT_CRITICAL(&s_stats_mux);
 }

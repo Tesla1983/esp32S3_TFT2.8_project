@@ -291,6 +291,13 @@ typedef struct {
     int32_t  first_publish_delay_us; /* 首帧发布距 init 完成（<0 = 尚未发布） */
     uint16_t fifo_last_status_raw;   /* 最近一次 FIFO_STATUS 原始值 */
     uint16_t fifo_last_level_raw;    /* 最近一次 FIFO_LEVEL 原始值 */
+    /* ── M8-1.3 取证：OVR 语义去重 + 通知合并 ── */
+    uint32_t ovr_poll_hit;      /* 读到 OVR=1 的次数（可能重复采样同一事件） */
+    uint32_t ovr_rise_count;    /* OVR 0→1 上升沿次数（独立溢出事件） */
+    uint32_t fifo_full_seen;    /* FIFO_FULL 位被观察到的次数 */
+    uint32_t notify_merged;     /* ulTaskNotifyTake 合并的通知数（返回值-1 累计） */
+    uint16_t ovr_last_status2;  /* 出现 OVR 时的 STATUS2 原始值 */
+    uint16_t ovr_last_diff;     /* 出现 OVR 时的 DIFF_FIFO 原始值 */
 } imu_source_status_t;
 
 /* ══════════════════════════════════════════════════════════════════════════
