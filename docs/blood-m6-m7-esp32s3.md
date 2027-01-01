@@ -405,3 +405,28 @@ exec_traps=0 exec_failed=0 stack_hwm=11564/12288`，
 - C 参照必须用 CMakeLists 单独 -O2 的 `lp_crc16`，app 内联函数按 -Og 编译会虚增 16 倍。
 - Blood 前端可达性：`--emit ir` 以 `main()` 为根，新增 @export 必须在 main() 内
   触达，否则对象文件不含该符号（链接期 undefined reference）。
+
+---
+
+# M7.1.5 Executor 端到端耗时与排队统计（2027-01-01）
+
+## 埋点（components/blood_bridge）
+
+`exec_req_t` 增 `submit_us`/`start_us`，`blood_executor_stats_t` 增
+`n_samples`、`wait/exec/e2e` 的 sum/min/max 与 `queue_depth_max`；
+新增 `blood_executor_stats_reset()`（只清耗时窗口，不动累计 jobs/traps）。
+全部使用 `esp_timer_get_time()`，统计在 `s_stats_mux` 临界区内更新；
+队列峰值在执行器 `xQueueReceive` 后采样（避免高优先级执行器抢先消费导致调用方读到 0）。
+
+## 板测（测试固件 core1/p3 提交者，crc+hex 组合作业）
+
+| 提交者 | 作业数 | wait_avg/max (µs) | exec_avg/max (µs) | e2e_avg/max (µs) | 队列峰值 | 栈 HWM |
+|---|---|---|---|---|---|---|
+| 1 | 800 | 12 / 18 | 793 / 2640 | 846 / 2739 | 1 | 8504 B |
+| 3 | 2400 | 12 / 1487 | 790 / 2689 | 2578 / 7816 | 1 | 8504 B |
+
+- 单执行器串行化：3 提交者 e2e 约为单提交者的 3 倍（2578 vs 846µs），
+  但 `queue_depth_max=1`——`blood_executor_run()` 是同步阻塞提交，
+  背压天然有界，不会出现队列爆满或无界排队。
+- 3 提交者 `wait_max=1487µs` 来自三任务竞争调度，而非请求队列积压。
+- 3200 作业 `pass=3200 fail=0 traps=0`；日志 `.workbuddy/log_m715b.txt`。

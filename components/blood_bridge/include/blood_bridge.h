@@ -74,6 +74,14 @@ typedef struct {
     uint32_t traps;
     uint32_t stack_hwm_bytes;  /* 最近一次采样的执行器任务栈高水位（字节） */
     int      last_trap_kind;
+    /* M7.1.5 端到端耗时（微秒；队列等待 + Blood 执行 + 响应回传） */
+    uint32_t n_samples;
+    uint64_t wait_sum_us;      /* 入队 → 执行器取到请求的排队等待 */
+    uint64_t exec_sum_us;      /* Blood 桥接调用实际执行 */
+    uint64_t e2e_sum_us;       /* 提交 → 调用方收到完成通知 */
+    uint32_t wait_max_us, exec_max_us, e2e_max_us;
+    uint32_t wait_min_us, exec_min_us, e2e_min_us;
+    uint32_t queue_depth_max;  /* 请求队列峰值深度（8=满/背压） */
 } blood_executor_stats_t;
 
 /* 创建 Executor 任务与队列；返回 0 成功，<0 失败。可重复调用（幂等）。
@@ -107,6 +115,8 @@ void blood_executor_test_shutdown(void);
 int blood_executor_run(blood_bridge_fn_t fn, void *arg, blood_bridge_trap_info_t *info);
 
 void blood_executor_get_stats(blood_executor_stats_t *out);
+/* 清零 M7.1.5 耗时统计窗口（不复位 jobs_done/traps 累计计数） */
+void blood_executor_stats_reset(void);
 
 #ifdef __cplusplus
 }

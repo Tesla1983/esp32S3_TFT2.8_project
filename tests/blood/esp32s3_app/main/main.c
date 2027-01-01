@@ -851,6 +851,53 @@ static void m5_worker(void *arg)
     vTaskDelete(NULL);
 }
 
+/* M7.1.5：Executor 端到端耗时与排队等待统计（1/3 提交者，core1/p3 产品同构）。
+ * 指标来自 blood_executor 内部 esp_timer 埋点：
+ *   wait  = 入队 → 执行器取出（排队/调度等待）
+ *   exec  = Blood 桥接调用实际耗时
+ *   e2e   = 提交 → 调用方收到完成通知（含响应回传）
+ *   depth = 请求队列峰值（8=满/背压） */
+static void test_executor_e2e(void)
+{
+    const int cases = 2;
+    const int workers[2] = {1, 3};
+    const uint32_t jobs_each = 400u;
+    for (int ci = 0; ci < cases; ci++) {
+        m5_task_ctx_t ctx[3];
+        TaskHandle_t th[3];
+        memset(ctx, 0, sizeof(ctx));
+        blood_executor_stats_reset();
+        for (int i = 0; i < workers[ci]; i++) {
+            ctx[i].id = i;
+            ctx[i].jobs = jobs_each;
+            ctx[i].owner = xTaskGetCurrentTaskHandle();
+            xTaskCreatePinnedToCore(m5_worker, "e2e_worker", 4096, &ctx[i],
+                                    3, &th[i], 1);
+        }
+        for (int i = 0; i < workers[ci]; i++) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000));
+        }
+        blood_executor_stats_t st;
+        blood_executor_get_stats(&st);
+        uint32_t total_jobs = (uint32_t)workers[ci] * jobs_each * 2u; /* crc+hex */
+        uint32_t pass = 0, fail = 0, traps = 0;
+        for (int i = 0; i < workers[ci]; i++) {
+            pass += ctx[i].pass; fail += ctx[i].fail; traps += ctx[i].traps;
+        }
+        printf("EXEC_E2E workers=%d jobs=%u pass=%u fail=%u traps=%u "
+               "wait_avg=%llu wait_max=%u exec_avg=%llu exec_max=%u "
+               "e2e_avg=%llu e2e_max=%u depth_max=%u hwm=%u\n",
+               workers[ci], (unsigned)total_jobs, (unsigned)pass, (unsigned)fail, (unsigned)traps,
+               (unsigned long long)(st.wait_sum_us / st.n_samples), (unsigned)st.wait_max_us,
+               (unsigned long long)(st.exec_sum_us / st.n_samples), (unsigned)st.exec_max_us,
+               (unsigned long long)(st.e2e_sum_us / st.n_samples), (unsigned)st.e2e_max_us,
+               (unsigned)st.queue_depth_max, (unsigned)st.stack_hwm_bytes);
+        ck(st.n_samples == total_jobs && pass == total_jobs && fail == 0 &&
+           traps == 0, "m715_e2e_ok",
+           (int)(pass + fail + traps), (int)total_jobs);
+    }
+}
+
 /* M5.1.1：初始化失败注入 + 双核并发初始化。前置：Executor 尚未初始化。 */
 typedef struct { volatile int go; int rc; TaskHandle_t owner; } exec_init_ctx_t;
 
@@ -2559,6 +2606,7 @@ void app_main(void)
     /* M5：Executor；M6 锁责任（需 Executor，统计归 M6） */
     int p5 = s_pass, f5 = s_fail;
     int exec_ok = test_executor();
+    test_executor_e2e();
     int m5_pass = s_pass - p5, m5_fail = s_fail - f5;
 
     int p6b = s_pass, f6b = s_fail;
