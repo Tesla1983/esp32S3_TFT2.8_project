@@ -138,7 +138,8 @@ static imu_sample_t s_ring[IMU_SOURCE_RING_FRAMES];
 static volatile uint32_t s_write_seq = 0u; /* 已发布的帧数（单调递增） */
 static uint32_t s_write_idx = 0u;          /* 写者私有：下一个写入槽位 */
 
-/* ── 统计（只由写者更新，读者只读，故无需原子操作） ── */
+/* ── 统计：多数由写者（FIFO 任务）更新；例外 s_seq_errors 由读者
+   imu_source_get_latest() 更新。均为观测用单字读写，不做原子打包。 ── */
 static uint32_t s_published = 0u;
 static uint32_t s_overrun = 0u;      /* 兼容旧字段：OVR 位被观察到次数 */
 static uint32_t s_ovr_rise = 0u;     /* M8-1.3：OVR 上升沿次数 */
@@ -698,8 +699,8 @@ imu_source_status_t imu_source_get_status(void) {
 
     st.running = s_running;
     st.fifo_ok = s_fifo_ok;
-    /* 统计字段只由写者更新，读一次即可；这里不做原子打包，
-       因为数值只用于观测，偶尔的撕裂不影响判断。 */
+    /* 统计字段多数由写者更新（例外：s_seq_errors 由读者 get_latest 更新），
+       读一次即可；这里不做原子打包，因为数值只用于观测，偶尔的撕裂不影响判断。 */
     st.published = __atomic_load_n(&s_published, __ATOMIC_RELAXED);
     st.overrun_count = s_overrun;
     st.read_error_count = s_read_error;

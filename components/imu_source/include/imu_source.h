@@ -38,8 +38,12 @@
  * 读者：主循环（唯一，通过 imu_source_get_latest()）
  *
  * 用 **序号（seq）+ 内存屏障**实现无锁发布，不用互斥量：
- *   · 写者先写数据体，再原子递增 `s_write_seq`（release 语义）
- *   · 读者先读 `s_write_seq`（acquire 语义），再读数据体
+ *   · 写者先写槽位（样本含 seq），最后原子 release-store `s_write_seq`
+ *   · 读者 acquire-load `s_write_seq` 得快照 seq_snapshot，按
+ *     `idx = (seq_snapshot - 1) % IMU_SOURCE_RING_FRAMES` 选已提交槽位
+ *     （M8-1.4.1：不读写者私有的 s_write_idx，避免同核抢占时读到未提交样本）
+ *   · 复制样本到局部变量后双重校验：`s_write_seq` 未变 **且** `tmp.seq == seq_snapshot`；
+ *     不一致重试（最多 4 次）并计入 `seq_errors`，耗尽返回 `ESP_ERR_INVALID_STATE`
  *   · 读者发现 seq 变了 ⇒ 数据是新的；没变 ⇒ 沿用上次的值
  *
  * 为什么不用互斥量：主循环是**强实时**的 50 ms 节拍，
@@ -47,8 +51,7 @@
  * 而这正是本模块要消除的问题。无锁方案下读者**永远不会被阻塞**。
  *
  * 代价：极端情况下读者可能读到"写者刚写了前半、还没写后半"的撕裂数据。
- * **本模块用 seq 双读校验消除它**（见 imu_source_get_latest 实现）：
- * 读前取一次 seq、读完再取一次，两次相同才采纳，否则本拍跳过。
+ * **本模块用 seq 快照选槽位 + 双重校验消除它**（见 imu_source_get_latest 实现）。
  * 这种情况在 20 Hz 读 / 100 Hz 写下概率极低，且跳过一拍对姿态解算
  * 毫无影响（dt 是实测的，不吃固定值）。
  *
@@ -395,8 +398,12 @@ esp_err_t imu_source_init(lsm6ds3_t *dev);
  *
  * @param out   输出样本（不可为 NULL）
  * @param fresh 输出"这一帧是否比上次调用更新"（可为 NULL）
- * @return ESP_OK 取到数据；ESP_ERR_INVALID_STATE 尚未产生任何数据；
- *         ESP_ERR_INVALID_ARG out 为 NULL
+ * @return ESP_OK 取到数据；ESP_ERR_INVALID_STATE 尚未产生任何数据（或本轮 4 次
+ *         一致性重试全部失败）；ESP_ERR_INVALID_ARG out 为 NULL
+ *
+ * @note 序号为 uint32_t：约 104 帧/s 连续运行 ~478 天回绕到 0 时，该拍会被当作
+ *       「尚无数据」跳过，下一次发布后恢复；64 槽位整除 2^32，回绕处槽位映射不错位。
+ *       此为长期边界记录，暂不改用 64 位原子计数器。
  */
 esp_err_t imu_source_get_latest(imu_sample_t *out, bool *fresh);
 
