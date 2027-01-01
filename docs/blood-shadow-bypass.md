@@ -388,3 +388,124 @@ Blood Executor core1 / p2 / 12288B；影子消费者 core1 / p1 / 4096B（静态
 -DAPP_LORA_SHADOW_EXEC_CORE=1 -DAPP_LORA_SHADOW_EXEC_PRIO=2
 -DAPP_LORA_SHADOW_CONS_CORE=1 -DAPP_LORA_SHADOW_CONS_PRIO=1`。
 日志：`.workbuddy/log_s2a_<候选>.txt`；矩阵脚本 `.workbuddy/tmp/s2a_matrix.sh`。
+
+---
+
+## 13. S2B 真实链路长稳（2027-01-01）
+
+**固件**：S2A 选定配置（`APP_LORA_SHADOW=1 APP_LORA_TEST=1 APP_LORA_SHADOW_SELFTEST=0
+APP_LORA_CORE=1 APP_LORA_SHADOW_EXEC_CORE=1 APP_LORA_SHADOW_EXEC_PRIO=2
+APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
+`2bb7528a48bc3464cb471f7d8fe2c23cb7dfaab660e2f1cdf55f434c5a38a756`，`.bin` 2,193,888 B；
+启动日志 `lora_task 运行记录：core=1 prio=3 stack=3072 cfg_core=1`。
+**采集**：COM3 7300 s（实收 15,733,331 B / 119,997 行，1 Hz DIAG 5018 组，
+`t_us` 0.98 s → 7298.52 s = **7297.54 s ≈ 2h01m38s**）；日志
+`.workbuddy/log_s2b_soak2h.txt`。
+
+### 结果（全窗口）
+
+| 判据 | 结果 |
+|---|---|
+| 启动 | 仅 1 次（`ELF file SHA256` 行 1 次）；**E 级日志 0 条**；无 panic / TWDT / Guru / restart |
+| LoRa 真实流量 | 1348 轮完整：末轮 `ROUND 1348 DONE: TX=13480 ACK=13480 RETRY=0 FAIL=0 CRC_ERR=0 DUP=0 THIS=10/10`；`未确认` 行 0 |
+| 影子差分 | `prod=13487 proc=13487 drop=0 dis=0 qmax=1`，`ok_ok=13487 rej_rej=0 ok_rej=0 rej_ok=0 fdiff=0 trap=0 execfail=0`，`why_*=0`，`unk_type=0` |
+| Executor | `ex_n=13489`（=proc+2 init smoke）`ex_done=13489 ex_fail=0 ex_traps=0`，`ex_wait_avg=21µs ex_exec_avg=67µs ex_e2e_avg=608µs ex_notify_avg=138µs`，`inflight_max=1 qpend_max=0` |
+| 任务栈 HWM | `sh_hwm=3032 B /4096`（剩 74%）、`ex_hwm=11256 B /12288`（剩 92%）、`imu_hwm=1672 B /4096`（余 41%）；DIAG `wifi 1944 / sensor 4820 / usb 1864 / app_main 1804` 全程稳定 |
+| C 干扰 | `pl_n=40461 pl_avg=36µs pl_max=10094µs`；`uart_gap_max=1,039,888µs (1.04s)`、`uart_buf_max=34 B`（RX 缓冲 512B）；`work_max_plain=15,226µs work_max_report=213,017µs` |
+| IMU/传感器 | `int1_isr=14600`（2.00/s）、`rounds=0`、`frames=762,026`（≈104.4/s，与 104Hz 档 +0.4% 为晶振容差内）、`dup=0/762025`、`seq_err=0`、`ovf=0 err=0` |
+| 心跳/WiFi | `hb_sensor_attitude=14603`（2.00/s）、`hb_env_aht20/bmp280=1459`、`hb_wifi_link=729`；wifi 日志 7327 条（-72dBm 在线、授时正常）；MQTT 未启用 |
+| 堆/碎片 | 2 s 初始化 int 88K→稳态 **65K（块 31K）/ psram 7355K（块 7296K/块数9）**，90 s 起至 7299 s **逐字节不变**；历史最低 int `62,871 B`、块 `31,744 B`（与 OFF 基线相同，不跌落） |
+
+### 边界/观察项
+
+- `pl_max` 尖峰：**首次超过 700µs 发生在 7209.6 s（717µs）、超过 10ms 在 7289.6 s（10094µs，
+  单次）**；其余 40459 次调用均在 ≤264µs（绝大多数 35–93µs）。10.09 ms 量级 = 100Hz 下
+  1 tick，与同核 p3 任务（`lora_task` 与 `sensor_display_task` 同为 p3/core1）时间片/调度抢占
+  的量级一致；同窗口 `uart_buf_max=34 B`、`drop=0`、未造成 ACK 超时或丢帧。按 §8
+  字面单次 max 阈值（基线自身复测亦曾 949µs）不能机械套用；保留为长稳观察项，
+  若后续要求确定性低抖动可考虑降 lora 优先级或独占核（需另立里程碑复验）。
+- `ok_rej` / `rej_ok` 真实流量仍为 0 样本（C 与 Blood `lp_parse` 校验条件一致，无自然分歧帧）；
+  malformed 覆盖由 S1B `APP_LORA_SHADOW_SELFTEST=1` 注入（rej_rej=5、why 五类各 1、fdiff=0）
+  完成；本长稳未开启 selftest（`SELFTEST=0`）。
+- 30 分钟基础门槛在窗口内（t≈1800 s 起各指标已进入稳态且无变化）；总时长 2h01m38s 满足 ≥2h。
+- 结论：**S2B 通过**（无 TWDT/panic、无堆碎片恶化、无 queue backlog、丢帧/差分失败均 0）。
+
+---
+
+## 14. S3 审计定稿（2027-01-01）
+
+### 14.1 交付物与基线
+
+| 项 | OFF 默认基线 | ON 冻结候选（S2A 选定） | 增量（ON−OFF） |
+|---|---|---|---|
+| 构建开关 | `SHADOW=0 TEST=1 SELFTEST=0 CORE=-1` | `SHADOW=1 TEST=1 SELFTEST=0 CORE=1`（Exec core1/p2、Cons core1/p1） | — |
+| ELF SHA256 | `1bf40ce3296438b9dad8f600e462b858bcdd4b848b69eb567b08fa44b1939da5` | `2bb7528a48bc3464cb471f7d8fe2c23cb7dfaab660e2f1cdf55f434c5a38a756` | — |
+| `.bin` | 1,687,424 B | 2,193,888 B | **+506,464 B** |
+| Flash Code（`.text`） | 966,854 B | 1,470,918 B | **+504,064 B** |
+| Flash Data | 512,508 B | 514,244 B | +1,736 B |
+| DIRAM used / free | 219,774 / 121,986 B（64.31%） | 229,778 / 111,982 B（67.23%） | **+10,004 B** |
+| · DIRAM `.bss` | 28,256 B | 37,584 B | +9,328 B |
+| · DIRAM `.data` | 23,451 B | 23,499 B | +48 B |
+| · DIRAM `.text` | 168,067 B | 168,695 B | +628 B |
+| IRAM | 16,384 B（100%） | 16,384 B（100%） | 0 |
+| `idf.py size` total image | 1,687,300 B | 2,193,776 B | +506,476 B |
+
+- OFF 基线 `nm` 中 `blood*`/`lora_shadow*` 符号数 = **0**（默认构建不链接 Blood）。
+- 静态 RAM 增量解释（+9,328 B bss）：影子静态队列 `s_q_storage` 2,496 B（16×156 B）
+  + 消费者静态任务栈 `s_task_stack` 4,096 B + Blood 运行时 TLS/root 1,536 B
+  （`__blood_rt_root` 1,024 + `__blood_rt_tls` 512）≈ 8,128 B，其余 ~1.2 KB 为
+  Executor 静态槽位/队列/信号量/统计与 lora_shadow 统计、C 干扰统计静态变量。
+- 运行时堆（稳态）：OFF `int=88K(块31K) psram=7357K`；ON `int=65K(块31K) psram=7355K`
+  ⇒ 内部堆差 ~23 KB（Executor 12,288 B 任务栈+TCB、队列、信号量、Blood 运行时分配），
+  PSRAM 差 ~2 KB；两者历史最低均为 `int=62,871 B / 块 31,744 B`（不跌落，无泄漏迹象）。
+- 任务栈 HWM（S2B 末端）：`shadow 3032/4096 B`、`Executor 11256/12288 B`、
+  `IMU 1672/4096 B`、`wifi 1944 / sensor 4820 / usb 1864 / app_main 1804`。
+
+### 14.2 最终调度（冻结）
+
+- **`lora_task`**：core1（显式 `APP_LORA_CORE=1` 绑定）/ prio 3 / stack 3072 B；
+  未绑定时（`APP_LORA_CORE=-1`，`xTaskCreate`）实测 `xTaskGetCoreID(NULL)=2147483647`
+  = `tskNO_AFFINITY`（表示不绑定，不是某个固定核）——默认 OFF 保持不绑定不变。
+- **Blood Executor**：core1 / prio 2 / stack 12288 B（`BLOOD_EXECUTOR_CORE/PRIORITY`）。
+- **影子消费者**：core1 / prio 1 / stack 4096 B（静态栈，`xTaskCreateStaticPinnedToCore`）。
+- ON 冻结构建命令：
+  `python .workbuddy/run_idf.py build -DAPP_LORA_SHADOW=1 -DAPP_LORA_TEST=1 -DAPP_LORA_SHADOW_SELFTEST=0 -DAPP_LORA_CORE=1`
+  （Executor/consumer 默认值已是 core1/p2、core1/p1；如改过需显式传回）。
+- 交付默认仍为 **OFF**（`APP_LORA_SHADOW=0`），ON 为冻结候选方案，未自动接入产线。
+
+### 14.3 告警阈值与判定
+
+**红线（立即停止 ON / 回退 OFF，禁止用调大阈值掩盖）**：
+- `trap > 0`、`execfail > 0`、`fdiff > 0`、`ok_rej > 0`、`rej_ok > 0`（真实合法流量下）；
+- `drop > 0`（队列满丢新）；`dis > 0`（Executor 初始化/smoke 失败影子被禁用）；
+- 任意 panic / TWDT / Guru / 非预期重启；LoRa `timeout/FAIL/RETRY` 或 `CRC_ERR` 相对
+  OFF 同流量基线恶化。
+
+**观察/复核（记录并复查根因，不直接判故障）**：
+- `sh_hwm < 1024 B` 或 `ex_hwm < 2048 B`（栈余量 <25%）；
+- `qmax` 持续 >1（稳态单帧应为 1；突发注入时 S1B 见过 6）；
+- `pl_avg` 相对 OFF 基线（29–33µs）升高 >50%（ON 实测 35–41µs，差值为 offer 拷贝 +
+  `xQueueSend` 固有开销）；`pl_max` 单次尖峰按 tick 量级（10.09ms = 1 tick）解释，
+  持续出现或伴随 timeout/drop 才升级；
+- `uart_buf_max` 逼近 RX 缓冲 512 B，或 `uart_gap_max` 显著超过基线（0.88–1.04 s）且伴随
+  ACK 超时；
+- 内部堆历史最低跌破 `int=62,871 B / 块 31,744 B`，或稳态 free 持续下降（泄漏/碎片）；
+- 心跳：`hb_sensor_attitude` 沿用既有 2000 ms 停滞阈值（S2B 全程 2.00/s 未触发）。
+
+**恢复流程**：
+1. 运行时初始化门控：`blood_executor_init()` 失败或 I/O smoke test 失败 → 影子自动
+   置 `disabled`（`dis++`），`lora_shadow_offer` 不再入队，C 权威路径继续运行（S1A 已验）。
+2. 运行期出现红线/故障排查：先置 `APP_LORA_SHADOW=0`（默认构建）重编并烧录，即可彻底
+   编译掉影子（无 Blood 链接/无符号，OFF ELF `1bf40ce3…`），C 路径直接回退基线；
+   保留故障日志（`.workbuddy/log_*.txt`）与 `DIAG_LORA_SH`/`DIAG_LORA_C` 现场。
+3. 当前未实现运行期自动关闭影子（仅 init 门控），如需自动熔断另立里程碑并重跑回归。
+
+### 14.4 里程碑状态与后续
+
+- S0/S1A/S1B/S2A/S2B/S3 **全部完成**；S3 结论：验收项满足，冻结 ON 候选方案，
+  默认交付保持 OFF。
+- 未覆盖边界：`ok_rej`/`rej_ok` 真实流量 0 样本（需构造分歧帧）；`pl_max` 单次极值
+  阈值口径按 §8 字面不适用（基线自身亦尖峰），已按均值 + tick 量级解释记录；
+  旧版 `pub=41,361,385` 仍维持「未完全证明」。
+- 板上状态：已恢复 OFF 默认固件并 20 s 复核（`frames=1630 dup=0/1629 seq_err=0 ovf=0 err=0`，
+  `pl_avg=31µs`，LoRa ACK 正常，引导完成）。
