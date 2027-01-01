@@ -793,3 +793,29 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
   **审计建议的 10 轮断电冷启动本轮按用户要求暂不做**，留作独立后续验收项。
 - 真实流量 `ok_rej/rej_ok/field_diff` 仍 0 样本（结构性原因见 20.1，故用 SELFTEST 强制注入验证）。
 - 旧版 `pub=41,361,385` 完整因果仍标「未完全证明」；`pl_max` 单次极值口径按 §19 记录。
+
+---
+
+## 21. 血包升级回归执行记录（2027-01-01，锁版本基线实跑）
+
+> 触发：审计要求「血包升级须重跑工具链、ABI、trap、Map 和影子差分回归」。
+> 本轮在锁定工具链（Blood 0.0.28）上完整执行一遍回归，作为后续真正升级血包时的基线；Blood 版本未变、libblood.a 重建逐字节一致。
+
+### 21.1 任务与结果
+
+| # | 任务 | 结果 |
+|---|---|---|
+| 1 | 工具链锁核对 | `blood 0.0.28 (#905363dd, store vintage #b6a0044a)` 与 `toolchain.lock.json` 一致；esp-clang `esp-21.1.3_20260408`；`xtensa-esp32s3-elf-ar` 2.45 |
+| 2 | IR 门禁正反例 + `blood check` + VM 测试 | 门禁用例 10/10 PASS（std.Map 门禁：map_probe/std.Map 自身豁免、其他函数引用/声明拒绝；未知 intrinsic/wasm 内存/未知属性组/内联 target-features 拒绝；clean rewrite 通过）；`blood check` ok；`blood test --engine vm` 6/6 passed |
+| 3 | 重建 `libblood.a` | 39 shard 编译 0 失败 + rt 手术；SHA256 重建前后一致 `db1a13363010ea13fc891972587cf4556e453e5c5029de809b2e14d15aeb0924`（1,510,436 B）；`build_manifest.json` 已更新 |
+| 4 | ABI 签名静态核对 | `shards/*.ll` 中 91 处 `byval`/`sret` 签名保留（小结构体一律走指针约定）；M4 ABI 契约板测通过 |
+| 5 | 独立测试固件 | `tests/blood/esp32s3_app` 构建通过；板上 `app_elf_sha256=93bd85ebeb71b32b38c2ff49258b237d82c917ef86b5c76a89cfba65604fb221` |
+| 6 | 实板全量回归 | `checks: pass=2021 fail=0`；M2 1838 / M4 32 / M5 33 / M512 PASS（4 组合）/ M6 102 / M7 14 / SYS 2 / **MAP known_fail（唯一 FAIL，已知缺陷）** / M8 影子差分 `produced=1201 dropped=0 diff_ok=1201 diff_fail=0 missed=0` PASS；日志 `log_blood_regress.txt` + 不复位续接 `log_blood_regress_tail.txt`（M512 为 4 组合×60s，首次 75s 抓取未跑完，续接后完成） |
+| 7 | 主固件回归 | 正式 ON 重编 ELF `742b6a2ec1273940c436771bb76a2c0401f31753bc9afbe152b4bd744dc03ef6` 已烧录；30s `log_r1_on`：`prod=proc=41 drop=0 fused=0 fskip=0 fdrain=0 hb=45 pdelta=3`、`ok_ok=41`、`ex_n=43 ex_done=43`、ROUND 4 `TX=40 ACK=40`、IMU `int1_isr=52 rounds=0 frames=2677 dup=0/2676 seq_err=0 ovf=0 err=0`；OFF 两组合含 `--bin` 门禁 PASS（0/1 与 0/0） |
+| 8 | 收尾 | 正式 ON 已恢复烧录（ELF `742b6a2e…`）；隔离检查 RC=0 |
+
+### 21.2 说明
+
+- 测试固件日志 `log_blood_regress.txt` 只覆盖前 75 s（到 M512 开始），最终判据行在续接日志 `log_blood_regress_tail.txt`（`checks: pass=2021 fail=0` 等）。
+- 唯一 FAIL 仍为已知 `std.Map` Xtensa 缺陷（`BLOOD_MAP_RESULT: FAIL (known_fail=1)`），不计入回归失败；VM 引擎 6/6 通过。
+- 恢复正式 ON 时若 `APP_LORA_SHADOW_LIBBLOOD` 缓存仍停留在 OFF 组合2 的测试值（不存在路径），需显式传回真实 `libblood.a` 路径，否则 CMake 报 libblood.a 不存在（本轮已踩到并修正）。
