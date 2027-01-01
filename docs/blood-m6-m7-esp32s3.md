@@ -462,5 +462,7 @@ M7.1.6.1 更名为 `post_exec_residual_us`，并把数量指标 `queue_wait_max`
 M7.1.6.2 口径收尾（复审后）：`exec_us` 起点改到新增的 `call_start_us`
 （紧邻 `blood_bridge_call()` 前），剔除出队后读队列深度的时间；`e2e`
 明确定义为「`blood_executor_run` 入口 → 调用方从 `xSemaphoreTake` 恢复瞬间」，
-不含之后的结果复制、统计更新与归还空闲槽位。日志
+不含之后的结果复制、统计更新与归还空闲槽位。`post_exec_residual`
+（即上述残差）除执行完成后开销外，还包含 `start_us → call_start_us`
+之间的少量执行器准备时间。日志
 `.workbuddy/log_m7161.txt`；测量框架封存。
