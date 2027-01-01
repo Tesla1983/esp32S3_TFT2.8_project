@@ -11,6 +11,8 @@
  *   · S1B：对落入拒绝组合的帧独立 classify_raw 归因（why_sof/len/ver/lf/crc/none），
  *     type_unknown 观测；qmax = 消费者取出时队列深度（剩余+1）；
  *   · 统计独立模块维护（portMUX），不混入 lora_probe 的 s_mux；DIAG_LORA_SH 由 diag.c 输出。
+ *   · 审计三（2027-01-01）：s_enabled/s_stats 统一在 s_stats_mux 临界区读写；
+ *     熔断后消费者仅排空已入队项（fused_drained），不再调用 Executor/Blood。
  */
 #include "lora_shadow.h"
 
@@ -83,12 +85,13 @@ static StackType_t s_task_stack[LORA_SHADOW_TASK_STACK_BYTES / sizeof(StackType_
 static StaticTask_t s_task_tcb;
 static TaskHandle_t s_task = NULL;
 
-static volatile bool s_enabled = false;
-static volatile bool s_fused = false;
+/* 并发约定（M8-1.5 审计三）：s_enabled 与 s_stats（含 fused/diff_logged）只在
+ * s_stats_mux 临界区内读写；不再保留跨核独立 volatile 状态副本，避免
+ * lora_task / 消费者任务/ 诊断任务之间读到不一致的状态。 */
+static bool s_enabled = false;
 static bool s_init_called = false;
-static uint32_t s_offer_seq = 0u;
-static uint32_t s_diff_logged = 0u;    /* 仅消费者任务访问 */
-static uint32_t s_last_diag_proc = 0u; /* 仅 get_stats() 调用方(诊断任务)访问 */
+static uint32_t s_offer_seq = 0u;      /* 仅 lora_task（offer 唯一调用者）访问 */
+static uint32_t s_last_diag_proc = 0u; /* 仅 s_stats_mux 临界区内读写 */
 
 /* 红线自动熔断阈值：任一红线事件（trap/exec_fail/field_diff/ok_rej/rej_ok/drop）
  * 累计达阈值即停止接受新 offer（只关影子，不动 C 路径/UART/ACK 状态机）。
@@ -103,17 +106,29 @@ static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
 static void shadow_fuse_locked(void) {
     if (s_stats.fused == 0u) {
         s_stats.fused = 1u;
-        s_fused = true;
         s_enabled = false;
     }
 }
 
+/* 初始化失败/不可用路径：统一在锁内标记（状态单一来源 s_stats）。 */
+static void shadow_mark_disabled(void) {
+    portENTER_CRITICAL(&s_stats_mux);
+    s_stats.disabled = 1u;
+    s_enabled = false;
+    portEXIT_CRITICAL(&s_stats_mux);
+}
+
 static void shadow_log_diff(const lora_shadow_item_t *it, const shadow_arg_t *b,
                             uint8_t bucket) {
-    if (s_diff_logged >= LORA_SHADOW_DIFF_LOG_LIMIT) {
+    uint32_t diff_no = 0u;
+    portENTER_CRITICAL(&s_stats_mux);
+    if (s_stats.diff_logged >= LORA_SHADOW_DIFF_LOG_LIMIT) {
+        portEXIT_CRITICAL(&s_stats_mux);
         return;
     }
-    s_diff_logged++;
+    s_stats.diff_logged++;
+    diff_no = s_stats.diff_logged;
+    portEXIT_CRITICAL(&s_stats_mux);
     char hex[LP_MAX_HEX];
     if (lp_to_hex(it->raw, it->raw_len, hex, sizeof(hex)) == 0u) {
         hex[0] = '\0';
@@ -125,7 +140,7 @@ static void shadow_log_diff(const lora_shadow_item_t *it, const shadow_arg_t *b,
                  "DIFF#%lu id=%lu bucket=%u len=%u hex=%s | "
                  "C:ok ver=%u type=%u src=%u dst=%u seq=%u len=%u | "
                  "B:ok=%u ver=%u type=%u src=%u dst=%u seq=%u len=%u",
-                 (unsigned long)s_diff_logged, (unsigned long)it->id,
+                 (unsigned long)diff_no, (unsigned long)it->id,
                  (unsigned)bucket, (unsigned)it->raw_len, hex,
                  (unsigned)c->ver, (unsigned)c->type, (unsigned)c->src,
                  (unsigned)c->dst, (unsigned)c->seq, (unsigned)c->len,
@@ -136,7 +151,7 @@ static void shadow_log_diff(const lora_shadow_item_t *it, const shadow_arg_t *b,
         ESP_LOGW(TAG,
                  "DIFF#%lu id=%lu bucket=%u len=%u hex=%s | C:reject | "
                  "B:ok=%u ver=%u type=%u src=%u dst=%u seq=%u len=%u",
-                 (unsigned long)s_diff_logged, (unsigned long)it->id,
+                 (unsigned long)diff_no, (unsigned long)it->id,
                  (unsigned)bucket, (unsigned)it->raw_len, hex,
                  (unsigned)b->ok, (unsigned)b->ver, (unsigned)b->type,
                  (unsigned)b->src, (unsigned)b->dst, (unsigned)b->seq,
@@ -216,10 +231,20 @@ static void shadow_task_main(void *arg) {
         lora_shadow_item_t item;
         /* 1 s 超时用于任务心跳（空闲也可见 liveness；不阻塞 C 路径） */
         const BaseType_t got = xQueueReceive(s_q, &item, pdMS_TO_TICKS(1000));
+        bool fused_now = false;
         portENTER_CRITICAL(&s_stats_mux);
         s_stats.heartbeat++;
+        fused_now = (s_stats.fused != 0u);
+        if (fused_now && got == pdTRUE) {
+            s_stats.fused_drained++;
+        }
         portEXIT_CRITICAL(&s_stats_mux);
         if (got != pdTRUE) {
+            continue;
+        }
+        if (fused_now) {
+            /* 熔断后只排空已入队项：不再调用 Executor / Blood（offer 在临界区外
+             * 检查与入队之间可能多进一条，此处兜底丢弃并计数）。 */
             continue;
         }
         /* 取出后剩余 + 1 = 取出瞬间队列含本项的深度（消费者侧采样，producer 不加重） */
@@ -255,6 +280,9 @@ static void shadow_task_main(void *arg) {
         const bool redline = (ti.trapped != 0) || (job.ran == 0u) ||
                              (bucket == 2u) || (bucket == 3u) || (bucket == 4u);
 
+        bool just_fused = false;
+        uint32_t fuse_traps = 0u, fuse_execfail = 0u, fuse_fdiff = 0u;
+        uint32_t fuse_okrej = 0u, fuse_rejok = 0u, fuse_drop = 0u;
         portENTER_CRITICAL(&s_stats_mux);
         s_stats.processed++;
         if (pending > s_stats.qmax) {
@@ -291,8 +319,15 @@ static void shadow_task_main(void *arg) {
             const uint32_t total = s_stats.traps + s_stats.exec_fail +
                                    s_stats.field_diff + s_stats.ok_rej +
                                    s_stats.rej_ok + s_stats.dropped;
-            if (total >= LORA_SHADOW_FUSE_THRESHOLD) {
+            if (total >= LORA_SHADOW_FUSE_THRESHOLD && s_stats.fused == 0u) {
                 shadow_fuse_locked();
+                just_fused = true;
+                fuse_traps = s_stats.traps;
+                fuse_execfail = s_stats.exec_fail;
+                fuse_fdiff = s_stats.field_diff;
+                fuse_okrej = s_stats.ok_rej;
+                fuse_rejok = s_stats.rej_ok;
+                fuse_drop = s_stats.dropped;
             }
         }
         portEXIT_CRITICAL(&s_stats_mux);
@@ -301,6 +336,14 @@ static void shadow_task_main(void *arg) {
          * 不在 lora_task/process_line/ISR 中打日志；限流 8 条） */
         if (bucket == 2u || bucket == 3u || bucket == 4u) {
             shadow_log_diff(&item, &job, bucket);
+        }
+        if (just_fused) {
+            ESP_LOGW(TAG,
+                     "红线熔断：影子旁路停止接收（C 路径/UART/ACK 不受影响）；"
+                     "trap=%lu execfail=%lu fdiff=%lu ok_rej=%lu rej_ok=%lu drop=%lu",
+                     (unsigned long)fuse_traps, (unsigned long)fuse_execfail,
+                     (unsigned long)fuse_fdiff, (unsigned long)fuse_okrej,
+                     (unsigned long)fuse_rejok, (unsigned long)fuse_drop);
         }
     }
 }
@@ -311,13 +354,12 @@ void lora_shadow_init(void) {
     }
     s_init_called = true;
     memset(&s_stats, 0, sizeof(s_stats));
-    s_fused = false;
-    s_diff_logged = 0u;
+    s_enabled = false;
     s_last_diag_proc = 0u;
 
 #if !APP_LORA_TEST
     ESP_LOGW(TAG, "APP_LORA_SHADOW=1 但 APP_LORA_TEST=0：影子旁路不启用");
-    s_stats.disabled = 1u;
+    shadow_mark_disabled();
     return;
 #endif
 
@@ -326,7 +368,7 @@ void lora_shadow_init(void) {
     if (rc != 0) {
         ESP_LOGE(TAG, "blood_executor_init 失败(%d)：影子旁路禁用（lora_task 不受影响）",
                  rc);
-        s_stats.disabled = 1u;
+        shadow_mark_disabled();
         return;
     }
 
@@ -338,7 +380,7 @@ void lora_shadow_init(void) {
                                        0x1234u, payload, 4u);
         if (flen == 0u) {
             ESP_LOGE(TAG, "smoke: lp_build 失败：影子旁路禁用");
-            s_stats.disabled = 1u;
+            shadow_mark_disabled();
             return;
         }
         shadow_arg_t job;
@@ -354,7 +396,7 @@ void lora_shadow_init(void) {
         if (!smoke_ok) {
             ESP_LOGE(TAG, "smoke: Blood 合法帧解析异常(trapped=%d ran=%u ok=%u)：影子禁用",
                      ti.trapped, (unsigned)job.ran, (unsigned)job.ok);
-            s_stats.disabled = 1u;
+            shadow_mark_disabled();
             return;
         }
 
@@ -371,7 +413,7 @@ void lora_shadow_init(void) {
         if (!smoke_rej) {
             ESP_LOGE(TAG, "smoke: Blood 拒绝帧测试失败(trapped=%d ran=%u ok=%u)：影子禁用",
                      ti.trapped, (unsigned)job2.ran, (unsigned)job2.ok);
-            s_stats.disabled = 1u;
+            shadow_mark_disabled();
             return;
         }
     }
@@ -382,7 +424,7 @@ void lora_shadow_init(void) {
                              (uint8_t *)s_q_storage, &s_q_ctrl);
     if (s_q == NULL) {
         ESP_LOGE(TAG, "静态队列创建失败：影子旁路禁用");
-        s_stats.disabled = 1u;
+        shadow_mark_disabled();
         return;
     }
 
@@ -393,11 +435,13 @@ void lora_shadow_init(void) {
         (BaseType_t)LORA_SHADOW_TASK_CORE);
     if (s_task == NULL) {
         ESP_LOGE(TAG, "影子消费者任务创建失败：影子旁路禁用");
-        s_stats.disabled = 1u;
+        shadow_mark_disabled();
         return;
     }
 
+    portENTER_CRITICAL(&s_stats_mux);
     s_enabled = true;
+    portEXIT_CRITICAL(&s_stats_mux);
     ESP_LOGI(TAG,
              "影子旁路就绪：静态队列 %u 深、消费者 core%d/p%d、stack %u B；"
              "Executor 初始化+smoke test 通过（lora_task 不受影响）",
@@ -408,18 +452,20 @@ void lora_shadow_init(void) {
 void lora_shadow_offer(const uint8_t *raw, uint16_t raw_len, bool c_ok,
                        const lp_frame_t *c_frame, uint8_t src, bool has_src,
                        int8_t rssi, bool has_rssi) {
-    if (s_fused) {
-        portENTER_CRITICAL(&s_stats_mux);
+    /* M8-1.5 审计三：熔断/启用状态只在 s_stats_mux 临界区内读取（单一来源
+       s_stats.fused + s_enabled），不再使用临界区外的独立 volatile 状态。 */
+    portENTER_CRITICAL(&s_stats_mux);
+    if (s_stats.fused != 0u) {
         s_stats.fused_skips++;
         portEXIT_CRITICAL(&s_stats_mux);
         return;
     }
     if (!s_enabled) {
-        portENTER_CRITICAL(&s_stats_mux);
         s_stats.disabled++;
         portEXIT_CRITICAL(&s_stats_mux);
         return;
     }
+    portEXIT_CRITICAL(&s_stats_mux);
 
     lora_shadow_item_t item;
     memset(&item, 0, sizeof(item));
@@ -459,10 +505,9 @@ void lora_shadow_get_stats(lora_shadow_stats_t *out) {
     }
     portENTER_CRITICAL(&s_stats_mux);
     *out = s_stats;
+    out->processed_delta = s_stats.processed - s_last_diag_proc;
+    s_last_diag_proc = s_stats.processed;
     portEXIT_CRITICAL(&s_stats_mux);
-    out->processed_delta = out->processed - s_last_diag_proc;
-    s_last_diag_proc = out->processed;
-    out->diff_logged = s_diff_logged;
     if (s_task != NULL) {
         out->task_stack_hwm_bytes =
             (uint32_t)uxTaskGetStackHighWaterMark(s_task) * (uint32_t)sizeof(StackType_t);

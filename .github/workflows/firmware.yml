@@ -251,11 +251,39 @@ jobs:
           ls -la build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
           sha256sum build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
 
-      - name: Verify no Blood symbols / no libblood link
+      - name: Verify no Blood symbols / no libblood link (SHADOW=0, TEST=1)
         shell: bash
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh"
           python tools/verify_off_no_blood.py \
             --elf build/esp32S3_TFT2.8_project.elf \
-            --ninja build/build.ninja
+            --ninja build/build.ninja \
+            --expect-shadow 0 \
+            --expect-lora-test 1 \
+            --map build/esp32S3_TFT2.8_project.map
+
+      # 第二 OFF 组合（M8-1.5 审计三）：LoRa/影子同时关闭（TEST=0、SHADOW=1 请求值
+      # 在有效语义下仍为 OFF），独立 build 目录避免增量缓存串扰，同样不得依赖 libblood.a。
+      - name: Build and verify OFF firmware (APP_LORA_TEST=0, SHADOW=1 requested)
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          test ! -e tests/blood/esp32s3_app/blood/libblood.a
+          idf.py -B build_lora0 \
+            -DAPP_EC11_TEST=1 \
+            -DAPP_EC11_AUTOSHOW=0 \
+            -DAPP_LORA_TEST=0 \
+            -DAPP_LORA_SHADOW=1 \
+            -DAPP_MQTT_REPORT=0 \
+            -DAPP_RUN_LVGL_BENCHMARK=0 \
+            build
+          ls -la build_lora0/esp32S3_TFT2.8_project.bin build_lora0/esp32S3_TFT2.8_project.elf
+          sha256sum build_lora0/esp32S3_TFT2.8_project.bin build_lora0/esp32S3_TFT2.8_project.elf
+          python tools/verify_off_no_blood.py \
+            --elf build_lora0/esp32S3_TFT2.8_project.elf \
+            --ninja build_lora0/build.ninja \
+            --expect-shadow 0 \
+            --expect-lora-test 0 \
+            --map build_lora0/esp32S3_TFT2.8_project.map

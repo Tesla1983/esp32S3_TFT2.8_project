@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""OFF 构建回归门禁（M8-1.5 审计加固）：确认 ELF 无 Blood / lora_shadow 符号，且未引用 libblood.a。
+"""OFF 构建回归门禁（M8-1.5 审计三加固）：确认 ELF 无 Blood / lora_shadow 符号、
+build.ninja 未引用 libblood.a 且编译宏为期望的 OFF 组合、map 无残留 Blood 对象。
 
 用法:
     python tools/verify_off_no_blood.py --elf build/esp32S3_TFT2.8_project.elf \
-        --ninja build/build.ninja
+        --ninja build/build.ninja --expect-shadow 0 --expect-lora-test 1
 
-退出码: 0=通过, 1=发现残留/引用, 2=参数/工具缺失。
+退出码: 0=通过, 1=发现残留/引用/宏不符, 2=参数/工具缺失。
 """
 from __future__ import annotations
 
@@ -18,6 +19,15 @@ import subprocess
 import sys
 
 BAD_SYM_RE = re.compile(r"(blood|lora_shadow)", re.IGNORECASE)
+BLOOD_COMPONENT_OBJS = [
+    "blood_executor.c.obj",
+    "blood_alloc.c.obj",
+    "blood_trap.c.obj",
+    "blood_rtos.c.obj",
+]
+# 匹配 -DAPP_LORA_SHADOW=<n> / -DAPP_LORA_TEST=<n>，不匹配 _SELFTEST/_CONS_* 等后缀宏
+SHADOW_MACRO_RE = re.compile(r"-DAPP_LORA_SHADOW=(\d+)\b")
+TEST_MACRO_RE = re.compile(r"-DAPP_LORA_TEST=(\d+)\b")
 
 
 def find_nm(explicit: str | None) -> str:
@@ -38,7 +48,13 @@ def main() -> int:
     ap.add_argument("--elf", required=True)
     ap.add_argument("--nm", default=None)
     ap.add_argument("--ninja", default=None,
-                    help="可选 build/build.ninja：确认构建图未引用 libblood.a")
+                    help="build/build.ninja：确认构建图未引用 libblood.a、无真实桥接对象、编译宏为期望 OFF 组合")
+    ap.add_argument("--expect-shadow", choices=["0", "1"], default=None,
+                    help="期望 build.ninja 中 -DAPP_LORA_SHADOW 的有效值（OFF 门禁通常传 0）")
+    ap.add_argument("--expect-lora-test", choices=["0", "1"], default=None,
+                    help="期望 build.ninja 中 -DAPP_LORA_TEST 的有效值")
+    ap.add_argument("--map", default=None,
+                    help="可选的 .map 文件（默认取 <elf 去掉扩展名>.map，存在才查）")
     args = ap.parse_args()
     if not os.path.isfile(args.elf):
         print(f"[OFF-GATE] FAIL: ELF 不存在: {args.elf}")
@@ -59,8 +75,53 @@ def main() -> int:
         if "libblood.a" in txt:
             print("[OFF-GATE] FAIL: build.ninja 仍引用 libblood.a")
             return 1
-    print(f"[OFF-GATE] PASS: {args.elf} 无 blood/lora_shadow 符号"
-          + ("" if not args.ninja else "；build.ninja 未引用 libblood.a"))
+        for obj in BLOOD_COMPONENT_OBJS:
+            if obj in txt:
+                print(f"[OFF-GATE] FAIL: build.ninja 仍编译真实 Blood 桥接对象 {obj}")
+                return 1
+        shadow_vals = sorted(set(SHADOW_MACRO_RE.findall(txt)))
+        test_vals = sorted(set(TEST_MACRO_RE.findall(txt)))
+        if not shadow_vals or not test_vals:
+            print(f"[OFF-GATE] FAIL: build.ninja 未找到有效编译宏 "
+                  f"(APP_LORA_SHADOW={shadow_vals} APP_LORA_TEST={test_vals})")
+            return 1
+        if "1" in shadow_vals:
+            print(f"[OFF-GATE] FAIL: build.ninja 中 APP_LORA_SHADOW 出现 1（非 OFF）：{shadow_vals}")
+            return 1
+        if args.expect_shadow is not None and shadow_vals != [args.expect_shadow]:
+            print(f"[OFF-GATE] FAIL: APP_LORA_SHADOW 期望 {args.expect_shadow}，实际 {shadow_vals}")
+            return 1
+        if args.expect_lora_test is not None and test_vals != [args.expect_lora_test]:
+            print(f"[OFF-GATE] FAIL: APP_LORA_TEST 期望 {args.expect_lora_test}，实际 {test_vals}")
+            return 1
+    else:
+        shadow_vals = test_vals = None
+    # .map 残留检查（防止增量构建保留上一轮 ON 的旧 map）
+    mpath = args.map
+    if mpath is None:
+        base, _ = os.path.splitext(args.elf)
+        if os.path.isfile(base + ".map"):
+            mpath = base + ".map"
+    if mpath is not None:
+        if os.path.isfile(mpath):
+            mtxt = open(mpath, encoding="utf-8", errors="ignore").read()
+            if "libblood.a" in mtxt:
+                print(f"[OFF-GATE] FAIL: map 仍含 libblood.a 引用: {mpath}")
+                return 1
+            for obj in BLOOD_COMPONENT_OBJS:
+                if obj in mtxt:
+                    print(f"[OFF-GATE] FAIL: map 仍含真实 Blood 桥接对象 {obj}: {mpath}")
+                    return 1
+        elif args.map is not None:
+            print(f"[OFF-GATE] FAIL: 指定的 map 不存在: {mpath}")
+            return 2
+    extra = ""
+    if args.ninja:
+        extra = (f"；build.ninja 未引用 libblood.a、无真实桥接对象、"
+                 f"APP_LORA_SHADOW={shadow_vals} APP_LORA_TEST={test_vals}")
+    if mpath and os.path.isfile(mpath):
+        extra += "；map 无残留"
+    print(f"[OFF-GATE] PASS: {args.elf} 无 blood/lora_shadow 符号" + extra)
     return 0
 
 

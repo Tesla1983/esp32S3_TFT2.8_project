@@ -43,6 +43,7 @@ typedef struct {
     /* M8-1.5 审计加固：运行期自动熔断 + 任务心跳 + diff 现场日志计数 */
     uint32_t fused;             /* 1 = 红线触发自动熔断，影子已停止接收新 offer（保留统计快照） */
     uint32_t fused_skips;       /* 熔断后被抑制的 offer 次数 */
+    uint32_t fused_drained;     /* 熔断后消费者只排空（不调用 Blood/Executor）的入队项数 */
     uint32_t heartbeat;         /* 影子消费者任务心跳（每次循环 +1；1 s 超时也递增） */
     uint32_t processed_delta;   /* 自上次 get_stats() 调用的 processed 增量（1 Hz DIAG 用） */
     uint32_t diff_logged;       /* 已打印的 diff_fail 现场日志数（上限 8） */
@@ -76,5 +77,5 @@ void lora_shadow_offer(const uint8_t *raw, uint16_t raw_len, bool c_ok,
                        const lp_frame_t *c_frame, uint8_t src, bool has_src,
                        int8_t rssi, bool has_rssi);
 
-/** 读取影子统计快照（短临界区拷贝；供 DIAG_LORA_SH 1 Hz 输出）。 */
+/** 读取影子统计快照（短临界区拷贝；任意任务上下文安全；processed_delta 为距上次调用的增量）。 */
 void lora_shadow_get_stats(lora_shadow_stats_t *out);

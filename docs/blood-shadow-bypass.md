@@ -672,3 +672,65 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
   seq_err=0 ovf=0 err=0`。
 - 20 s 复核（`log_audit2_final2`）：`prod=proc=ok_ok=24 drop=0 fused=0 hb=26`、
   `frames=1740 dup=0/1739 seq_err=0 ovf=0 err=0`。两次运行 ELF 一致。
+
+---
+
+## 19. 第三轮审计修正（2027-01-01，跨核同步 / 统计原子性 / OFF 组合门禁 / 熔断注入验证）
+
+### 19.1 修复
+
+1. **熔断/启用状态统一同步**：删除独立 `volatile bool s_fused`；状态单一来源为
+   `s_stats.fused`（受 `s_stats_mux` 保护）+ `s_enabled`（读写均在临界区内）。
+   `lora_shadow_offer()` 在 `s_stats_mux` 临界区内检查状态并计数
+   `fused_skips`/`disabled`；`lora_shadow_init()` 末尾置 `s_enabled=true`，所有
+   失败禁用路径统一走锁内 `shadow_mark_disabled()`。
+2. **统计快照原子化**：`s_last_diag_proc` 仅在 `s_stats_mux` 临界区内读写；
+   `processed_delta` 在锁内计算并更新 `s_last_diag_proc`；`diff_logged` 并入
+   `s_stats`（`shadow_log_diff()` 在锁内检查上限并递增），删除独立的 `s_diff_logged`。
+   `lora_shadow_get_stats()` 任意任务上下文安全。
+3. **熔断后不再调用 Blood**：消费者取出 item 后在锁内检查 `s_stats.fused`，
+   已熔断则只排空丢弃并计 `fused_drained`（DIAG_LORA_SH 新增 `fdrain=`），
+   不进入 Executor；消除 offer 临界区外检查与入队之间的残余窗口影响。
+4. **SELFTEST 熔断/排空注入**：`APP_LORA_SHADOW_SELFTEST=1` 在原有 7 条 malformed
+   注入后延时 200 ms 让消费者处理完，再在 lora_task 内连续灌入 24 条合法 BEAT：
+   前 16 条填满静态队列，第 17 条 `xQueueSend` 失败 ⇒ `dropped=1` 达阈值 ⇒ 自动熔断，
+   随后 7 条计入 `fused_skips`；再延时 300 ms 让消费者排空队列并打印
+   `SELFTEST FUSE PASS/FAIL`。
+5. **OFF 门禁增强**：`tools/verify_off_no_blood.py` 新增 `--expect-shadow` /
+   `--expect-lora-test` / `--map`：核对 `build.ninja` 中 `-DAPP_LORA_SHADOW=<n>` /
+   `-DAPP_LORA_TEST=<n>` 的实际有效值，确认无真实桥接对象
+   （`blood_executor/alloc/trap/rtos.c.obj`），并用 map 文件排除残留；
+   `firmware.yml` 的 off-regression job 增加第二个 OFF 组合
+   `-DAPP_LORA_TEST=0 -DAPP_LORA_SHADOW=1`（独立 `build_lora0` 目录），两组合均跑门禁。
+
+### 19.2 验证
+
+- **SELFTEST 构建**（`SHADOW=1 TEST=1 SELFTEST=1 CORE=1`，日志 `log_a3_selftest`）：
+  `SELFTEST FUSE PASS: fused=1 drop=1 fskip=7 fdrain=16 proc=7 ok_ok=2 rej_rej=5`；
+  熔断后 C 链路继续 ACK：ROUND 8 `TX=80 ACK=80 RETRY=0 FAIL=0 CRC_ERR=5 DUP=0 THIS=10/10`
+  （`CRC_ERR=5` 来自注入的 malformed 帧）；DIAG `fused=1 fskip=84 fdrain=16 proc=7 pdelta=0`；
+  无 panic、无 E 级日志。
+- **正式 ON 构建**（`SHADOW=1 TEST=1 SELFTEST=0 CORE=1`）：
+  最终 ELF `feb79375ad150c3ceaca8f56efdbf850ab72086095d9eeeb7fec520bfc56fbd1`（已烧录；
+  仅注释差异前的构建为 `1fb188039…`，行为一致）；
+  50 s（`log_a3_on`，注释差异前）：`prod=proc=77 drop=0 fused=0 fskip=0 fdrain=0 hb=79 pdelta=2`、
+  `ok_ok=77`、Executor `ex_n=79 ex_done=79`、`pl_avg=37µs pl_max=155µs`、
+  ROUND 8 `TX=80 ACK=80`、IMU `frames=4875 dup=0/4874 seq_err=0 ovf=0 err=0`；
+  25 s 复核（`log_a3_final`，注释差异前）：`prod=proc=30 fused=0 hb=32 pdelta=1`、ROUND 3 ACK 30/30；
+  最终 ELF 复核（`log_a3_final2`/`log_a3_final3`）：`prod=proc` 正常增长、`fused=0 fskip=0 fdrain=0`、
+  ROUND ACK 正常、无 panic；**但这两次 boot 出现 IMU 侧异常**（见下）。
+- **OFF 组合门禁本地验证**：
+  - 组合1 `SHADOW=0 TEST=1`（在同一 build 目录由 ON 切换）：PASS，`build.ninja`
+    `APP_LORA_SHADOW=['0'] APP_LORA_TEST=['1']`，无 libblood/真实桥接对象，map 无残留；
+  - 组合2 `SHADOW=1 TEST=0`（`APP_LORA_SHADOW_LIBBLOOD=Z:/nonexistent/libblood.a`）：
+    构建成功，PASS，`APP_LORA_SHADOW=['0'] APP_LORA_TEST=['0']`。
+- 熔断路径说明：本轮注入验证走 dropped 红线（确定性触发）；trap / exec_fail /
+  field_diff / ok_rej / rej_ok 共用同一 `shadow_fuse_locked()` 路径，由静态审查 +
+  S1B 分桶代码覆盖；真实流量下 `ok_rej/rej_ok` 仍为 0 样本。
+- 既有遗留边界（`pl_max` 单次极值口径、旧 41M 因果未完全证明等）保持原记录，不阻塞本轮。
+- **本轮新观察（待断电解锁确认）**：最终 ELF 的 `log_a3_final2`/`log_a3_final3` 两次连续冷启动
+  出现 IMU FIFO 异常签名：`int1_isr` 约 4.4–4.6M/25s、`rounds≈3000`、`pub≈13k/s`（正常 ~104/s）、
+  `dup≈92%`（重复原始帧）、`lvl_bmax=511`、`merged` 数百万；`err=0`、`ovf=0`、无 panic/重启。
+  本轮未改 `imu_source`/LSM6DS3 代码（`a3_on`/`a3_final` 用同逻辑 ELF 时 `int1_isr=94/40`、
+  `rounds=0`、`dup=0`）。判读为已知 LSM6DS3 芯片态异常类（此前出现过 WHO_AM_I 0x40/0xFF，
+  需 USB 断电恢复）；需物理断电后复核确认，IMU 侧不属本轮影子旁路改动范围。

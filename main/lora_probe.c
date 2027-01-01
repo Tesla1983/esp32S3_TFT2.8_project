@@ -802,6 +802,48 @@ static void lora_rx_selftest_inject(void) {
         INJECT_LINE(shortf, 5u);
     }
 
+    /* 8) M8-1.5 审计三：fuse/drain 注入验证（仅 SELFTEST 构建）。
+     *    ① 先让出 200ms 让消费者把上面 7 条处理完（桶计数落定）；
+     *    ② lora_task（core1 优先级 3，高于同核消费者 p1）内连续灌入 24 条合法
+     *       BEAT：前 16 条填满静态队列，第 17 条 xQueueSend 失败 ⇒ dropped 达阈值
+     *       ⇒ 自动熔断；其后 7 条计入 fused_skips；
+     *    ③ 让出 300ms 让消费者排空队列（熔断后只丢弃，不再调用 Executor/Blood）；
+     *    ④ 读统计打印 SELFTEST FUSE PASS/FAIL。 */
+    vTaskDelay(pdMS_TO_TICKS(200));
+    {
+        const uint16_t bn = lp_build(fr, sizeof(fr), (uint8_t)LP_TYPE_BEAT, 2u, 1u,
+                                     0x0F00u, payload, 4u);
+        for (int i = 0; i < 24 && bn != 0u; ++i) {
+            INJECT_LINE(fr, bn);
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(300));
+    {
+        lora_shadow_stats_t fst;
+        lora_shadow_get_stats(&fst);
+        const bool fuse_ok =
+            (fst.fused == 1u && fst.dropped >= 1u && fst.fused_skips >= 1u &&
+             fst.processed == 7u && fst.ok_ok == 2u && fst.rej_rej == 5u &&
+             fst.fused_drained >= 1u);
+        if (fuse_ok) {
+            ESP_LOGI(TAG,
+                     "SELFTEST FUSE PASS: fused=%lu drop=%lu fskip=%lu fdrain=%lu "
+                     "proc=%lu ok_ok=%lu rej_rej=%lu",
+                     (unsigned long)fst.fused, (unsigned long)fst.dropped,
+                     (unsigned long)fst.fused_skips, (unsigned long)fst.fused_drained,
+                     (unsigned long)fst.processed, (unsigned long)fst.ok_ok,
+                     (unsigned long)fst.rej_rej);
+        } else {
+            ESP_LOGE(TAG,
+                     "SELFTEST FUSE FAIL: fused=%lu drop=%lu fskip=%lu fdrain=%lu "
+                     "proc=%lu ok_ok=%lu rej_rej=%lu",
+                     (unsigned long)fst.fused, (unsigned long)fst.dropped,
+                     (unsigned long)fst.fused_skips, (unsigned long)fst.fused_drained,
+                     (unsigned long)fst.processed, (unsigned long)fst.ok_ok,
+                     (unsigned long)fst.rej_rej);
+        }
+    }
+
 #undef INJECT_LINE
 
     reset_line();
