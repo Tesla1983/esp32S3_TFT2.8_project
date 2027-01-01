@@ -473,9 +473,10 @@ M7.1.6.2 口径收尾（复审后）：`exec_us` 起点改到新增的 `call_sta
 `notify_us` 测量，明确「不再继续做性能优化」）。
 
 - 代码基线：`e68f5fa`（`components/blood_bridge/blood_executor.c`、`blood_bridge.h`）；
-  文档基线：`a34ab78`。
-- 复测数据（`tests/blood/esp32s3_app`，日志 `.workbuddy/log_m7162.txt`，
-  3200 作业 `pass=3200 fail=0 traps=0`，唯一 FAIL 为已知 std.Map 缺陷）：
+  证据分析文档基线：`a34ab78`；正式封存记录：`34edc87`；封存后措辞微调：本次文档提交。
+- 复测数据（`tests/blood/esp32s3_app`，日志 `.workbuddy/log_m7162.txt`）：
+  3200 作业 `pass=3200 fail=0 traps=0`；同测试固件中独立存在的 std.Map 已知缺陷
+  FAIL（Xtensa 桥接缺陷，见 M7 节）**不计入** 3200 Executor 作业验收，二者分开记录。
 
 | 提交者 | pool | wait avg/max | exec avg/max | residual avg | notify avg/max | e2e avg/max | inflight / pending |
 |---|---|---|---|---|---|---|---|
