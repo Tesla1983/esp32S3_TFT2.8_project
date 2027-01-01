@@ -3,4 +3,11 @@
 cmake_minimum_required(VERSION 3.22)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# M8-1.5 Blood LoRa 接收链影子旁路（全工程可见的 CACHE 开关，默认 0）。
+# 放在 project() 之前，保证组件 CMakeLists（components/blood_bridge）也能读取到：
+# OFF 时 blood_bridge 仅注册空占位源（不链接 Blood、无符号）；ON 时才编译真实桥接。
+set(APP_LORA_SHADOW "0" CACHE STRING
+    "编译 Blood LoRa 接收链影子旁路（默认关闭；ON 需同时 APP_LORA_TEST=1 与 libblood.a）")
+
 project(esp32S3_TFT2.8_project)

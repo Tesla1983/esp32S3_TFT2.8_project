@@ -25,6 +25,7 @@
 #include "ec11_probe.h" /* 常驻输入服务：无条件 include */
 #include "goose_ec11_bridge.h" /* Goose 旁路解码（观察用） */
 #include "lora_probe.h" /* ④ LoRa 自检：无条件 include，OFF 为空 stub */
+#include "lora_shadow.h" /* M8-1.5 Blood LoRa 影子旁路（APP_LORA_SHADOW=0 为空 stub） */
 #include "diag.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -1065,6 +1066,13 @@ void app_main(void) {
      UART1 与 GPIO16 都不碰；ON 时只占 UART1(GPIO17/18)，
      RST(GPIO16) 保持上电默认高阻、不配置不驱动（见 lora_probe.h）。 */
   lora_probe_start();
+
+#if APP_LORA_SHADOW
+  /* M8-1.5 S1A：Blood LoRa 接收链影子旁路初始化（静态队列/消费者任务/Executor 门控）。
+     必须在 lora_probe_start() 之后：offer 只投递给已就绪的影子；初始化失败只禁用影子，
+     不影响 lora_task/C 主线（函数内部保证）。 */
+  lora_shadow_init();
+#endif
 
   /* 【P0-2】WS2812 状态灯收尾：结果色 10s → 闪烁 5s → 熄灭（阻塞 15s）。
      成功判据 = 三个常驻任务全部创建成功 **且** 引导期无任何失败结论。

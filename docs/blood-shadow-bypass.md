@@ -206,3 +206,52 @@ RX 行解析错误、模块重启/自愈。
   `d276fe9c63fbc51a5289eeca56291ada64b5cd49a7cb08a155db21a10e7981f9`（逻辑与
   `014523f9…` 相同，编译时间戳变化）；`frames=1630`、`dup=0/1629`、`seq_err=0`、
   `ovf=0 err=0`、IMU 20Hz、引导完成。
+
+---
+
+## 13. S1A 已落地（2027-01-01）
+
+接口与实现（`main/lora_shadow.c` / `.h`，`APP_LORA_SHADOW=1` 时生效）：
+
+1. **静态存储**：`xQueueCreateStatic`（16 深，静态 `s_q_storage` + `StaticQueue_t`）+
+   `xTaskCreateStaticPinnedToCore` 消费者任务（core1 / priority 1 / stack 4096 B 静态栈 + TCB）；
+   无堆分配；`qmax` 在消费者任务上下文采样。
+2. **Executor 初始化门控**：`lora_shadow_init()` 调 `blood_executor_init()` 失败只把影子置
+   `disabled`（绝不影响 `lora_task`/C 主线）；启动 smoke test 用 `lp_build` 构造已知合法帧
+   （期望 ver=1/type=REQ/src=1/dst=2/seq=0x1234）与篡改 CRC 的拒绝帧，经 Executor 调
+   Blood `blood_lp_parse` 校验，失败即禁用影子。未调用任何 `blood_executor_test_*` 接口。
+3. **Executor 调度显式配置（不沿用默认 p6）**：`components/blood_bridge/CMakeLists.txt`
+   在 `APP_LORA_SHADOW` 定义时注入 `BLOOD_EXECUTOR_CORE=1`、`BLOOD_EXECUTOR_PRIORITY=2`；
+   `build.ninja` 确认 4 处出现（两边 CXX/C 标志）。
+4. **offer**：仅做栈填充 + `memcpy`（≤73B）+ `xQueueSend(..., 0)`；满则 `dropped++`；
+   `c_ok=false` 不复制 `c_frame`；无日志/堆/阻塞。
+5. **消费者差分**：经 `blood_executor_run()` 调 `blood_lp_parse`；`ti.trapped>0`→`traps`；
+   拒绝调用/未执行→`exec_fail`；否则按 `ok_ok / rej_rej / ok_rej / rej_ok / field_diff`
+   计数；`ok_ok` 比较 ver/type/src/dst/seq/len(由 raw[6] 验证) 与 `data[0..len)`（不比较尾部）。
+6. **统计隔离**：独立 `portMUX` + 独立 `lora_shadow_stats_t`，不进入 `lora_probe` 的 `s_mux`；
+   `diag.c` 增加 1 Hz `DIAG_LORA_SH` 行（`#if APP_LORA_SHADOW`）只读快照拷贝。
+
+**关键构建陷阱（已踩实并解决）**：`main/CMakeLists.txt` 里 `if(APP_LORA_SHADOW)
+list(APPEND APP_PRIV_REQUIRES blood_bridge)` 在 IDF 依赖图缓存下**不生效**（cmake 报
+`Cannot specify compile definitions for target "__idf_blood_bridge" which is not built`）。
+解决：把 `APP_LORA_SHADOW` CACHE 变量移到**根 CMakeLists.txt `project()` 之前**；
+`blood_bridge` 加入 main `PRIV_REQUIRES` **无条件**；`components/blood_bridge/CMakeLists.txt`
+按 `APP_LORA_SHADOW` 分支：OFF 只注册空占位源 `blood_bridge_off.c`（无符号/不链接），
+ON 才注册真实桥接 + `WHOLE_ARCHIVE` + Executor 调度宏；独立测试工程未定义该变量 ⇒
+走真实分支，行为不变。
+
+**验证（2027-01-01）**：
+
+- `APP_LORA_SHADOW=1 APP_LORA_TEST=1` 编译通过；ON 固件（含 DIAG_LORA_SH）已烧录并
+  35 s 真实 LoRa 链路运行（对端 TP1110-MK20 有真实 ACK 帧）：
+  - 启动日志 `LORASH: 影子旁路就绪：静态队列 16 深、消费者 core1/p1、stack 4096 B；
+    Executor 初始化+smoke test 通过`；
+  - `DIAG_LORA_SH` 递增至 `prod=55 proc=55 drop=0 dis=0 qmax=0 | ok_ok=55 rej_rej=0
+    ok_rej=0 rej_ok=0 fdiff=0 trap=0 execfail=0`；
+  - 同窗口 `LORA ... ACK OK 累计 55`；IMU 20Hz、`int1_isr=63`、`ovf=0 err=0`、无 panic；
+  - ON ELF（app_init 记录）`73642479f…`（完整文件哈希未另存，属测试固件非交付）。
+- 切回 OFF（`APP_LORA_SHADOW=0 APP_LORA_TEST=1`）编译通过，ELF 无 `blood*`/`lora_shadow*`
+  符号（nm 计数 0），已重烧 OFF 固件 `b1dd5550…` 并 15 s 复核 IMU 20Hz/引导完成正常。
+- 遗留到 S1B：C 拒绝帧在线覆盖（当前真实链路只有合法 ACK 帧，需构造 malformed 帧）、
+  `process_line()` 耗时与 UART 最长服务间隔/缓冲峰值埋点、qmax 语义完善（当前消费者侧
+  采样）、`DIAG_LORA_SH` 字段补齐 `pl_max/uart_gap/uart_buf` 等 C 干扰指标。

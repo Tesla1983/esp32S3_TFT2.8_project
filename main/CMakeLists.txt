@@ -34,8 +34,10 @@ set(APP_LORA_TEST "0" CACHE STRING
 # 默认 0 ⇒ lora_shadow.c 为空 stub（OFF 不引入 blood_bridge/libblood.a 链接与符号，
 #           不改变默认固件行为）；打开需连 APP_LORA_TEST=1 与真实 LoRa 硬件。
 # 设计见 docs/blood-shadow-bypass.md（S0=开关+空 stub+调用点接入）。
-set(APP_LORA_SHADOW "0" CACHE STRING
-    "编译 Blood LoRa 接收链影子旁路（默认关闭；S0 空 stub，S1A 起接 Blood）")
+# APP_LORA_SHADOW CACHE 变量已在根 CMakeLists.txt（project() 之前）定义，供 blood_bridge
+# 组件与 main 共同读取（避免组件依赖图缓存看不到主组件后设的变量）。
+set(APP_LORA_SHADOW_LIBBLOOD "${CMAKE_SOURCE_DIR}/tests/blood/esp32s3_app/blood/libblood.a"
+    CACHE FILEPATH "APP_LORA_SHADOW=1 时链接的 Blood 静态库（由 tools/blood/build_esp32s3.py 生成）")
 
 # ── MQTT 上报通道（2026-11-26 起默认关闭）──────────────────────────────
 # 背景：broker（203.195.211.64:1883）已下线，未关闭时客户端每 60 s 重连一次
@@ -105,6 +107,10 @@ set(APP_PRIV_REQUIRES
     #    （2026-11-12 实测：fatal error: ec11.h: No such file or directory）。
     #    组件本身不被 main 引用时不会链接进 app，默认构建行为不变。
     ec11
+    # M8-1.5：blood_bridge **无条件**进依赖表（IDF 依赖图缓存陷阱：条件 append 在增量
+    # 重配时不刷新，ON 构建会报 __idf_blood_bridge not built）。OFF 时该组件在自身
+    # CMakeLists 里只注册空占位源（不链接 Blood、无符号）；ON 时才编译真实桥接。
+    blood_bridge
 )
 
 # 🔴 原先这里的 `if(APP_EC11_TEST) list(APPEND APP_SRCS "ec11_probe.c")` 已删除：
@@ -130,9 +136,16 @@ else()
     message(STATUS "APP_LORA_TEST=OFF：LoRa 自检与 ④ 信息屏均为空 stub，UART1 不占用")
 endif()
 if(APP_LORA_SHADOW)
-    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（S0 空 stub）")
+    if(NOT EXISTS "${APP_LORA_SHADOW_LIBBLOOD}")
+        message(FATAL_ERROR "APP_LORA_SHADOW=1 需要 libblood.a：${APP_LORA_SHADOW_LIBBLOOD} 不存在（先用 tools/blood/build_esp32s3.py 生成）")
+    endif()
+    # 影子旁路：链接 Blood 静态库（m7 probe 包，0.0.28 锁定）。
+    # Executor 调度参数（core1/p2，非默认 p6）由 blood_bridge 组件内部在 APP_LORA_SHADOW=1
+    # 时以编译宏注入。
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "${APP_LORA_SHADOW_LIBBLOOD}")
+    message(STATUS "APP_LORA_SHADOW=ON：Blood LoRa 接收链影子旁路启用（S1A）；libblood=${APP_LORA_SHADOW_LIBBLOOD}")
 else()
-    message(STATUS "APP_LORA_SHADOW=OFF：影子旁路为空 stub，不链接 Blood、OFF 固件行为不变")
+    message(STATUS "APP_LORA_SHADOW=OFF：影子旁路不编译，不链接 Blood、OFF 固件行为不变")
 endif()
 if(APP_MQTT_REPORT)
     message(STATUS "APP_MQTT_REPORT=ON：MQTT 上报通道编入（需要可达的 broker）")

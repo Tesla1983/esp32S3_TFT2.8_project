@@ -12,6 +12,7 @@
 #include "diag.h"
 #include "sensor_app.h"
 #include "imu_source.h"
+#include "lora_shadow.h" /* M8-1.5：Blood LoRa 影子旁路统计（OFF 为空 stub） */
 
 #include <inttypes.h>
 #include <stdint.h> /* UINT32_MAX / uint32_t（diag.h 已有，这里显式声明依赖） */
@@ -531,6 +532,23 @@ void diag_periodic(void) {
              (unsigned long)imu.seq_errors,
              (unsigned long)imu.task_stack_hwm_bytes);
   }
+
+#if APP_LORA_SHADOW
+  /* ── M8-1.5 S1A/S1B：Blood LoRa 影子旁路统计 1Hz（只读短快照，不调队列/Executor/日志） ── */
+  {
+    lora_shadow_stats_t sh;
+    lora_shadow_get_stats(&sh);
+    ESP_LOGI("DIAG_LORA_SH",
+             "prod=%lu proc=%lu drop=%lu dis=%lu qmax=%lu | ok_ok=%lu rej_rej=%lu "
+             "ok_rej=%lu rej_ok=%lu fdiff=%lu trap=%lu execfail=%lu",
+             (unsigned long)sh.produced, (unsigned long)sh.processed,
+             (unsigned long)sh.dropped, (unsigned long)sh.disabled,
+             (unsigned long)sh.qmax, (unsigned long)sh.ok_ok,
+             (unsigned long)sh.rej_rej, (unsigned long)sh.ok_rej,
+             (unsigned long)sh.rej_ok, (unsigned long)sh.field_diff,
+             (unsigned long)sh.traps, (unsigned long)sh.exec_fail);
+  }
+#endif
 
   /* ── 1. 各任务栈水位 ──
      uxTaskGetStackHighWaterMark 返回**历史最低剩余量**（单位：word，不是字节！）
