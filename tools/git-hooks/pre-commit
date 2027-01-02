@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# 每次 git commit 自动运行离线 --selftest（与 CI tool-selftest job 同套，2027-01-02）
+# 启用方式：git config core.hooksPath tools/git-hooks
+# 任一自检失败即阻止提交；全程离线，不碰串口/硬件/网络。
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+if command -v python >/dev/null 2>&1; then
+    PY=python
+elif command -v python3 >/dev/null 2>&1; then
+    PY=python3
+else
+    echo "[pre-commit] 未找到 python/python3，无法运行 --selftest" >&2
+    exit 1
+fi
+
+for script in \
+    tools/soak_check.py \
+    tools/soak_24h.py \
+    tools/check_build_config.py \
+    tools/render_release_body.py; do
+    if ! out="$("$PY" "$script" --selftest 2>&1)"; then
+        echo "$out" >&2
+        echo "[pre-commit] FAIL: $script --selftest" >&2
+        exit 1
+    fi
+    echo "[pre-commit] OK  $script --selftest"
+done
+
+echo "[pre-commit] 4/4 --selftest PASS"
