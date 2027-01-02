@@ -9,13 +9,13 @@
 > | 项 | 值 |
 > |---|---|
 > | 机器事实源 | `build/EVIDENCE_IDENTITY.json`（CI/Release：`dist/EVIDENCE_IDENTITY.json`），由 `tools/evidence_identity.py` 自动生成；下表为其 2027-01-02 快照，冲突时以 JSON 为准 |
-> | 当前提交 | `0cb3e81`（2027-01-02，后续推进以 `git log` 为准） |
-> | 实测 ELF | `e7cf8901e4df0243f8b7711ba003bf291bb70473f3495d8a13bec5771ef53116` |
-> | 实测 BIN | `28c05b0d05669f95c9d8cb89557fefbb8b1a98b2260302489f3dd2c95fd2a8e7` |
+> | 当前提交 | 中文遥测页提交（由 `0cb3e81` 推进，精确 SHA 见 `git log -1`） |
+> | 实测 ELF | `94bea52ea6f2ffd5f35e56bf76143677b96464ab375ea960ed8830bb28d99895` |
+> | 实测 BIN | `cdd0e012148f2ddb2ab13b8d004d339b97e5c8a387eb10e2bdf758d49a22c084` |
 > | `libblood.a` | `e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a` |
 > | 证据有效范围 | ✅ CI 构建/OFF 回归/Release 门禁；✅ Blood 影子旁路与 Map 修复单项板测；✅ EC11 按钮/旋钮真人实测；✅ 10 轮断电冷启动矩阵（Blood 集成后、旧 EC11 固件） |
 > | 未覆盖 | ❌ 当前 ELF 的 24–72 h 长稳、AP 断电/NTP 恢复、弱信号、LoRa+Wi-Fi 并行长时 |
-> | 发布门槛 | 正式 Release 前需以当前 ELF 完成 1 次 ≥24 h 长稳（`tools/soak_24h.py --duration-hours 24 --expect-sha e7cf8901e`）、≥10 次冷启动、LoRa+Wi-Fi 并行，并记录完整 ELF SHA 与异常复位计数；**当前未启动，按用户指令暂不执行** |
+> | 发布门槛 | 正式 Release 前需以当前 ELF 完成 1 次 ≥24 h 长稳（`tools/soak_24h.py --duration-hours 24 --expect-sha 94bea52ea`）、≥10 次冷启动、LoRa+Wi-Fi 并行，并记录完整 ELF SHA 与异常复位计数；**当前未启动，按用户指令暂不执行** |
 
 > 基线版本（下文 §1–§5 历史数据）：`master` 提交 `d3d6644`（2026-12-30）
 > 正式固件：ELF `b1d8bcfda2318cede2bb6e3597184d41efb56dc06dea3a7707694c9c11136a27`，
@@ -133,7 +133,7 @@
   C:/Espressif/tools/python/v6.1/venv/Scripts/python.exe tools/soak_24h.py --expect-sha b1d8bcfd
   ```
   🔴 该命令中的 `b1d8bcfd` 仅为历史 `d3d6644` 基线；**当前固件须用顶部矩阵中的
-  `e7cf8901e`**（并加 `--duration-hours 24`），且结果只对该 ELF 有效。
+  `94bea52ea`**（并加 `--duration-hours 24`），且结果只对该 ELF 有效。
   启动后按一次物理 RESET/EN 触发冷启动，确认输出 `[起算]` 与 `ELF file SHA256: b1d8bcfda...`。
   期间不要烧录/复位/占用 COM3；门闩 `on` 的 MAC 扫描会硬复位板子，勿在采集中途开启。
 
