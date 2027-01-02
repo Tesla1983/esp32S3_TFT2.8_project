@@ -27,11 +27,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.ceil
-import kotlin.math.floor
 
 private val ChartDim = Color(0xFF2C9A52)
 private val ChartMain = Color(0xFF5DFF8A)
+private val ChartYellow = Color(0xFFFFD54F)
+private const val TEMP_MIN = 0.0
+private const val TEMP_MAX = 45.0
+private const val HUM_MIN = 0.0
+private const val HUM_MAX = 100.0
 private val DayLabelFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MM/dd", Locale.US)
 
 @Composable
@@ -44,7 +47,7 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
         Row(horizontalArrangement = Arrangement.Center) {
             Text("温度 ℃", color = ChartMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             Spacer(Modifier.padding(horizontal = 10.dp))
-            Text("湿度 %", color = ChartDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            Text("湿度 %", color = ChartYellow, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
         }
         Spacer(Modifier.height(6.dp))
         Box(
@@ -64,30 +67,28 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
                 val lowerTop = mid + 6.dp.toPx()
                 val xs = (0 until 7).map { left + it * (right - left) / 6f }
                 val axisStyle = TextStyle(color = ChartDim, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                val (tMin, tMax) = axisRange(temps, 4.0, 1.0)
-                val (hMin, hMax) = axisRange(hums, 10.0, 2.0)
 
-                for (y in listOf(top, (top + upperBottom) / 2f, upperBottom, mid, lowerTop, (lowerTop + bottom) / 2f, bottom)) {
+                for (v in listOf(45.0, 30.0, 15.0, 0.0)) {
+                    val y = yFor(v, TEMP_MIN, TEMP_MAX, top, upperBottom)
                     drawLine(ChartDim, Offset(left, y), Offset(right, y), strokeWidth = 0.5.dp.toPx(), alpha = 0.45f)
+                    drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y - 5.dp.toPx()), style = axisStyle)
                 }
                 drawLine(ChartDim, Offset(left, mid), Offset(right, mid), strokeWidth = 0.8.dp.toPx(), alpha = 0.8f)
+                for (v in listOf(100.0, 75.0, 50.0, 25.0, 0.0)) {
+                    val y = yFor(v, HUM_MIN, HUM_MAX, lowerTop, bottom)
+                    drawLine(ChartDim, Offset(left, y), Offset(right, y), strokeWidth = 0.5.dp.toPx(), alpha = 0.45f)
+                    if (v == 100.0 || v == 50.0 || v == 0.0) {
+                        drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y - 5.dp.toPx()), style = axisStyle)
+                    }
+                }
                 for (x in xs) {
                     drawLine(ChartDim, Offset(x, top), Offset(x, bottom), strokeWidth = 0.5.dp.toPx(), alpha = 0.25f)
                 }
                 drawLine(ChartDim, Offset(left, top), Offset(left, bottom), strokeWidth = 0.5.dp.toPx(), alpha = 0.45f)
                 drawLine(ChartDim, Offset(right, top), Offset(right, bottom), strokeWidth = 0.5.dp.toPx(), alpha = 0.45f)
 
-                listOf(tMax, (tMax + tMin) / 2, tMin).forEachIndexed { idx, v ->
-                    val y = top + idx * (upperBottom - top) / 2f - 5.dp.toPx()
-                    drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
-                }
-                listOf(hMax, (hMax + hMin) / 2, hMin).forEachIndexed { idx, v ->
-                    val y = lowerTop + idx * (bottom - lowerTop) / 2f - 5.dp.toPx()
-                    drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
-                }
-
-                drawSeries(temps, tMin, tMax, top, upperBottom, xs, ChartMain, 1.6.dp.toPx(), 2.5.dp.toPx())
-                drawSeries(hums, hMin, hMax, lowerTop, bottom, xs, ChartDim, 1.6.dp.toPx(), 2.5.dp.toPx())
+                drawSeries(temps, TEMP_MIN, TEMP_MAX, top, upperBottom, xs, ChartMain, 1.6.dp.toPx(), 2.5.dp.toPx())
+                drawSeries(hums, HUM_MIN, HUM_MAX, lowerTop, bottom, xs, ChartYellow, 1.6.dp.toPx(), 2.5.dp.toPx())
             }
             Row(
                 modifier = Modifier
@@ -112,17 +113,9 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
 
 private fun fmt0(v: Double): String = String.format(Locale.US, "%.0f", v)
 
-private fun axisRange(values: List<Double?>, minSpan: Double, pad: Double): Pair<Double, Double> {
-    val valid = values.filterNotNull()
-    if (valid.isEmpty()) return 0.0 to minSpan
-    var lo = floor(valid.min() - pad)
-    var hi = ceil(valid.max() + pad)
-    if (hi - lo < minSpan) {
-        val mid = (hi + lo) / 2.0
-        lo = mid - minSpan / 2.0
-        hi = mid + minSpan / 2.0
-    }
-    return lo to hi
+private fun yFor(v: Double, min: Double, max: Double, yTop: Float, yBottom: Float): Float {
+    val ratio = ((v - min) / (max - min)).toFloat().coerceIn(0f, 1f)
+    return yBottom - ratio * (yBottom - yTop)
 }
 
 private fun DrawScope.drawSeries(
@@ -144,8 +137,7 @@ private fun DrawScope.drawSeries(
             previous = null
             continue
         }
-        val ratio = ((v - min) / (max - min)).toFloat().coerceIn(0f, 1f)
-        val point = Offset(xs[i], yBottom - ratio * (yBottom - yTop))
+        val point = Offset(xs[i], yFor(v, min, max, yTop, yBottom))
         previous?.let { drawLine(color, it, point, strokeWidth = lineWidth) }
         previous = point
         lastValid = point

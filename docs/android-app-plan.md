@@ -74,6 +74,10 @@
   - **普通 push / PR（非发布）**：`./gradlew assembleDebug`（`applicationIdSuffix=.dev`，debug key 签名），
     Artifact 文件名明确带 `dev-debug-<shortsha>` 前缀并标明包名 `.dev`，**不是正式侧载包**；
     不需要 release Secret，外部 PR/fork 也能构建并通过单测/lint（fork PR 拿不到 Secrets 是 GitHub 默认行为）；
+    **dev/debug 固定签名（覆盖安装修复）**：使用仓库内公开的 debug-only 测试密钥 `android/app/debug.keystore`
+    （标准公开 debug alias/口令，证书 SHA-256 `bc2e96e99d57e7772dc90d38f4c37577a011acb4887b3aab4ccb1ee9897f2d09`），
+    CI 用 `apksigner` 核验指纹，保证任意 CI 构建的 `.dev` 包签名一致、可直接覆盖安装；该密钥**仅用于 debug，
+    绝不用于 release**；首次从 CI 临时 key 迁移时，手机上旧的 `.dev` 包需卸载一次；
   - **正式发布（仅 `push` 到 `refs/tags/app-v*`）**：必须配置 release 签名 Secrets（缺失即 fail-closed 失败），
     执行 `./gradlew assembleRelease` 产出**已签名 Release APK**；
     **`workflow_dispatch` 仅用于 dry-run 预演**（构建 dev/候选包、上传标 `dry-run` 的 Artifact，不创建 Release、
@@ -360,7 +364,10 @@ android/
   `SharedPrefsDailyStore`：仅 `ParseResult.Valid` 且温湿度新鲜的样本按设备本地日期累计日均值，
   `SharedPreferences` 单键 JSON 落盘（损坏即清空重建），只保留最近 7 天，缺天输出 `null`
   断点不连线；首次安装仅当天一个点，随天数累积成完整七天曲线。此存储不含原始采样、气压或凭据，
-  不改变 `/api/sensor` 协议与 M0 已冻结的解析/轮询/安全契约。
+  不改变 `/api/sensor` 协议与 M0 已冻结的解析/轮询/安全契约。曲线采用**固定量程**：
+  上象限温度 `0–45 ℃`（刻度 0/15/30/45，覆盖高温 40 ℃）、下象限湿度 `0–100 %`
+  （刻度 0/50/100，网格 0/25/50/75/100，覆盖接近 99 % 的高湿），X 轴固定 7 天日期；
+  温度曲线 `#5DFF8A`、湿度曲线 `#FFD54F`（黄色），超界值钳制到边界不越框，缺天断线不连线。
 
 ### 6.4 网络与安全
 
