@@ -247,6 +247,16 @@ def _host_transport(ll: str) -> str:
     return out
 
 
+def _is_clang_like(cc: str) -> bool:
+    """主机语义对拍需要能编译 LLVM IR (.ll) 的 clang；gcc/cc 不行（容器里常有 gcc）。"""
+    try:
+        cp = subprocess.run([cc, "--version"], capture_output=True, text=True,
+                            errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return cp.returncode == 0 and "clang" in ((cp.stdout or "") + (cp.stderr or "")).lower()
+
+
 def _find_host_cc(explicit: str | None) -> str | None:
     cands = []
     if explicit:
@@ -258,14 +268,14 @@ def _find_host_cc(explicit: str | None) -> str | None:
         if w:
             cands.append(w)
     for c in cands:
-        if c and os.path.isfile(c):
+        if c and os.path.isfile(c) and _is_clang_like(c):
             return c
     return None
 
 
 def test_host_semantics(pre: str, post: str, cc: str | None, require: bool) -> None:
     if cc is None:
-        msg = "未找到主机 clang/cc/gcc，跳过主机语义对拍"
+        msg = "未找到可编译 LLVM IR 的主机 clang（gcc/cc 不支持 .ll），跳过主机语义对拍"
         if require:
             _fail("host-semantic", msg + "（--require-host）")
         else:
