@@ -31,11 +31,17 @@ private const val GRID_LINES = 4
 /**
  * M2 历史曲线（Compose Canvas 自绘折线，无第三方图表库）。
  *
+ * 横轴语义：所有段共用 [ChartPoint.monotonicMs]（手机单调时钟，`elapsedRealtime`）统一
+ * 刻度——取全体点的最小/最大 `monotonicMs` 线性映射到画布宽度，设备重启后的新段自然排在
+ * 旧段右侧；段与段之间（断点）不连线，但横轴位置代表真实采样先后。
+ *
  * @param series 由 [HistoryBuffer.snapshot] 输出的分段序列；段内依次连线，
  *   段与段之间（断点）不连线；`ChartPoint.stale == true` 的点以黄色圆点强调。
  * @param metric 当前指标（决定单位标签与数值格式），由外层切换控件传入。
  * @param thresholdHighC 高温阈值虚线（M3 ThresholdEngine 输出接入点；null 不绘制）。
- * @param thresholdLowC 低温阈值虚线（同上）。阈值纳入纵轴自适应范围计算。
+ *   **仅 `metric == ChartMetric.TEMPERATURE` 时生效**，其他指标下该参数被忽略
+ *   （阈值是温度专属概念，不参与湿度/气压图的纵轴范围与绘制）。
+ * @param thresholdLowC 低温阈值虚线（同上）。生效时纳入纵轴自适应范围计算。
  */
 @Composable
 fun HistoryChart(
@@ -45,6 +51,9 @@ fun HistoryChart(
     thresholdHighC: Double? = null,
     thresholdLowC: Double? = null,
 ) {
+    // 指标保护：阈值仅对温度图生效，湿度/气压图无条件忽略阈值参数
+    val effThresholdHighC = if (metric == ChartMetric.TEMPERATURE) thresholdHighC else null
+    val effThresholdLowC = if (metric == ChartMetric.TEMPERATURE) thresholdLowC else null
     val textMeasurer = rememberTextMeasurer()
     Canvas(
         modifier = modifier
@@ -74,18 +83,21 @@ fun HistoryChart(
             return@Canvas
         }
 
-        // 纵轴自适应范围：覆盖全部数据点与阈值线，上下各留 10% 余量
+        // 纵轴自适应范围：覆盖全部数据点与（温度图生效的）阈值线，上下各留 10% 余量
         var lo = allPoints.minOf { it.value }
         var hi = allPoints.maxOf { it.value }
-        thresholdHighC?.let { hi = max(hi, it); lo = min(lo, it) }
-        thresholdLowC?.let { hi = max(hi, it); lo = min(lo, it) }
+        effThresholdHighC?.let { hi = max(hi, it); lo = min(lo, it) }
+        effThresholdLowC?.let { hi = max(hi, it); lo = min(lo, it) }
         val span = hi - lo
         val pad = if (span <= 0.0) max(1.0, abs(hi) * 0.1) else span * 0.1
         lo -= pad
         hi += pad
 
-        // 横轴：按段内相对毫秒线性映射（重启后新段基线归零，maxRel 取全图最大）
-        val maxRelMs = allPoints.maxOf { it.relMs }.coerceAtLeast(1L)
+        // 横轴：全体点共用 monotonicMs（手机单调时钟）统一刻度，
+        // 最小/最大值线性映射到画布宽度——断点新段位于旧段右侧，不重叠
+        val minMonoMs = allPoints.minOf { it.monotonicMs }
+        val maxMonoMs = allPoints.maxOf { it.monotonicMs }
+        val monoSpanMs = (maxMonoMs - minMonoMs).coerceAtLeast(1L)
 
         // 水平网格 + 纵轴刻度
         for (i in 0..GRID_LINES) {
@@ -106,9 +118,9 @@ fun HistoryChart(
             )
         }
 
-        // 阈值高/低虚线（黄色，供 M3 ThresholdEngine 接入）
+        // 阈值高/低虚线（黄色，仅温度图生效，供 M3 ThresholdEngine 接入）
         val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
-        thresholdHighC?.let { t ->
+        effThresholdHighC?.let { t ->
             val y = yFor(t, lo, hi, top, bottom)
             drawLine(
                 ChartYellow,
@@ -119,7 +131,7 @@ fun HistoryChart(
                 alpha = 0.9f,
             )
         }
-        thresholdLowC?.let { t ->
+        effThresholdLowC?.let { t ->
             val y = yFor(t, lo, hi, top, bottom)
             drawLine(
                 ChartYellow,
@@ -131,14 +143,14 @@ fun HistoryChart(
             )
         }
 
-        // 折线：段内连线，段间不连线；陈旧点黄色圆点标记
+        // 折线：段内连线，段间不连线；横轴为统一单调时钟刻度；陈旧点黄色圆点标记
         var lastOffset: Offset? = null
         val strokeWidth = 1.6.dp.toPx()
         val staleDot = 2.dp.toPx()
         for (seg in series) {
             var prev: Offset? = null
             for (p in seg.points) {
-                val x = left + (p.relMs.toDouble() / maxRelMs * (right - left)).toFloat()
+                val x = left + ((p.monotonicMs - minMonoMs).toDouble() / monoSpanMs * (right - left)).toFloat()
                 val y = yFor(p.value, lo, hi, top, bottom)
                 val pt = Offset(x, y)
                 prev?.let { drawLine(ChartMain, it, pt, strokeWidth = strokeWidth) }
@@ -153,13 +165,13 @@ fun HistoryChart(
             drawCircle(ChartMain, radius = 2.5.dp.toPx(), center = it)
         }
 
-        // 横轴时间刻度（段内相对秒）
+        // 横轴时间刻度（相对最早采样点的秒数）
         val xStyle = TextStyle(
             color = ChartDim,
             fontSize = 9.sp,
             fontFamily = FontFamily.Monospace,
         )
-        val halfRel = maxRelMs / 2
+        val halfMono = monoSpanMs / 2
         drawText(
             textMeasurer,
             "0s",
@@ -168,13 +180,13 @@ fun HistoryChart(
         )
         drawText(
             textMeasurer,
-            "${halfRel / 1000}s",
+            "${halfMono / 1000}s",
             topLeft = Offset((left + right) / 2f, bottom + 2.dp.toPx()),
             style = xStyle,
         )
         drawText(
             textMeasurer,
-            "${maxRelMs / 1000}s",
+            "${monoSpanMs / 1000}s",
             topLeft = Offset(right - 18.dp.toPx(), bottom + 2.dp.toPx()),
             style = xStyle,
         )

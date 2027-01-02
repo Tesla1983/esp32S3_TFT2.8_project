@@ -7,8 +7,9 @@ import org.junit.Test
 
 /**
  * M2 HistoryBuffer 纯 JVM 单元测试（JUnit4，无协程——不涉及协程故不使用 runTest）。
- * 覆盖：回退断点、单次相等容错、连续相等断点、>10s 断点（含 10s 边界）、
- * 字段独立断开、600 点覆盖最旧、陈旧标记、stale 点透传。
+ * 覆盖场景：回退断点、单次相等容错、连续相等断点、>10s 断点（含 10s 边界）、
+ * 字段独立断开、600 点覆盖最旧、陈旧标记、stale 点透传、
+ * monotonicMs 统一横轴语义（重启新段位于旧段右侧、多段按采样先后排序、环形覆盖后映射正确）。
  */
 class HistoryBufferTest {
 
@@ -43,7 +44,8 @@ class HistoryBufferTest {
         val segs = b.snapshot(ChartMetric.TEMPERATURE)
         assertEquals(1, segs.size)
         assertEquals(1, segs[0].points.size)
-        assertEquals(0L, segs[0].points[0].relMs)
+        // 横轴为单调时钟：首点 monotonicMs == 注入的 nowMs
+        assertEquals(0L, segs[0].points[0].monotonicMs)
         assertEquals(20.0, segs[0].points[0].value, 1e-9)
     }
 
@@ -57,7 +59,7 @@ class HistoryBufferTest {
     // ---- 规则①：设备重启 / uptime 回退 ----
 
     @Test
-    fun uptimeFallback_insertsBreakpoint_andResetsBaseline() {
+    fun uptimeFallback_insertsBreakpoint_newSegmentRightOfOld() {
         val b = newBuffer()
         b.append(sample(1000L), 0L)
         b.append(sample(2000L), 2000L)
@@ -66,8 +68,10 @@ class HistoryBufferTest {
         assertEquals(2, segs.size)
         assertEquals(2, segs[0].points.size)
         assertEquals(1, segs[1].points.size)
-        // 新段基线重置：relMs 从 0 开始
-        assertEquals(0L, segs[1].points[0].relMs)
+        // 统一单调横轴：新段首点 monotonicMs == 其入缓冲时刻，且大于旧段全部点
+        assertEquals(4000L, segs[1].points[0].monotonicMs)
+        val oldMax = segs[0].points.maxOf { it.monotonicMs }
+        assertTrue(segs[1].points[0].monotonicMs > oldMax)
     }
 
     // ---- 规则②：单次相等容错 / 连续相等断点 ----
@@ -96,7 +100,7 @@ class HistoryBufferTest {
         assertEquals(2, segs.size)
         assertEquals(2, segs[0].points.size)
         assertEquals(1, segs[1].points.size)
-        assertEquals(0L, segs[1].points[0].relMs)
+        assertEquals(6000L, segs[1].points[0].monotonicMs)
     }
 
     // ---- 规则③：无有效样本 > 10 s 断点（单调时钟） ----
@@ -207,9 +211,9 @@ class HistoryBufferTest {
         assertEquals(600, b.size)
         val segs = b.snapshot(ChartMetric.PRESSURE)
         assertEquals(1, segs.size)
-        // 最旧（uptime=0）已被覆盖：首点为 uptime=1000 ⇒ relMs=0，次点 relMs=1000
-        assertEquals(0L, segs[0].points[0].relMs)
-        assertEquals(1000L, segs[0].points[1].relMs)
+        // 最旧（uptime=0, nowMs=0）已被覆盖：首点为 uptime=1000 ⇒ monotonicMs=2000
+        assertEquals(2000L, segs[0].points[0].monotonicMs)
+        assertEquals(4000L, segs[0].points[1].monotonicMs)
         assertEquals(100.0, segs[0].points[0].value, 1e-9)
     }
 
@@ -223,10 +227,77 @@ class HistoryBufferTest {
         val segs = b.snapshot(ChartMetric.TEMPERATURE)
         assertEquals(1, segs.size)
         assertEquals(3, segs[0].points.size)
-        // relMs 以段首点为基线：覆盖后首点 uptime=2000 ⇒ relMs=0
-        assertEquals(0L, segs[0].points[0].relMs)
-        assertEquals(1000L, segs[0].points[1].relMs)
-        assertEquals(2000L, segs[0].points[2].relMs)
+        // monotonicMs 为注入的绝对单调时刻：覆盖后首点 nowMs=4000
+        assertEquals(4000L, segs[0].points[0].monotonicMs)
+        assertEquals(6000L, segs[0].points[1].monotonicMs)
+        assertEquals(8000L, segs[0].points[2].monotonicMs)
+    }
+
+    // ---- monotonicMs 统一横轴语义 ----
+
+    @Test
+    fun deviceRestart_newSegmentMonotonicMsGreaterThanOldSegment() {
+        val b = newBuffer()
+        b.append(sample(uptimeMs = 90_000L), nowMs = 1000L)
+        b.append(sample(uptimeMs = 92_000L), nowMs = 3000L)
+        // 设备重启：uptime 回退到小值，但手机单调时钟继续前进
+        b.append(sample(uptimeMs = 300L), nowMs = 5000L)
+        b.append(sample(uptimeMs = 500L), nowMs = 7000L)
+        val segs = b.snapshot(ChartMetric.TEMPERATURE)
+        assertEquals(2, segs.size)
+        // 新段整体位于旧段右侧：新段最小 monotonicMs > 旧段最大 monotonicMs
+        val oldMax = segs[0].points.maxOf { it.monotonicMs }
+        val newMin = segs[1].points.minOf { it.monotonicMs }
+        assertTrue(newMin > oldMax)
+        assertEquals(5000L, segs[1].points[0].monotonicMs)
+        assertEquals(7000L, segs[1].points[1].monotonicMs)
+    }
+
+    @Test
+    fun twoDisconnectRecoveries_segmentsOrderedBySamplingTime() {
+        val b = newBuffer()
+        b.append(sample(1000L), 0L)
+        b.append(sample(2000L), 2000L)
+        // 第一次断线恢复（> 10s）
+        b.append(sample(3000L), 20_000L)
+        b.append(sample(4000L), 22_000L)
+        // 第二次断线恢复（> 10s）
+        b.append(sample(5000L), 40_000L)
+        val segs = b.snapshot(ChartMetric.TEMPERATURE)
+        assertEquals(3, segs.size)
+        assertEquals(2, segs[0].points.size)
+        assertEquals(2, segs[1].points.size)
+        assertEquals(1, segs[2].points.size)
+        // 三段按实际采样先后排列：后一段的最小单调时刻严格大于前一段的最大单调时刻
+        for (i in 0 until segs.size - 1) {
+            val prevMax = segs[i].points.maxOf { it.monotonicMs }
+            val nextMin = segs[i + 1].points.minOf { it.monotonicMs }
+            assertTrue("segment $i -> ${i + 1} out of order", nextMin > prevMax)
+        }
+        assertEquals(0L, segs[0].points[0].monotonicMs)
+        assertEquals(20_000L, segs[1].points[0].monotonicMs)
+        assertEquals(40_000L, segs[2].points[0].monotonicMs)
+    }
+
+    @Test
+    fun ringOverwrite_remainingPointsMonotonicMsMatchAppendOrder() {
+        val b = HistoryBuffer(capacity = 4)
+        // 依次注入 6 个样本：nowMs 与 append 次序严格递增
+        for (i in 0 until 6) {
+            b.append(sample(uptimeMs = i * 1000L), nowMs = i * 2000L + 100L)
+        }
+        assertEquals(4, b.size)
+        val pts = b.snapshot(ChartMetric.TEMPERATURE)[0].points
+        assertEquals(4, pts.size)
+        // 最旧两个样本（i=0/1）被覆盖，剩余点 monotonicMs 与 append 顺序一一对应
+        assertEquals(3300L, pts[0].monotonicMs)
+        assertEquals(5300L, pts[1].monotonicMs)
+        assertEquals(7300L, pts[2].monotonicMs)
+        assertEquals(9300L, pts[3].monotonicMs)
+        // 剩余点单调递增（图表横轴映射正确的前提）
+        for (i in 0 until pts.size - 1) {
+            assertTrue(pts[i].monotonicMs < pts[i + 1].monotonicMs)
+        }
     }
 
     // ---- snapshotAll / clear / from ----

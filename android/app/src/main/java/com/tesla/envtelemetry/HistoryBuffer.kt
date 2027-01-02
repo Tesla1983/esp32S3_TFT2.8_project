@@ -4,7 +4,8 @@ package com.tesla.envtelemetry
  * M2 历史曲线模块：600 点环形缓冲（纯 JVM，无 Android 依赖，便于单元测试）。
  *
  * 断点规则（docs/android-app-plan.md §6.3 / §7-M2）：
- *  1. 设备重启/回绕：样本 `uptimeMs < 上一点 uptimeMs` ⇒ 插入断点并重置横轴基线；
+ *  1. 设备重启/回绕：样本 `uptimeMs < 上一点 uptimeMs` ⇒ 插入断点（新段横轴位置由
+ *     手机单调时钟自然落在旧段右侧，无需重置任何基线）；
  *  2. 单次相等容错：`uptimeMs == 上一点` 单次相等视为重复采样抖动——该样本**不入缓冲**、
  *     **不断线**；连续 ≥2 次相等才判定异常并插入断点（断点前的该样本作为新段起点入缓冲）；
  *  3. 长期断线：调用方传入单调时钟时刻 `nowMs`（Android 上用 `SystemClock.elapsedRealtime()`，
@@ -24,11 +25,14 @@ package com.tesla.envtelemetry
 enum class ChartMetric { TEMPERATURE, HUMIDITY, PRESSURE }
 
 /**
- * 曲线点：`relMs` 为段内相对毫秒（以该段首点 `uptimeMs` 为基线，重启后基线自动归零），
- * 图表按 `relMs` 线性映射横轴；`stale` 为该点对应字段组的陈旧标记。
+ * 曲线点：`monotonicMs` 为该样本入缓冲时由调用方注入的**手机单调时钟**时刻
+ * （Android：`SystemClock.elapsedRealtime()`，禁止 wall clock）。所有段的点共用同一
+ * 单调时钟刻度，图表按全体点的 `monotonicMs` 最小/最大值做**统一横轴**——设备重启后的
+ * 新段不会与旧段时间位置重叠，而是自然排在旧段右侧；断点段之间不连线但先后顺序真实。
+ * `stale` 为该点对应字段组的陈旧标记。
  */
 data class ChartPoint(
-    val relMs: Long,
+    val monotonicMs: Long,
     val value: Double,
     val stale: Boolean,
 )
@@ -87,7 +91,7 @@ data class HistorySample(
  */
 class HistoryBuffer(private val capacity: Int = DEFAULT_CAPACITY) {
 
-    private class Entry(val sample: HistorySample, val breakBefore: Boolean)
+    private class Entry(val sample: HistorySample, val breakBefore: Boolean, val nowMs: Long)
 
     private val entries = ArrayDeque<Entry>(capacity)
     private var lastUptimeMs: Long? = null
@@ -136,19 +140,19 @@ class HistoryBuffer(private val capacity: Int = DEFAULT_CAPACITY) {
         if (entries.size >= capacity) {
             entries.removeFirst() // 环形缓冲：满后覆盖最旧
         }
-        entries.addLast(Entry(sample, breakBefore))
+        entries.addLast(Entry(sample, breakBefore, nowMs))
         lastUptimeMs = sample.uptimeMs
         lastAppendAtMs = nowMs
     }
 
     /**
      * 输出指定指标的分段序列（断点之间的可连线片段）。
+     * 每个点携带入缓冲时的单调时钟时刻 [ChartPoint.monotonicMs]，跨段共用统一时间刻度。
      * 字段无效（valid 位 false 或数值 null）的样本在该指标上不产生点，并使该指标序列断开。
      */
     fun snapshot(metric: ChartMetric): List<HistorySegment> {
         val raw = mutableListOf<MutableList<ChartPoint>>()
         var current: MutableList<ChartPoint>? = null
-        var baseline = 0L
         for (entry in entries) {
             if (entry.breakBefore) {
                 current = null
@@ -162,11 +166,10 @@ class HistoryBuffer(private val capacity: Int = DEFAULT_CAPACITY) {
             if (current == null) {
                 current = mutableListOf()
                 raw.add(current)
-                baseline = entry.sample.uptimeMs
             }
             current.add(
                 ChartPoint(
-                    relMs = entry.sample.uptimeMs - baseline,
+                    monotonicMs = entry.nowMs,
                     value = value,
                     stale = staleOf(entry.sample, metric),
                 ),
