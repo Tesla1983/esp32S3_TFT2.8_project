@@ -1,14 +1,17 @@
-# Android 环境遥测 App 开发方案（v3 规划，待审计后动工）
+# Android 环境遥测 App 开发方案（v4 规划，待审计后动工）
 
 > 状态：**规划稿，未动工**——当前仓库仅有本文档，**尚无 `android/` 工程、Gradle Wrapper、
 > 签名配置、`.github/workflows/android-app.yml` 或任何真机联调证据**。
 > 修订记录：
 > - v2（2027-01-02）：补齐网络安全白名单、固定签名/版本号、Release 分发、串行轮询+退避、
 >   阈值状态机、曲线断点、工具链锁定与真机验收项。
-> - v3（2027-01-02，审计二轮）：补充签名密钥全生命周期（备份/轮换/泄露/吊销）与 Release 构建要求
->   （`assembleRelease` 固定签名）；IP 白名单静态 NSC 边界澄清；阈值范围/交叉校验；
->   轮询取消状态机细节；曲线断点补充（长期断线断点、可选 `boot_id` 不做固件改动）；
->   CI 版本递增/标签/证书指纹硬门禁；结构化端点校验与端口/代理限制。
+> - v3（2027-01-02，审计二轮）：补充签名密钥全生命周期与 Release 构建要求（`assembleRelease`
+>   固定签名）；IP 白名单静态 NSC 边界澄清；阈值范围/交叉校验；轮询取消状态机细节；
+>   曲线断点（长期断线、可选 `boot_id`）；CI 版本门禁；结构化端点校验与端口/代理限制。
+> - v4（2027-01-02，审计三轮）：解决 mDNS 发现 IP 与静态 NSC 白名单冲突（发现不把任意 IP
+>   写入 Endpoint）；签名文案去掉“吊销”（Android 无 APK 证书吊销机制）；区分 PR/push 非发布构建
+>   与 tag 正式发布签名门槛；明确阈值边界与改阈值通知规则；曲线断线改“无有效样本时长”判定
+>   与 uptime 回退容错；轮询 `restart()` 用单一串行化 actor + epoch 防并发竞态。
 > 背景：ESP32-S3 正式固件已默认开启 HTTP 只读遥测（`APP_HTTP_TELEMETRY=1`），mDNS 主机名
 > `esp32s3-env-<MAC末4位>`（本机 `esp32s3-env-5bf8.local`），接口 `GET /api/sensor` 已上线，
 > 手机浏览器同 Wi-Fi 可直接访问。本 App 为同一接口的原生 Android 客户端，**固件无需改动**。
@@ -48,34 +51,40 @@
   Gradle/AGP/Kotlin 版本。升级依赖只走单独 PR（避免同一提交产物漂移）。
 - **版本信息**：`versionCode` / `versionName` 由 `gradle.properties`（或 `-Papp.versionCode=…`）
   注入，每个发布提交递增 `versionCode`；`applicationId` 固定 `com.tesla.envtelemetry`。
-- **Release 构建**：正式侧载包使用 `./gradlew assembleRelease`（**不用 `assembleDebug` 作为正式入口**），
-  release buildType 使用固定的 release 签名配置（keystore 由 GitHub Secret 注入，本地不入库）；
-  `debuggable=false`；v1 可暂不开 R8 混淆（`isMinifyEnabled=false`，避免 OkHttp/协程反射问题），
-  后续如开启须配齐 keep 规则并回归。CI 产出 `app-release.apk` + `SHA256SUMS.txt`。
-- **签名（fail-closed）**：固定 release keystore（PKCS12，Base64 存 GitHub Secret
+- **构建类型与 CI 分工（PR/push 与正式发布门槛分离）**：
+  - **普通 push / PR（非发布）**：`./gradlew assembleDebug`（或 CI 临时 key 签名的 dev 包），
+    Artifact 文件名明确带 `dev-debug-<shortsha>` 前缀，**不是正式侧载包**；不需要 release Secret，
+    外部 PR/fork 也能构建并通过单测/lint（fork PR 拿不到 Secrets 是 GitHub 默认行为）。
+  - **正式发布（仅 `app-v*` tag）**：必须配置 release 签名 Secrets（缺失即 fail-closed 失败），
+    执行 `./gradlew assembleRelease` 产出**已签名 Release APK**；不提供“任意手动选旧提交生成正式包”的入口；
+    `workflow_dispatch` 仅用于预演（产物标记 dry-run/不发 Release），或要求输入 tag 且必须指向当前
+    `github.sha` 并通过版本门禁；
+  - `debuggable=false`；v1 可暂不开 R8 混淆（`isMinifyEnabled=false`，避免 OkHttp/协程反射问题），
+    后续如开启须配齐 keep 规则并回归。
+- **Release 签名（fail-closed，仅正式发布路径）**：固定 release keystore（PKCS12，Base64 存 GitHub Secret
   `ANDROID_KEYSTORE_B64`，密码/别名/key 密码分别存 `ANDROID_KEYSTORE_PASSWORD` /
   `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`，期望证书指纹存 `ANDROID_CERT_SHA256`）。
-  **Secret 任一缺失或证书指纹不符时 CI 直接失败，绝不静默回退默认 debug key**。
-  CI 用 `apksigner verify --print-certs` 校验签名证书 SHA-256 指纹与 `ANDROID_CERT_SHA256` 一致，
-  用 `aapt dump badging`/`apkanalyzer` 校验包名 `com.tesla.envtelemetry` 与 `versionCode`/`versionName`。
+  tag 发布时 Secret 任一缺失或证书指纹不符 ⇒ CI 直接失败，绝不回退默认 debug key。
+  CI 用 `apksigner verify --print-certs` 校验证书 SHA-256 指纹、用 `aapt dump badging`/`apkanalyzer`
+  校验包名 `com.tesla.envtelemetry` 与 `versionCode`/`versionName`。
 - **签名密钥生命周期（离线管理，不随仓库传播）**：
   - 生成：本机离线 `keytool -genkeypair`（RSA 2048，有效期 ≥ 25 年/9125 天，alias 固定如
-    `envtelemetry-release`），仅生成一次；证书 SHA-256 指纹、有效期、alias 记录在本文件与
-    密码管理器中（指纹非秘密可入库，私钥/密码绝不入库、不入日志）。
-  - 备份：keystore 文件 + 密码 + alias + 指纹清单离线加密备份 **至少 2 份**（不同物理介质，
-    如离线加密 U 盘 + 密码管理器/纸质密封记录）；记录恢复流程（恢复 keystore → Base64 填入
-    GitHub Secret → CI `apksigner` 指纹校验通过 → 构建验证）。
-  - 丢失：无法为同 `applicationId` 签发可覆盖更新包；按“吊销/更换”流程处理，发布公告说明
-    需卸载旧版重装。
-  - 泄露：**不得同包名静默轮换**；立即停止发布并公告，新建 `applicationId`
-    （如 `com.tesla.envtelemetry2`）作为新应用标识，同时 GitHub Secret 轮换新 keystore；
-    旧包名不再更新，明示用户卸载旧版、迁移数据（本 App 无持久化数据，无迁移成本）。
-  - 轮换：仅在泄露/风险时执行；正常场景不轮换，避免旧版无法覆盖更新。
-  - 每次构建校验：证书指纹 == Secret 期望值；包名固定；`versionCode` 单调递增。
+    `envtelemetry-release`），仅生成一次；证书 SHA-256 指纹、有效期、alias、包名记录在本文件/CI
+    校验清单与密码管理器中（指纹非秘密可入库，私钥/密码绝不入库、不入日志）。
+  - 备份：keystore 文件 + 密码 + alias + 指纹清单离线加密备份 **至少 2 份**（不同物理介质），
+    记录恢复流程（恢复 keystore → Base64 填入 GitHub Secret → CI `apksigner` 指纹校验通过 → 构建验证）。
+  - **Android 无 APK 证书“吊销”机制**：证书一经用于签名无法远程作废已安装的旧包；本文不使用“吊销”表述。
+  - 正常运行不轮换密钥（轮换会让同包名旧版无法覆盖更新）。
+  - 密钥丢失：无法为同 `applicationId` 签发可覆盖更新包；发布公告说明**只能卸载旧版重装**。
+  - 密钥泄露：立即停止旧 `applicationId` 的发布并公告；新建 `applicationId`（如
+    `com.tesla.envtelemetry2`）作为新应用标识，配新 keystore 与 GitHub Secret；**新包名不继承旧版
+    数据/设置**（本 App 仅 SharedPreferences 的主机地址/阈值/曲线开关，需用户重新设置），发布迁移说明。
+  - 每次正式构建校验：证书指纹 == Secret 期望值；包名固定；`versionCode` 单调递增。
 - **分发**：
-  - push / PR：上传 Artifact 供开发验证（文件名含短 commit 与 SHA256，写入 job summary）；
-  - 发布（打 `app-v*` tag 或手动 `workflow_dispatch`）：额外创建 GitHub Release，上传**同一份已签名 Release APK**、
-    `SHA256SUMS.txt` 与版本说明，手机浏览器可直接下载侧载（Artifact 需登录且 30 天过期，不作为正式入口）；
+  - push / PR：上传 **dev/debug** Artifact 供开发验证（文件名含 `dev` 标识、短 commit 与 SHA256）；
+  - 发布（仅 `app-v*` tag）：创建 GitHub Release，上传**已签名 Release APK**、`SHA256SUMS.txt` 与版本说明，
+    手机浏览器可直接下载侧载（Artifact 需登录且 30 天过期，不作为正式入口）；发布工作流必须校验
+    **tag 与源提交一致**（tag 指向的 commit == 检出构建的 `github.sha`，不接受手动拿旧提交冒充）；
   - **发布门禁（CI 自动，人工漏增 versionCode 即失败）**：查询上一次 `app-v*` Release（无历史则跳过基线比较），
     要求 `NEW_VERSION_CODE > OLD_VERSION_CODE`、`NEW_VERSION_NAME != OLD_VERSION_NAME`、
     tag 与 `versionName` 一致（如 `app-v1.0.0` ↔ `1.0.0`）、APK 证书指纹 == `ANDROID_CERT_SHA256`、包名固定；
@@ -131,7 +140,7 @@
 - 设备地址：默认 `esp32s3-env-5bf8.local`（`http`、端口固定 80，无路径/查询/用户信息）；
   可手动输入 `.local` 主机名或 NSC 白名单内的私有 IP（静态白名单见 §6.4，默认含当前板卡 `192.168.1.5`）；
   输入经 §6.4 结构化校验，非法时报错不保存；
-- `自动发现（mDNS）` 按钮：`NsdManager` 扫描 `_http._tcp.`，列出候选服务，点击回填解析后的 IP/端口；
+- `自动发现（mDNS）` 按钮：`NsdManager` 扫描 `_http._tcp.`，列出候选服务（服务实例名/解析地址仅展示）；点击只回填固件 mDNS 主机名（如 `esp32s3-env-5bf8.local`），**不回填任意解析 IP**；
 - 温度阈值：高温默认 **30.0 ℃**、低温默认 **5.0 ℃**（可编辑，保存即生效）；保存前校验
   `high/low ∈ [-40, 85] ℃` 且 `high - low ≥ 1.0 ℃`（2×回差），不合法则**保留旧配置并显示错误**；
 - 曲线选项：显示温度 / 显示湿度 / 两者；数据点数（默认 600 ≈ 20 分钟 @2 s）。
@@ -179,14 +188,23 @@ android/
 ### 6.1 设备发现
 
 - 默认直接用 `esp32s3-env-5bf8.local`（实测手机浏览器可解析）；
-- Android 对 `.local` 的解析能力因机型/系统而异，因此保留**手动输入 IP** 与 `NsdManager`
-  自动发现（发现 `_http._tcp.` 服务后取得解析 IP，规避系统 DNS 不支持 `.local` 的情况）；
+- **发现不把解析 IP 写入 Endpoint（解决 NSC 冲突）**：`NsdManager` 发现的 `InetAddress`
+  通常是 DHCP 分配的当前 IP（未必是 NSC 白名单中的 `192.168.1.5`），若直接用它发 HTTP 会被
+  `network_security_config` 拒绝。因此自动发现只做“查找/确认在线与展示”，点击使用**只回填
+  `.local` 主机名**，绝不回填 IP；
+  - 主机名来源优先级：① `NsdServiceInfo.host`/`hostAddresses` 的 `hostName`（仅当
+    `endsWith(".local")` 且通过 §6.4 校验；注意 Android 上 `InetAddress.hostName` 常直接返回 IP
+    字面量，不能盲信）；② 否则使用应用配置/默认 `.local` 主机名（如 `esp32s3-env-5bf8.local`），
+    由用户确认；③ 不把 `serviceName`（`"ESP32-S3 Env Telemetry"` 是实例名，不是主机名）当主机名；
+  - 发现列表可展示解析 IP 供人工排障，但不作为请求目标、不写入默认地址池；
+  - 可选手输 IP 仅作静态白名单内的兜底（见下），DHCP 固定分配是便利项而非发现前置要求；
 - **组播锁**：Manifest 声明 `CHANGE_WIFI_MULTICAST_STATE`；发现期间按需获取
   `WifiManager.MulticastLock`（`try/finally` 保证释放，发现超时 5 s 自动停并释放）。
   说明：`NsdManager` 本身由系统 mDNS 服务执行，通常无需组播锁；但部分厂商 ROM/组播受限
   场景需要它，作为兼容性措施启用；
-- **失败降级**：手机使用移动数据、连接到来宾 Wi-Fi/AP 隔离/组播被禁的网络时发现必然失败，
-  界面明确提示原因并提供**手动输入 IP/主机名**兜底；`NsdManager` 只作辅助，不阻塞打开即看；
+- **失败降级**：手机使用移动数据、连接到来宾 Wi-Fi/AP 隔离/组播被禁的网络时发现必然失败；
+  若机型系统 DNS 也无法解析 `.local`，界面提示原因并允许输入 NSC 白名单内的 IP；
+  `NsdManager` 只作辅助，不阻塞打开即看；
 - 地址持久化，下次打开直接连接上次成功的主机；失败时提示并可回退手动输入；
 - **主机名校验（App 层）**：仅接受 `http` scheme、端口固定 80、禁止路径/查询/片段/用户信息；
   主机必须是 `*.local`（label `[a-z0-9-]`，≤63 字符）或私有 IPv4（`10/8`、`172.16/12`、
@@ -194,12 +212,17 @@ android/
 - **手动 IP 白名单边界**：Android NSC 为编译期静态资源，**无法运行时动态生成**；手输 IP 仅允许
   NSC 中显式列出的地址（默认 `192.168.1.5`，建议路由器给板卡做 DHCP 固定分配）。DHCP 换 IP 后
   使用 `.local` 访问，或重新构建更新 NSC 白名单；App 保存“最近成功地址”仅作界面便利，不绕过白名单。
+  若需“发现后自动得到主机名”，可在后续固件 mDNS 服务增加 TXT 记录 `host=esp32s3-env-xxxx.local`
+  （不改 `/api/sensor` JSON 协议，列为可选增强）。
 
 ### 6.2 阈值提醒（每方向独立状态机）
 
-- 高温、低温**各自独立**状态机，`NORMAL ↔ ACTIVE`：
-  - `NORMAL → ACTIVE`：`th_valid==true` 且 `th_age_ms ≤ 5000` 且温度越过阈值（高 `>` high，低 `<` low）；
-  - `ACTIVE → NORMAL`：温度回到回差线内（高温需 `< high - 0.5`，低温需 `> low + 0.5`）；
+- 高温、低温**各自独立**状态机，`NORMAL ↔ ACTIVE`，边界严格定义：
+  - 高温：`ACTIVE` 条件 `temperature_c > high`；解除条件 `temperature_c <= high - 0.5`
+    （`T == high` 不进入 ACTIVE；`T == high - 0.5` 即解除）；
+  - 低温：`ACTIVE` 条件 `temperature_c < low`；解除条件 `temperature_c >= low + 0.5`
+    （`T == low` 不进入 ACTIVE；`T == low + 0.5` 即解除）；
+  - 进入条件均要求 `th_valid==true` 且 `th_age_ms ≤ 5000`；
   - `ACTIVE → ACTIVE`：持续越界期间按该方向独立的冷却间隔（5 分钟）决定是否再次通知；
 - **冷却计时使用 `SystemClock.elapsedRealtime()`**（单调时钟，不受手机改时间/时区/NTP 影响）；
   高低温冷却互不影响；解除后再次越界立即触发；
@@ -208,7 +231,13 @@ android/
 - **阈值输入校验**：保存前要求 `high/low ∈ [-40, 85] ℃`、`high ≥ low` 且 `high - low ≥ 1.0 ℃`
   （= 2×回差 `0.5 ℃`，避免高低温回差区间重叠、防止同时进入 ACTIVE/来回抖动）；校验失败保留旧配置并显示错误，
   不落盘不重估；
-- 阈值被用户修改后（校验通过）：立即用最近一次有效温度重新评估高、低两个状态机（避免改阈值后仍停留在旧状态）；
+- **阈值修改后的状态重估与通知规则**：校验通过并保存后，用最近一次有效温度（`th_valid` 且未陈旧）
+  同时重估高、低两个状态机：
+  - `NORMAL → ACTIVE`（阈值变更导致新越界）：视为新触发，横幅立即显示；通知受该方向冷却约束
+    （冷却已到期才发系统通知，未到期不重复发，但状态仍为 ACTIVE）；
+  - `ACTIVE → ACTIVE`（仍越界）：不重新通知、不重置冷却计时；
+  - `ACTIVE → NORMAL`（新阈值不再越界）：解除横幅/状态，不通知；
+  - `NORMAL → NORMAL`：无变化；若最近温度无效/陈旧，则只保存阈值、不改变状态机；
 - 触发动作：系统通知（通知渠道 `temp_alert`，高优先级，内容含当前温度与阈值）+ 应用内横幅；
 - 权限：Android 13+ 首次进入主页请求 `POST_NOTIFICATIONS`，拒绝则只显示应用内横幅（不反复弹窗）；
 - **v1 只在 App 前台轮询并提醒**（退后台停止轮询以省电）；锁屏/后台常驻提醒列为后续可选项
@@ -222,12 +251,16 @@ android/
   阈值引擎不因陈旧样本触发通知；
 - **断点条件（任一满足即断线不连接）**：
   1. 首个有效点：独立起点，不与后续跨断点连接；
-  2. 设备重启/回绕：`uptime_ms <= 上一点 uptime_ms`（即使 new 值仍大于 0）⇒ 重置横轴基线并插入断点；
-  3. 长期断线：连续连接失败 ≥ 3 次（约 ≥ 10 s 窗口无有效样本）后恢复 ⇒ 插入断点；
+  2. 设备重启/回绕：`uptime_ms < 上一点 uptime_ms` ⇒ 判定重启/回绕，重置横轴基线并插入断点；
+     `uptime_ms == 上一点` 单次相等按“重复采样抖动”容错（该样本不入曲线、**不立即断线**），
+     **连续 ≥2 次相等**才判定异常并插入断点（避免误判正常采样抖动）；
+  3. 长期断线：记录最近一次**成功有效样本时刻**（`elapsedRealtime`）与连续失败次数；
+     恢复后若距上次成功样本 **超过 10 s**（`> 10000 ms`，用单调时间判定，不用“失败 3 次”近似，
+     因为退避后 3 次耗时可能 2+4+8 s 以上且不固定）⇒ 插入断点；`≤10 s` 恢复保持连续；
   4. 字段无效：按字段独立判断（温湿度一组按 `th_valid`、气压按 `pressure_valid`），无效段断开；
 - **关于 `boot_id`**：给固件新增随机启动标识需改 `/api/sensor` 协议，**v1 不改固件**；
-  以 `uptime_ms` 回退 + 长期断线两条客户端规则覆盖重启识别；如未来固件升级，可将 `boot_id`
-  作为可选字段优先用于重启判定（向后兼容）；
+  客户端以“`uptime_ms` 回退 / 连续相等 + 无有效样本 >10 s”共同判定断点；如未来固件新增
+  `boot_id` 可选字段，优先用它判定重启（向后兼容）；
 - 环形缓冲默认 600 点（2 s 间隔 ≈ 20 分钟），满后覆盖最旧；**仅内存，重启 App 清空，不落盘**；
 - Canvas 折线：纵轴自适应范围（含阈值线）；温度/湿度/气压可切换或同屏。
 
@@ -249,43 +282,48 @@ android/
 - 权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`CHANGE_WIFI_MULTICAST_STATE`、`POST_NOTIFICATIONS`；
 - 连接/读取超时各 3 s，失败不崩溃，按 §6.5 退避重试，连续失败在状态栏提示。
 
-### 6.5 轮询与生命周期（单一可取消状态机，防并发重叠）
+### 6.5 轮询与生命周期（单一串行状态机，防取消竞态）
 
-- ViewModel 内持有 `SupervisorJob` 作用域 + **唯一** `private var pollingJob: Job?`；
-  **仅通过幂等 `restart(source)` 启动/重启**：
+- 用 `SupervisorJob` + **唯一** `pollingJob`，所有重启请求汇入一个**串行化 actor**：
   ```kotlin
-  fun restart() {
-      pollingJob?.cancel()            // 取消旧协程；OkHttp Call 随协程取消
-      pollingJob = viewModelScope.launch {
-          while (isActive) {
-              val delayMs = pollOnce() // 内部阻塞调用需可取消（suspendCancellable/回调）
-              if (!isActive) break
-              delay(delayMs)
-          }
-      }
+  private val restartSignals = MutableSharedFlow<Unit>(
+      extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+  private var epoch: Long = 0
+
+  // init: 单一 collector，串行执行重启
+  // viewModelScope.launch { restartSignals.collect { restartSerialized() } }
+
+  private suspend fun restartSerialized() {
+      pollingJob?.cancelAndJoin()        // 等旧协程/OkHttp Call 真正退出
+      val myEpoch = ++epoch
+      backoffReset()
+      pollingJob = viewModelScope.launch { pollLoop(myEpoch) }
   }
+  fun restart() { restartSignals.tryEmit(Unit) }  // 幂等；并发触发合并，只保留一次待执行重启
   ```
+- **并发语义**：`restart()` 可在主线程/回调任意并发调用；`DROP_OLDEST` 合并连续触发（如地址修改 +
+  网络恢复同时发生只执行一次实际重启）；collector 串行 `cancelAndJoin` 后再启新 Job，不存在两个循环重叠；
+- **旧请求隔离**：`pollLoop`/OkHttp 请求绑定 `myEpoch`，仅当 `myEpoch == epoch && isActive` 才允许
+  更新 UI/缓存/状态机；`cancelAndJoin` 时用 `suspendCancellableCoroutine` 调 `call.cancel()` 取消旧请求；
 - **串行**：同一时刻最多 1 个在途请求；`delay(nextInterval)` 在上一轮完全结束后计时
   （禁止固定 2 s 轮询与 3 s 超时叠加）；
 - **间隔**：成功 2 s；失败退避 `2 → 4 → 8 → 30 s`，成功后重置 2 s；
-- **触发源统一调用幂等 `restart()`**：
-  - 生命周期 `STARTED`：重启并立即请求；`STOPPED`（退后台/灭屏）：取消 `pollingJob` 并关闭 OkHttp Call；
-  - 网络恢复（`ConnectivityManager.NetworkCallback.onAvailable`）：立即 `restart()`（**优先于退避**，清除当前退避状态）；
+- **触发源统一调用 `restart()`**：
+  - 生命周期 `STARTED`：`restart()`（立即请求）；`STOPPED`（退后台/灭屏）：取消 `pollingJob`（关闭 OkHttp Call）；
+  - 网络恢复（`ConnectivityManager.NetworkCallback.onAvailable`）：清除退避计数后 `restart()`（**优先于退避**）；
   - 地址修改：校验通过 → 保存 → `restart()`；
   - 阈值修改：不重启轮询，仅触发状态机立即重估；
-- **取消语义**：OkHttp 请求用 `suspendCancellableCoroutine` 包装并在取消时调用 `call.cancel()`，
-  确保旧请求不会在切换地址/网络后回写状态（协程取消后不更新 UiState）；并发触发 `restart()` 串行在
-  主线程/ViewModel 作用域内执行，旧 Job 取消后新 Job 启动，保证始终只有一个轮询循环存活。
+- **取消语义**：取消后旧请求结果一律丢弃（epoch 校验），不会在切换地址/网络后回写旧数据。
 
 ## 7. 里程碑与验收
 
 | 阶段 | 任务 | 验收标准 |
 |---|---|---|
-| **M0 骨架与安全基线** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryModels/Client`；主页数值区；`network_security_config` 静态白名单（`.local` + 显式 IP）；结构化 `Endpoint` 校验（仅 http/80、无重定向/代理/凭据）；CI workflow 产出 **`assembleRelease` 签名 APK** 并校验证书指纹/包名/versionCode | CI 构建成功、打印并校验签名证书指纹/包名/versionCode；手机侧载后同 Wi-Fi 打开 1–2 s 内显示温湿度/气压；非白名单/带路径/畸形端口/公网地址被拒绝 |
-| **M1 稳定态与轮询** | `SupervisorJob` + 唯一 `pollingJob` 幂等 `restart()`；串行轮询 + 指数退避（2→4→8→30 s）；断线/陈旧状态；`STOPPED` 取消 OkHttp Call；`STARTED`/网络 `onAvailable`/地址修改均 `restart()`；设置页改地址存 `SharedPreferences` | ESP32 断电显示断开/陈旧并按退避重试；恢复后 2 s 内回到正常；`null` 字段显示 `--`；无并发重叠请求（日志/单测验证）；取消后旧请求不回写状态 |
-| **M2 曲线** | `HistoryBuffer` 600 点（按 `uptime_ms`、`uptime_ms` 回退/重启断点、长期断线 ≥3 次失败断点、字段独立有效位）+ `HistoryChart` Canvas + 阈值虚线 + 曲线切换 | 曲线随轮询滚动刷新；设备重启/断线恢复后出现断点不连线；无效字段正确断开；满 600 点覆盖最旧 |
-| **M3 提醒** | 高/低温独立状态机、回差 0.5℃、独立冷却 5 分钟（`elapsedRealtime`）、阈值范围/交叉校验（`high-low ≥1.0℃`）、无效/陈旧不改状态、改阈值立即重估、`AlertNotifier` + 横幅 + JVM 单元测试 | 阈值设到当前温度以下可触发通知与横幅；回差/冷却/无效样本/陈旧样本/阈值冲突（low≥high 或间距<1℃）均单测覆盖；冲突保存被拒且保留旧配置；回落解除；拒绝通知权限仍显示横幅 |
-| **M4 发现与发布** | `NsdDiscovery`（`_http._tcp.` + MulticastLock best-effort）+ 回退手输；固定 release keystore（GitHub Secret，缺失/指纹不符则 CI 失败）；`app-v*` tag 发布 Release（已签名 Release APK + `SHA256SUMS.txt` + 说明）；CI 版本门禁（比上一 Release 校验 versionCode 递增、versionName 变化、tag 与 versionName 一致） | 默认地址失败时可一键发现或手输恢复；Release 页面可直接下载安装；同签名 + versionCode 递增可覆盖安装；漏增 versionCode 的发布 CI 失败；密钥恢复流程演练通过；文末真机验收项通过 |
+| **M0 骨架与安全基线** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryModels/Client`；主页数值区；`network_security_config` 静态白名单（`.local` + 显式 IP）；结构化 `Endpoint` 校验（仅 http/80、无重定向/代理/凭据）；CI workflow：push/PR 产出 `dev-debug` 非正式 APK（无需 release Secret），`app-v*` tag 才走 `assembleRelease` 签名并校验证书指纹/包名/versionCode | 普通 push/PR CI 成功并上传明确标 `dev` 的 APK；tag 发布构建签名校验通过；手机侧载 dev 包后同 Wi-Fi 打开 1–2 s 内显示温湿度/气压；非白名单/带路径/畸形端口/公网地址被拒绝 |
+| **M1 稳定态与轮询** | `SupervisorJob` + 串行化 `restartSignals` actor（`cancelAndJoin` + epoch）管理唯一 `pollingJob`；串行轮询 + 指数退避（2→4→8→30 s）；断线/陈旧状态；`STOPPED` 取消 OkHttp Call；`STARTED`/网络 `onAvailable`/地址修改均 `restart()`；设置页改地址存 `SharedPreferences` | ESP32 断电显示断开/陈旧并按退避重试；恢复后 2 s 内回到正常；`null` 字段显示 `--`；并发触发 `restart()` 无重叠请求、旧 epoch 结果不回写；单测覆盖重启/取消竞态 |
+| **M2 曲线** | `HistoryBuffer` 600 点（按 `uptime_ms`、回退/连续相等断点、无有效样本 >10 s 断点、字段独立有效位）+ `HistoryChart` Canvas + 阈值虚线 + 曲线切换 | 曲线随轮询滚动刷新；设备重启/断线恢复后出现断点不连线；单次 `uptime_ms` 相等不误断；无效字段正确断开；满 600 点覆盖最旧 |
+| **M3 提醒** | 高/低温独立状态机（边界 `>`/`<`、解除 `<= high-0.5`/`>= low+0.5`）、回差 0.5℃、独立冷却 5 分钟（`elapsedRealtime`）、阈值范围/交叉校验（`high-low ≥1.0℃`）、无效/陈旧不改状态、改阈值重估与通知规则（NORMAL→ACTIVE 受冷却约束）、`AlertNotifier` + 横幅 + JVM 单元测试 | 阈值设到当前温度以下可触发通知与横幅；边界值（等于阈值不激活、等于回差线解除）、回差/冷却/无效样本/陈旧样本/阈值冲突均单测覆盖；冲突保存被拒且保留旧配置；改阈值进入 ACTIVE 遵守冷却；拒绝通知权限仍显示横幅 |
+| **M4 发现与发布** | `NsdDiscovery`（`_http._tcp.` + MulticastLock best-effort，**只回填 `.local` 主机名不回填 IP**）+ 回退手输白名单 IP；固定 release keystore（仅 tag 路径要求 Secret，缺失/指纹不符 fail-closed）；`app-v*` tag 发布 Release（已签名 Release APK + `SHA256SUMS.txt` + 说明）；CI 版本门禁（比上一 Release 校验 versionCode 递增、versionName 变化、tag 与 versionName 一致、tag 提交==构建提交）；密钥恢复演练 | 发现后回填 `.local` 主机名、DHCP 换址仍可访问；默认地址失败时可发现或手输白名单 IP；Release 页面可直接下载安装；同签名 + versionCode 递增可覆盖安装；漏增 versionCode 的发布 CI 失败；密钥恢复流程演练通过；文末真机验收项通过 |
 
 工作量预估：M0–M4 约 3–4 天开发 + 真机联调（含网络安全配置、签名密钥管理与版本门禁、通知渠道、
 轮询取消状态机、多厂商 mDNS/DHCP 换址、通知权限拒绝、后台恢复、APK 更新签名与不同 Android 版本），
@@ -295,21 +333,24 @@ android/
 
 1. 手机允许未知来源安装，安装后同一 Wi-Fi 打开 1–2 s 内出温湿度/气压；
 2. ESP32 断电/恢复：App 显示“断开/数据陈旧”，恢复后自动继续，不崩溃；
-3. 温度阈值设到当前温度以下能收到系统通知且横幅出现；回落后解除；重复提醒遵守冷却；
+3. 温度阈值设到当前温度以下能收到系统通知且横幅出现；边界：`T == high`/`T == low` 不进入 ACTIVE，
+   `T <= high - 0.5` / `T >= low + 0.5` 解除；回落后解除；重复提醒遵守冷却；
    拒绝通知权限时仅横幅；`th_valid=false`/`th_age_ms>5000` 不触发；
 4. 阈值校验：`low ≥ high` 或 `high - low < 1.0℃` 或超出 `[-40, 85]℃` 的保存被拒绝、保留旧配置并提示；
-   合法保存后用最近有效温度立即重估；
-5. 曲线持续更新、超过 600 点自动滚动，`pressure_kpa:null` 不显示错值；设备重启（`uptime_ms` 回退）与
-   长期断线（≥3 次失败）恢复后均出现断点不连线；
-6. 退后台停止轮询（省电预期）、回前台立即一轮恢复；网络恢复立即重试并优先于退避；取消后无旧请求回写；
-7. CI 每次 push 构建 Release APK（Artifact）；发布 tag 生成 GitHub Release（签名 Release APK + SHA256SUMS）；
-   签名证书指纹 == Secret 期望值、包名固定、versionCode 单调递增、versionName 变化且 tag 一致；
-   同签名可覆盖安装升级；
-8. 自动发现：同一局域网可发现 `esp32s3-env-*` 服务并回填地址；Discovery 失败（AP 隔离/来宾 Wi-Fi/
-   移动数据）有明确提示且可手输恢复；
+   合法保存后用最近有效温度立即重估；改阈值导致 `NORMAL→ACTIVE` 受该方向冷却约束（冷却中不重复通知但显示横幅）；
+5. 曲线持续更新、超过 600 点自动滚动，`pressure_kpa:null` 不显示错值；设备重启（`uptime_ms` 回退或连续相等）
+   与无有效样本 >10 s 恢复后均出现断点不连线；单次 `uptime_ms` 相等不误断；
+6. 退后台停止轮询（省电预期）、回前台立即一轮恢复；网络恢复立即重试并优先于退避；并发 `restart()` 合并、
+   旧 epoch 请求取消后不回写；地址修改与网络恢复同时触发只产生一次实际请求；
+7. 普通 push/PR 构建上传明确标 `dev` 的非正式 APK（无需 release Secret）；`app-v*` tag 才构建已签名 Release APK
+   并生成 GitHub Release（+ SHA256SUMS）；证书指纹 == Secret 期望值、包名固定、versionCode 单调递增、
+   versionName 变化、tag 与 versionName 一致且 tag 指向构建提交；同签名可覆盖安装升级；
+8. 自动发现：同一局域网可发现 `esp32s3-env-*` 服务并**只回填 `.local` 主机名（不回填发现 IP）**；
+   DHCP 换址后仍可访问；Discovery 失败（AP 隔离/来宾 Wi-Fi/移动数据）有明确提示且可手输白名单 IP；
 9. 安全校验：非白名单地址（公网域名/IP、file://、含路径/查询/用户名密码、畸形端口、非 80 端口）被拒绝；
    重定向禁用、代理禁用；
-10. 密钥管理：离线备份可恢复；keystore/密码不入库不入日志；缺 Secret CI 失败；证书指纹记录在文档；
+10. 密钥管理：离线加密双备份可恢复；keystore/密码不入库不入日志；缺 Secret 只在 tag 发布路径 fail-closed；
+   证书指纹/有效期/包名记录在文档；无“吊销”表述，泄露按新 `applicationId` 处置；
 11. 真机覆盖：至少 2 种 Android 版本或厂商机型（前台/后台切换、断网重连、通知权限拒绝/允许、升级安装）。
 
 ## 9. 默认参数
@@ -322,10 +363,10 @@ android/
 | 阈值校验 | `high - low ≥ 1.0 ℃`（2×回差） | 不合法拒保存、保留旧配置 |
 | 回差 | 0.5 ℃ | 固定（后续可调） |
 | 通知冷却 | 5 分钟/方向，独立计时 | `elapsedRealtime` 单调时钟 |
-| 历史点数 | 600（≈20 min） | 内存环形缓冲，按 `uptime_ms` + 长期断线断点 |
-| 默认主机 | `esp32s3-env-5bf8.local` | 结构化端点 http/80；NSC 静态白名单含 `.local` 与 `192.168.1.5` |
-| 签名 | 固定 release keystore（GitHub Secret，缺失/指纹不符 fail-closed） | 密钥离线双备份、泄露换 applicationId；不用 debug key |
-| 发布构建 | `assembleRelease`（签名 Release APK） | CI 门禁比上一 Release 校验 versionCode/versionName/tag/证书/包名 |
+| 历史点数 | 600（≈20 min） | 内存环形缓冲；断点：`uptime_ms` 回退/连续相等 或 无有效样本 >10 s |
+| 默认主机 | `esp32s3-env-5bf8.local` | 结构化端点 http/80；NSC 静态白名单含 `.local` 与 `192.168.1.5`；发现只回填 `.local` 不回填 IP |
+| 签名 | 固定 release keystore（仅 `app-v*` 发布要求 Secret，缺失/指纹不符 fail-closed） | 密钥离线双备份、泄露换 applicationId（无吊销机制）；dev 构建用 debug/temp key 并标 dev |
+| 发布构建 | 仅 `app-v*` tag：`assembleRelease`（签名 Release APK） | CI 门禁比上一 Release 校验 versionCode/versionName/tag/证书/包名；推送/PR 只发 dev 包 |
 | 版本 | `versionCode` 每次发布 +1，`versionName` 语义化 | `libs.versions.toml` + Gradle Wrapper 锁定 |
 | 后台提醒 | 不做（仅前台） | 如需要列为 v2 前台服务 |
 
