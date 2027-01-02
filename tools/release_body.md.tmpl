@@ -1,0 +1,25 @@
+## ESP32-S3 固件（自动构建）
+
+- 构建提交：`$GITHUB_SHA`
+- 工具链：`espressif/idf:v6.1`（ESP-IDF v6.1）
+- 构建开关：`$FIRMWARE_FLAGS`
+- 凭据：使用 `password.h.example` / `mqtt_secret.h.example` 占位值（不含真实 WiFi / MQTT 凭据）
+
+### 拉取与烧录
+1. 下载本 Release 的 `*-merged.bin`（整包合并镜像，含 bootloader / 分区表 / 应用）。
+2. 烧录（板载 USB-serial-JTAG，需先接 USB 并确认串口号）：
+   ```bash
+   python -m esptool --chip esp32s3 -p COM3 -b 921600 write_flash 0x0 <merged.bin>
+   ```
+3. 校验：所有产物见 `SHA256SUMS.txt`；固件身份见 `identity.txt`（`ELF file SHA256` / `App version`）。
+
+### 工程源码
+本 Release 对应源码可通过 GitHub 自动生成的 Source code (zip/tar.gz) 下载，或：
+```bash
+git clone https://github.com/$GITHUB_REPOSITORY.git
+git checkout $GITHUB_SHA
+```
+
+> 说明：CI 构建用于可复现的固件发布与公网留档；**整机稳定性验收状态**以
+> `docs/stability-acceptance.md`（及 `docs/soak-attach-16h-20261231.md`）为准，
+> CI 绿灯不代表 24 h 整机验收通过。

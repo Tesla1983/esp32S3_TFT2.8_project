@@ -36,6 +36,8 @@ jobs:
         run: python tools/soak_24h.py --selftest
       - name: check_build_config.py --selftest
         run: python tools/check_build_config.py --selftest
+      - name: render_release_body.py --selftest
+        run: python tools/render_release_body.py --selftest
 
   # ── 固件构建（ESP-IDF v6.1 官方容器，与本地验证工具链一致）───────────────
   build:
@@ -181,17 +183,18 @@ jobs:
           (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt > SHA256SUMS.txt)
           ls -la dist
 
-      - name: Verify release body flags (dry-run, no publish)
+      - name: Render and verify release body (dry-run, no publish)
         shell: bash
         run: |
           set -euo pipefail
-          # Release 发布步骤仅在 tag / 手动发布时执行；此处对 Release 正文使用的
-          # 同一变量做无发布校验，确保正文开关与 BUILD_INFO.txt 一致（2027-01-02 审计）。
-          render_flags='${{ env.FIRMWARE_FLAGS }}'
-          build_flags="$(sed -n 's/^flags=//p' dist/BUILD_INFO.txt)"
-          test "$render_flags" = "$build_flags"
-          grep -Eq '构建开关：.*FIRMWARE_FLAGS' .github/workflows/firmware.yml
-          echo "RELEASE_BODY_FLAGS_OK: $render_flags"
+          # 2027-01-02 审计：Release 正文抽成可测试模板并渲染成 dist/RELEASE_BODY.md，
+          # 与 BUILD_INFO.txt 逐项核对；发布步骤用 body_path 直接提交同一文件，
+          # 避免 YAML/表达式改动导致源文本检查通过但实际正文不符。
+          python3 tools/render_release_body.py \
+            --out dist/RELEASE_BODY.md \
+            --build-info dist/BUILD_INFO.txt
+          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt RELEASE_BODY.md > SHA256SUMS.txt)
+          grep -F -- "- 构建开关：\`${FIRMWARE_FLAGS}\`" dist/RELEASE_BODY.md
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
@@ -209,32 +212,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           files: dist/*
           fail_on_unmatched_files: true
-          body: |
-            ## ESP32-S3 固件（自动构建）
-
-            - 构建提交：`${{ github.sha }}`
-            - 工具链：`espressif/idf:v6.1`（ESP-IDF v6.1）
-            - 构建开关：`${{ env.FIRMWARE_FLAGS }}`
-            - 凭据：使用 `password.h.example` / `mqtt_secret.h.example` 占位值（不含真实 WiFi / MQTT 凭据）
-
-            ### 拉取与烧录
-            1. 下载本 Release 的 `*-merged.bin`（整包合并镜像，含 bootloader / 分区表 / 应用）。
-            2. 烧录（板载 USB-serial-JTAG，需先接 USB 并确认串口号）：
-               ```bash
-               python -m esptool --chip esp32s3 -p COM3 -b 921600 write_flash 0x0 <merged.bin>
-               ```
-            3. 校验：所有产物见 `SHA256SUMS.txt`；固件身份见 `identity.txt`（`ELF file SHA256` / `App version`）。
-
-            ### 工程源码
-            本 Release 对应源码可通过 GitHub 自动生成的 Source code (zip/tar.gz) 下载，或：
-            ```bash
-            git clone https://github.com/${{ github.repository }}.git
-            git checkout ${{ github.sha }}
-            ```
-
-            > 说明：CI 构建用于可复现的固件发布与公网留档；**整机稳定性验收状态**以
-            > `docs/stability-acceptance.md`（及 `docs/soak-attach-16h-20261231.md`）为准，
-            > CI 绿灯不代表 24 h 整机验收通过。
+          body_path: dist/RELEASE_BODY.md
 
   # ── OFF 回退回归门禁（M8-1.5 审计加固，2027-01-01）────────────────────────
   # 干净检出（无 libblood.a、无 Blood 工具链）必须能构建 OFF 固件，且 ELF 中无
