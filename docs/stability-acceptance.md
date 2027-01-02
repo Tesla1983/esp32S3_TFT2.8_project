@@ -9,7 +9,7 @@
 > | 项 | 值 |
 > |---|---|
 > | 机器事实源 | `build/EVIDENCE_IDENTITY.json`（CI/Release：`dist/EVIDENCE_IDENTITY.json`），由 `tools/evidence_identity.py` 自动生成；下表为其 2027-01-02 快照，冲突时以 JSON 为准 |
-> | 当前提交 | 中文遥测页提交（由 `0cb3e81` 推进，精确 SHA 见 `git log -1`） |
+> | 当前提交 | `372b655`（2027-01-02，后续推进以 `git log` 为准） |
 > | 实测 ELF | `94bea52ea6f2ffd5f35e56bf76143677b96464ab375ea960ed8830bb28d99895` |
 > | 实测 BIN | `cdd0e012148f2ddb2ab13b8d004d339b97e5c8a387eb10e2bdf758d49a22c084` |
 > | `libblood.a` | `e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a` |
