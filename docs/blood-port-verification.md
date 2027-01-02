@@ -6,7 +6,7 @@
 > - 机器事实源：构建产物 `build/EVIDENCE_IDENTITY.json`（Release/CI 为 `dist/EVIDENCE_IDENTITY.json`，
 >   由 `tools/evidence_identity.py` 自动生成 commit/ELF/BIN/libblood 哈希与发布开关），
 >   下方哈希仅为 2027-01-02 快照，若与该文件不一致以该文件为准。
-> - 当前提交：HTTP 遥测提交（由 `4419234` 推进，精确 SHA 见 `git log -1`）
+> - 当前提交：`18ebd36`（2027-01-02，后续推进以 `git log` 为准）
 > - 实测 ELF：`bdb9bd8aa329ad4d9bef3083b5c9b27c234ccbd3a7578ba226631efb0a5813b1`
 > - 实测 BIN：`60963a650590c119eb3c77da9fa8aaa67f0a8665782e5c468923c346ae8caa5b`
 > - `libblood.a`：`e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a`
