@@ -48,7 +48,7 @@ class TelemetryViewModelTest {
             assertEquals(1, client.urls.size)
             assertEquals(ConnectionStatus.CONNECTED, vm.ui.value.status)
         } finally {
-            vm.onCleared()
+            vm.shutdown()
         }
     }
 
@@ -69,7 +69,7 @@ class TelemetryViewModelTest {
             assertEquals(settled, client.urls.size)
             assertTrue(client.cancellations > 0)
         } finally {
-            vm.onCleared()
+            vm.shutdown()
         }
     }
 
@@ -87,7 +87,7 @@ class TelemetryViewModelTest {
             assertEquals("192.168.1.5", vm.ui.value.host)
             assertEquals("http://192.168.1.5:80/api/sensor", client.urls.last())
         } finally {
-            vm.onCleared()
+            vm.shutdown()
         }
     }
 
@@ -113,7 +113,7 @@ class TelemetryViewModelTest {
             runCurrent()
             assertEquals(stopped, client.urls.size)
         } finally {
-            vm.onCleared()
+            vm.shutdown()
         }
     }
 
@@ -133,7 +133,7 @@ class TelemetryViewModelTest {
             assertEquals(ConnectionStatus.PROTOCOL_INVALID, vm.ui.value.status)
             assertEquals(good, vm.ui.value.sample)
         } finally {
-            vm.onCleared()
+            vm.shutdown()
         }
     }
 }

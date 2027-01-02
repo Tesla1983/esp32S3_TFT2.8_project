@@ -158,11 +158,16 @@ class TelemetryViewModel(
         }
     }
 
-    override fun onCleared() {
+    /** 显式停机：ViewModel 清理与单测收尾共用。 */
+    internal fun shutdown() {
         client.cancelActive()
         pollingJob?.cancel()
         events.close()
         actorJob.cancel()
+    }
+
+    override fun onCleared() {
+        shutdown()
         super.onCleared()
     }
 }
