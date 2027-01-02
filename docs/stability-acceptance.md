@@ -8,7 +8,7 @@
 >
 > | 项 | 值 |
 > |---|---|
-> | 当前提交 | 本轮审计响应提交（由 `493cdce` 推进，精确 SHA 见 `git log -1`） |
+> | 当前提交 | `ca1fdda`（2027-01-02，后续推进以 `git log` 为准） |
 > | 实测 ELF | `9fb6dcb653500e8f057107016340aa6aae8c22b9eacee429f65942848b90b88a` |
 > | 实测 BIN | `e498baddabd3f6191f8faec295ab9cca9d75ffcbe289501aa62cd7b5f631e18e` |
 > | `libblood.a` | `e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a` |
