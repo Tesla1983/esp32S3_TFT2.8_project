@@ -91,6 +91,7 @@ class TelemetryViewModel(
 
     private suspend fun reconcile() {
         if (!lifecycleWanted) {
+            client.cancelActive()
             pollingJob?.cancelAndJoin()
             pollingJob = null
             epoch++
@@ -99,13 +100,12 @@ class TelemetryViewModel(
         val needRestart = pollingJob == null ||
             runningEndpoint != endpointEpoch || runningBackoff != backoffResetEpoch
         if (needRestart) {
+            client.cancelActive()
             pollingJob?.cancelAndJoin()
             val myEpoch = ++epoch
             runningEndpoint = endpointEpoch
             runningBackoff = backoffResetEpoch
-            pollingJob = scope.launch { pollLoop(currentEndpoint, myEpoch) }.also { job ->
-                job.invokeOnCancellation { client.cancelActive() }
-            }
+            pollingJob = scope.launch { pollLoop(currentEndpoint, myEpoch) }
         }
     }
 
