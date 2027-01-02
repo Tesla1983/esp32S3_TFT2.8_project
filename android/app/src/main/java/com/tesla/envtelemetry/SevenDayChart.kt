@@ -2,10 +2,12 @@ package com.tesla.envtelemetry
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -16,8 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.drawText
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -39,7 +41,7 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
     val textMeasurer = rememberTextMeasurer()
 
     Column(modifier = modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(horizontalArrangement = Arrangement.Center) {
             Text("温度 ℃", color = ChartMain, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
             Spacer(Modifier.padding(horizontal = 10.dp))
             Text("湿度 %", color = ChartDim, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
@@ -77,11 +79,11 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
 
                 listOf(tMax, (tMax + tMin) / 2, tMin).forEachIndexed { idx, v ->
                     val y = top + idx * (upperBottom - top) / 2f - 5.dp.toPx()
-                    drawText(textMeasurer, fmt(v, 0), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
+                    drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
                 }
                 listOf(hMax, (hMax + hMin) / 2, hMin).forEachIndexed { idx, v ->
                     val y = lowerTop + idx * (bottom - lowerTop) / 2f - 5.dp.toPx()
-                    drawText(textMeasurer, fmt(v, 0), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
+                    drawText(textMeasurer, fmt0(v), topLeft = Offset(2.dp.toPx(), y), style = axisStyle)
                 }
 
                 drawSeries(temps, tMin, tMax, top, upperBottom, xs, ChartMain, 1.6.dp.toPx(), 2.5.dp.toPx())
@@ -107,6 +109,8 @@ fun SevenDayChart(points: List<DailyPoint>, modifier: Modifier = Modifier) {
         }
     }
 }
+
+private fun fmt0(v: Double): String = String.format(Locale.US, "%.0f", v)
 
 private fun axisRange(values: List<Double?>, minSpan: Double, pad: Double): Pair<Double, Double> {
     val valid = values.filterNotNull()
