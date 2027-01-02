@@ -61,17 +61,18 @@ set(APP_LORA_SHADOW_SELFTEST "0" CACHE STRING
 set(APP_MQTT_REPORT "0" CACHE STRING
     "编译 MQTT 错误上报通道（默认关闭；需要有 broker 才打开）")
 
-# ── HTTP 只读环境遥测（2027-01-02；默认关闭）────────────────────────────
-# 1 = 手机同 Wi-Fi 浏览器访问 http://<设备IP>/ 与 GET /api/sensor；
-#     httpd 任务 core0/prio2/4096B，由 wifi_task 在拿到 IP 后幂等启停。
+# ── HTTP 只读环境遥测（2027-01-02；默认开启：仅限局域网使用）────────────
+# 1 = 手机同 Wi-Fi 浏览器访问 http://<hostname>.local/ 或 http://<设备IP>/ 与
+#     GET /api/sensor（mDNS 由锁定的 espressif/mdns 1.14.0 提供；
+#     httpd 任务 core0/prio2/4096B，由 wifi_task 在拿到 IP 后幂等启停）。
 # 0 = http_telemetry.c 为空编译单元（OFF 构建零 HTTP 遥测符号）。
-# 🔴 明文 HTTP 无认证，仅限可信局域网；本版不含 mDNS（避免 espressif/mdns 依赖）。
-set(APP_HTTP_TELEMETRY "0" CACHE STRING
-    "编译 HTTP 只读温湿度遥测（默认 0；1=手机同 Wi-Fi 浏览器可读）")
+# 🔴 明文 HTTP 无认证，仅限可信局域网；不可信网络请显式 -DAPP_HTTP_TELEMETRY=0。
+set(APP_HTTP_TELEMETRY "1" CACHE STRING
+    "编译 HTTP 只读温湿度遥测（默认 1=正式固件开启；0=关闭，零 HTTP 遥测符号）")
 if(NOT APP_HTTP_TELEMETRY MATCHES "^[01]$")
     message(FATAL_ERROR "APP_HTTP_TELEMETRY 只能为 0 或 1（实际='${APP_HTTP_TELEMETRY}'）")
 endif()
-message(STATUS "HTTP 遥测开关：APP_HTTP_TELEMETRY=${APP_HTTP_TELEMETRY}（默认 0，正式固件不启）")
+message(STATUS "HTTP 遥测开关：APP_HTTP_TELEMETRY=${APP_HTTP_TELEMETRY}（默认 1，仅限局域网）")
 
 set(APP_SRCS
     "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c"

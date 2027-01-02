@@ -44,3 +44,8 @@ dependencies:
   # 该组件只声明 `idf >=5.3` 一项依赖，不引入任何传递依赖 ⇒ 重解析时
   # 不会牵动其余组件（装完须 diff dependencies.lock 验证这一点）。
   espressif/mqtt: "1.1.0"
+  # mDNS：ESP-IDF 5.0 起从主仓库拆出为独立组件（IDF v6.1 主仓库无 mdns），
+  # 经 Component Manager 拉取。精确锁定到本机已验证缓存版本 1.14.0
+  # （依赖仅 idf >=5.0，不引入传递依赖）；用于 HTTP 遥测 http://<host>.local/ 访问。
+  # 若重解析请 diff dependencies.lock：仅允许新增 mdns 条目，不得改动 lvgl/mqtt 等版本。
+  espressif/mdns: "1.14.0"

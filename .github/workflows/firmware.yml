@@ -53,7 +53,7 @@ jobs:
     env:
       # 发布固件开关唯一来源：构建参数 / 配置门禁 / BUILD_INFO / Release 正文共用，
       # 防止列表漂移（2027-01-02 审计）。
-      FIRMWARE_FLAGS: "APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW=1 APP_LORA_CORE=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0 APP_HTTP_TELEMETRY=0"
+      FIRMWARE_FLAGS: "APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW=1 APP_LORA_CORE=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0 APP_HTTP_TELEMETRY=1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -260,6 +260,7 @@ jobs:
             -DAPP_LORA_SHADOW=0 \
             -DAPP_MQTT_REPORT=0 \
             -DAPP_RUN_LVGL_BENCHMARK=0 \
+            -DAPP_HTTP_TELEMETRY=0 \
             build
           ls -la build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
           sha256sum build/esp32S3_TFT2.8_project.bin build/esp32S3_TFT2.8_project.elf
@@ -293,6 +294,7 @@ jobs:
             -DAPP_LORA_SHADOW=1 \
             -DAPP_MQTT_REPORT=0 \
             -DAPP_RUN_LVGL_BENCHMARK=0 \
+            -DAPP_HTTP_TELEMETRY=0 \
             build
           ls -la build_lora0/esp32S3_TFT2.8_project.bin build_lora0/esp32S3_TFT2.8_project.elf
           sha256sum build_lora0/esp32S3_TFT2.8_project.bin build_lora0/esp32S3_TFT2.8_project.elf
@@ -305,7 +307,7 @@ jobs:
             --expect-http-telemetry 0 \
             --map build_lora0/esp32S3_TFT2.8_project.map
 
-  # ── HTTP 只读遥测 ON 构建门禁（2027-01-02；默认 OFF，单独验证 ON 可编译链接）──
+  # ── HTTP 只读遥测 ON 构建门禁（2027-01-02；默认 ON，单独验证 ON 可编译链接）──
   http-telemetry-on:
     name: HTTP telemetry ON build (APP_HTTP_TELEMETRY=1)
     runs-on: ubuntu-latest

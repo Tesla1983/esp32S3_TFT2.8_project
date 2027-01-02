@@ -19,8 +19,10 @@
 
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "mdns.h"
 #include "soc/soc.h"
 #include "sensor_app.h"
 #include "wifi.h"
@@ -30,6 +32,45 @@ static const char *TAG = "HTTP_TLM";
 static httpd_handle_t s_httpd;
 static bool s_running;
 static portMUX_TYPE s_ctl_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* mDNS（espressif/mdns 1.14.0 锁定依赖）：主机名带 MAC 末两字节保证局域网内唯一，
+   避免多台同固件争夺同一 esp32s3.local；mDNS 失败仅告警，仍可用 IP 访问。 */
+static bool s_mdns_started;
+static char s_mdns_host[32];
+
+static void mdns_start_once(void) {
+    if (s_mdns_started) {
+        return;
+    }
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+        snprintf(s_mdns_host, sizeof(s_mdns_host), "esp32s3-env-%02x%02x",
+                 mac[4], mac[5]);
+    } else {
+        snprintf(s_mdns_host, sizeof(s_mdns_host), "esp32s3-env");
+    }
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS 初始化失败(%s)：仅可用 IP 访问", esp_err_to_name(err));
+        s_mdns_host[0] = '\0';
+        return;
+    }
+    err = mdns_hostname_set(s_mdns_host);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS 主机名设置失败(%s)：仅可用 IP 访问",
+                 esp_err_to_name(err));
+        mdns_free();
+        s_mdns_host[0] = '\0';
+        return;
+    }
+    (void)mdns_instance_name_set("ESP32-S3 Env Telemetry");
+    err = mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS _http 服务注册失败(%s)：主机名仍可用",
+                 esp_err_to_name(err));
+    }
+    s_mdns_started = true;
+}
 
 /* 内嵌静态页面：相对路径 fetch('/api/sensor')、2 s 轮询、textContent 更新
    （不使用 innerHTML / 外部 CDN，避免 XSS 与外网依赖）。 */
@@ -171,10 +212,16 @@ esp_err_t http_telemetry_start(void) {
         return err;
     }
     s_httpd = h;
+    mdns_start_once();
     char ip[16] = {0};
     (void)wifi_get_ip_str(ip, sizeof(ip));
-    ESP_LOGI(TAG, "HTTP 只读遥测就绪：http://%s/ （GET /api/sensor；core0/prio2；仅 LAN 只读）",
-             ip[0] ? ip : "<IP>");
+    if (s_mdns_started) {
+        ESP_LOGI(TAG, "HTTP 只读遥测就绪：http://%s.local/ 或 http://%s/（GET /api/sensor；core0/prio2；仅 LAN 只读）",
+                 s_mdns_host, ip[0] ? ip : "<IP>");
+    } else {
+        ESP_LOGI(TAG, "HTTP 只读遥测就绪：http://%s/（GET /api/sensor；mDNS 不可用；core0/prio2；仅 LAN 只读）",
+                 ip[0] ? ip : "<IP>");
+    }
     return ESP_OK;
 }
 
@@ -187,7 +234,14 @@ void http_telemetry_stop(void) {
     portEXIT_CRITICAL(&s_ctl_mux);
     if (was && h != NULL) {
         (void)httpd_stop(h);
+        if (s_mdns_started) {
+            mdns_free();
+            s_mdns_started = false;
+        }
         ESP_LOGI(TAG, "HTTP 遥测已停止（Wi-Fi 断开）");
+    } else if (s_mdns_started) {
+        mdns_free();
+        s_mdns_started = false;
     }
 }
 

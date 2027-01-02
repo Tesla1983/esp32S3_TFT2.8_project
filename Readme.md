@@ -14,10 +14,11 @@
   `-DAPP_LORA_SHADOW=0` 可完全关闭（OFF 回归验证无 Blood 符号）。
 
 **可选/诊断功能与证据体系**
-- HTTP 只读环境遥测（`-DAPP_HTTP_TELEMETRY=1`，**默认关闭**）：手机同 Wi-Fi 访问
-  `http://<设备IP>/` 或 `GET /api/sensor` 读取温湿度/气压 JSON；由 `sensor_app` 独立快照
+- HTTP 只读环境遥测（`APP_HTTP_TELEMETRY`，**默认开启：仅限局域网使用**）：手机同 Wi-Fi 访问
+  `http://esp32s3-env-<MAC末4位>.local/`（mDNS，`espressif/mdns` 1.14.0 精确锁定）或
+  `http://<设备IP>/`，也可 `GET /api/sensor` 读取温湿度/气压 JSON；由 `sensor_app` 独立快照
   供数、httpd 固定 core0/prio2、`Cache-Control: no-store`。🔴 明文 HTTP 无认证，仅限可信
-  局域网；本版不含 mDNS（避免 `espressif/mdns` 依赖），后续按需分阶段加入。
+  局域网；不可信网络请显式 `-DAPP_HTTP_TELEMETRY=0` 关闭（OFF 构建零 HTTP 遥测符号）。
 - ③ EC11 测试屏（`APP_EC11_TEST=1`）、④ LoRa 信息屏（`APP_LORA_TEST=1`）、SELFTEST 分歧桶注入；
 - 自动化：CI 发布开关单一来源、5 项离线 `--selftest` 提交钩子、配置门禁、Release 正文模板与
   `EVIDENCE_IDENTITY.json` 证据身份固化；整机长稳验收边界见 `docs/stability-acceptance.md`。
