@@ -103,7 +103,9 @@ class TelemetryViewModel(
             val myEpoch = ++epoch
             runningEndpoint = endpointEpoch
             runningBackoff = backoffResetEpoch
-            pollingJob = scope.launch { pollLoop(currentEndpoint, myEpoch) }
+            pollingJob = scope.launch { pollLoop(currentEndpoint, myEpoch) }.also { job ->
+                job.invokeOnCancellation { client.cancelActive() }
+            }
         }
     }
 
@@ -112,7 +114,6 @@ class TelemetryViewModel(
         while (currentCoroutineContext().isActive) {
             val outcome = try {
                 withContext(ioDispatcher) {
-                    coroutineContext[Job]?.invokeOnCancellation { client.cancelActive() }
                     client.fetch(endpoint)
                 }
             } catch (e: CancellationException) {
