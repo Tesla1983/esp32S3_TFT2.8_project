@@ -21,9 +21,12 @@ import kotlinx.coroutines.withContext
 class TelemetryViewModel(
     private val client: TelemetryClient = OkHttpTelemetryClient(),
     private val host: String = Endpoint.DEFAULT_HOST,
+    private val dailyStore: DailyStore? = null,
 ) : ViewModel() {
     private val _ui = MutableStateFlow(UiState(host = host))
     val ui: StateFlow<UiState> = _ui.asStateFlow()
+    private val _daily = MutableStateFlow(dailyStore?.snapshot().orEmpty())
+    val daily: StateFlow<List<DailyPoint>> = _daily.asStateFlow()
 
     private var pollingJob: Job? = null
 
@@ -52,6 +55,12 @@ class TelemetryViewModel(
             val detail = when (outcome) {
                 is FetchOutcome.NetworkFailure -> outcome.reason
                 is FetchOutcome.HttpResponse -> if (outcome.code != 200) "HTTP ${outcome.code}" else null
+            }
+            if (parsed is ParseResult.Valid && parsed.sample.thFresh && dailyStore != null) {
+                _daily.value = dailyStore.recordToday(
+                    parsed.sample.temperatureC!!,
+                    parsed.sample.humidityPct!!,
+                )
             }
             _ui.value = UiState(
                 status = status,

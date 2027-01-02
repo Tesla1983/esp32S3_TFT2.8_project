@@ -7,6 +7,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 
 class MainActivity : ComponentActivity() {
@@ -14,14 +15,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        viewModel = ViewModelProvider(this)[TelemetryViewModel::class.java]
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return TelemetryViewModel(
+                    host = Endpoint.DEFAULT_HOST,
+                    dailyStore = SharedPrefsDailyStore(applicationContext),
+                ) as T
+            }
+        }
+        viewModel = ViewModelProvider(this, factory)[TelemetryViewModel::class.java]
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) = viewModel.onStart()
             override fun onStop(owner: LifecycleOwner) = viewModel.onStop()
         })
         setContent {
             val state by viewModel.ui.collectAsState()
-            TelemetryScreen(state)
+            val daily by viewModel.daily.collectAsState()
+            TelemetryScreen(state, daily)
         }
     }
 }

@@ -35,7 +35,7 @@ private val DateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd
 private val TimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.CHINA)
 
 @Composable
-fun TelemetryScreen(state: UiState) {
+fun TelemetryScreen(state: UiState, dailyPoints: List<DailyPoint> = emptyList()) {
     val now by produceState(initialValue = LocalDateTime.now()) {
         while (true) {
             value = LocalDateTime.now()
@@ -97,8 +97,11 @@ fun TelemetryScreen(state: UiState) {
             fontFamily = FontFamily.Monospace,
             fontSize = 13.sp,
         )
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
         Text("地址: ${state.host}", color = Dim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        Spacer(Modifier.height(14.dp))
+        SevenDayChart(dailyPoints)
+        Spacer(Modifier.height(10.dp))
         Text("M0 · dev-debug · 固定主机", color = Dim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
     }
 }

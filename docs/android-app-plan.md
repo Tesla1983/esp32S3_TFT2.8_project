@@ -354,7 +354,13 @@ android/
   客户端以“`uptime_ms` 回退 / 连续相等 + 无有效样本 >10 s”共同判定断点；如未来固件新增
   `boot_id` 可选字段，优先用它判定重启（向后兼容）；
 - 环形缓冲默认 600 点（2 s 间隔 ≈ 20 分钟），满后覆盖最旧；**仅内存，重启 App 清空，不落盘**；
-- Canvas 折线：纵轴自适应范围（含阈值线）；温度/湿度/气压可切换或同屏。
+- Canvas 折线：纵轴自适应范围（含阈值线）；温度/湿度/气压可切换或同屏；
+- **M0 已落地扩展（用户确认，与 M2 600 点内存曲线独立）**：底部「七天温湿度双象限曲线」
+  （上象限温度 ℃、下象限湿度 %，网格刻度 + 7 天横轴 + 图例）。数据来自 `DailyAggregator` /
+  `SharedPrefsDailyStore`：仅 `ParseResult.Valid` 且温湿度新鲜的样本按设备本地日期累计日均值，
+  `SharedPreferences` 单键 JSON 落盘（损坏即清空重建），只保留最近 7 天，缺天输出 `null`
+  断点不连线；首次安装仅当天一个点，随天数累积成完整七天曲线。此存储不含原始采样、气压或凭据，
+  不改变 `/api/sensor` 协议与 M0 已冻结的解析/轮询/安全契约。
 
 ### 6.4 网络与安全
 
@@ -453,7 +459,7 @@ android/
 
 | 阶段 | 任务 | 验收标准 |
 |---|---|---|
-| **M0 骨架与安全基线（独立交付门槛）** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryParser` 独立模型层（`ParseResult` §3）+ §6.6 三路分流；`Endpoint` 校验 + NSC 静态白名单；**固定主机**（默认 `esp32s3-env-5bf8.local`，**无设置页改地址、无 actor/epoch/网络恢复事件**）、单协程串行轮询 + 基本重试（仅 `ON_STOP` 取消 `pollingJob`、`ON_START` 重启）；主页数值区与状态标签；CI push/PR 产出 `dev-debug`（`.dev` 包名，无需 release Secret）并跑 JVM 单测/lint | **真机同 Wi-Fi 侧载 dev 包打开 1–2 s 内显示温湿度/气压；`null` 显示 `--`；非白名单/带路径/畸形端口/公网地址被拒绝；`重试中` 与 `协议异常` 可区分；ESP32 断电显示断开/陈旧、恢复后自动回到正常；dev 包 `com.tesla.envtelemetry.dev` 可与正式包（若已安装）共存**；**未通过真机验收不得进入 M1** |
+| **M0 骨架与安全基线（独立交付门槛）** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryParser` 独立模型层（`ParseResult` §3）+ §6.6 三路分流；`Endpoint` 校验 + NSC 静态白名单；**固定主机**（默认 `esp32s3-env-5bf8.local`，**无设置页改地址、无 actor/epoch/网络恢复事件**）、单协程串行轮询 + 基本重试（仅 `ON_STOP` 取消 `pollingJob`、`ON_START` 重启）；居中主页数值区 + 日期 `YYYY-MM-DD 星期X` 与 `HH:MM:SS` 实时时钟 + 状态标签；**用户确认的 M0 扩展**：七天本地日汇总（`SharedPrefsDailyStore` 按天聚合温湿度、仅新鲜样本、保留 7 天、缺天断点）+ 底部双象限七天温湿度曲线（`SevenDayChart` Canvas 自绘）；CI push/PR 产出 `dev-debug`（`.dev` 包名，无需 release Secret）并跑 JVM 单测/lint | **真机同 Wi-Fi 侧载 dev 包打开 1–2 s 内显示温湿度/气压；`null` 显示 `--`；非白名单/带路径/畸形端口/公网地址被拒绝；`重试中` 与 `协议异常` 可区分；ESP32 断电显示断开/陈旧、恢复后自动回到正常；日期/时钟每秒刷新且信息居中；七天曲线按真实日均值累积、缺天断线不连线；dev 包 `com.tesla.envtelemetry.dev` 可与正式包（若已安装）共存**；**未通过真机验收不得进入 M1** |
 | **M1 稳定态与轮询** | 将 M0 的起停收敛为 desired-state reconcile actor（**两阶段初始化、单 actor 独占 `pollingJob`/期望状态/epoch、保序事件通道 + 幂等 reconcile**）；串行轮询 + 指数退避（2→4→8→30 s）；`STOPPED` 原子取消 OkHttp Call；`STARTED`/前台 `onAvailable`/地址修改发事件唤醒 actor；设置页改地址存 `SharedPreferences`（dev/正式不共享） | 并发 Stop/Restart/网络恢复不丢 Stop 语义、无重叠请求、旧 epoch 不回写；单测覆盖首次 STARTED 前不启动、两阶段初始化、actor reconcile/取消/STOPPED 竞态；退后台停止、回前台立即一轮恢复 |
 | **M2 曲线** | `HistoryBuffer` 600 点（按 `uptime_ms`、回退/连续相等断点、无有效样本 >10 s 断点、字段独立有效位；`InvalidProtocol` 不入曲线）+ `HistoryChart` Canvas + 阈值虚线 + 曲线切换 | 曲线随轮询滚动刷新；设备重启/断线恢复后出现断点不连线；单次 `uptime_ms` 相等不误断；无效字段正确断开；满 600 点覆盖最旧 |
 | **M3 提醒** | 高/低温独立状态机（边界 `>`/`<`、解除 `<= high-0.5`/`>= low+0.5`）、回差 0.5℃、独立冷却 5 分钟（`elapsedRealtime`）、阈值范围/交叉校验（`high-low ≥1.0℃`）、无效/陈旧/`InvalidProtocol` 不改状态、改阈值重估与通知规则（NORMAL→ACTIVE 受冷却约束）、`AlertNotifier` + 横幅 + JVM 单元测试 | 阈值设到当前温度以下可触发通知与横幅；边界值（等于阈值不激活、等于回差线解除）、回差/冷却/无效样本/陈旧样本/阈值冲突均单测覆盖；冲突保存被拒且保留旧配置；改阈值进入 ACTIVE 遵守冷却；拒绝通知权限仍显示横幅 |
@@ -536,5 +542,5 @@ android/
 
 - 不改 ESP32 固件与 `/api/sensor` 协议（mDNS TXT `host=` 为未来可选固件增强，不在 v1 范围）；
 - 不做登录、加密、证书、VPN、外网穿透；
-- 不做多设备管理、历史数据持久化、云同步、iOS 客户端；
+- 不做多设备管理、全量原始采样持久化、云同步、iOS 客户端（仅保留已确认的七天温湿度日均值汇总，见 §6.3）；
 - 不做应用商店发布（仅固定 keystore 签名后 GitHub Release 侧载）。
