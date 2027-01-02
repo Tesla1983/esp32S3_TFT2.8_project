@@ -32,7 +32,11 @@
 static const char *TAG = "EC11";
 
 #define PROBE_TASK_STACK      4096
-#define PROBE_TASK_PRIO       3
+/* 固定 core1（APP_CPU_NUM，与 sensor/LoRa/Blood 实时链同核）；优先级 2 低于
+   sensor_display_task(3)，与 Blood Executor(2) 同级。2027-01-02 实测任务栈高水位
+   3304 B 剩余（峰值约 792 B / 4096 B），静态栈余量充足且免除堆分配与核迁移。 */
+#define PROBE_TASK_PRIO       2
+#define PROBE_TASK_CORE       APP_CPU_NUM
 #define PROBE_POLL_MS         10
 #define PROBE_DEBOUNCE_MS     30
 #define PROBE_LONG_MS         1000
@@ -59,6 +63,10 @@ static ec11_route_t s_route = EC11_ROUTE_LEGACY;
 static uint32_t s_take_calls;      /* 诊断：take_steps 调用次数 */
 static uint32_t s_steps_consumed;  /* 诊断：累计消费步数 */
 static bool s_sw_press_latch;      /* SW 按下粘性锁存（补一帧 PRESSED） */
+
+/* ── 采集任务静态 TCB / 栈（启动时分配一次，不使用动态堆）── */
+static StaticTask_t s_probe_tcb;
+static StackType_t s_probe_stack[PROBE_TASK_STACK];
 
 /* ── 采集任务私有状态（仅 probe_task 读写）── */
 static ec11_handle_t s_enc;
@@ -394,9 +402,10 @@ void ec11_probe_start(void) {
     s_sw_prev_level = gpio_get_level((gpio_num_t)EC11_PIN_SW);
     s_rot_guard_until_us = 0;
 
-    if (xTaskCreate(probe_task, "ec11_probe", PROBE_TASK_STACK, NULL,
-                    PROBE_TASK_PRIO, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "ec11_probe 任务创建失败：回收 EC11 实例");
+    if (xTaskCreateStaticPinnedToCore(probe_task, "ec11_probe", PROBE_TASK_STACK,
+                                      NULL, PROBE_TASK_PRIO, s_probe_stack,
+                                      &s_probe_tcb, PROBE_TASK_CORE) == NULL) {
+        ESP_LOGE(TAG, "ec11_probe 静态任务创建失败：回收 EC11 实例");
         ec11_destroy(s_enc);
         s_enc = NULL;
         s_snap.driver_ready = false;
@@ -406,6 +415,8 @@ void ec11_probe_start(void) {
 
     ESP_LOGI(TAG,
              "EC11 常驻输入服务就绪：A=GPIO5(S1) B=GPIO15(S2) SW=GPIO6(KEY)，"
-             "采样 %d ms / 消抖 %d ms / 长按 %d ms / 路由 LEGACY",
-             PROBE_POLL_MS, PROBE_DEBOUNCE_MS, PROBE_LONG_MS);
+             "采样 %d ms / 消抖 %d ms / 长按 %d ms / 路由 LEGACY / 静态栈 %u B / core%d prio%d",
+             PROBE_POLL_MS, PROBE_DEBOUNCE_MS, PROBE_LONG_MS,
+             (unsigned)(PROBE_TASK_STACK * sizeof(StackType_t)),
+             (int)PROBE_TASK_CORE, (int)PROBE_TASK_PRIO);
 }

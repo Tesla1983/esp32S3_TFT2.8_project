@@ -18,11 +18,25 @@
 
 系统具备三级故障防护；下列 **8 小时过夜长跑**成绩对应 **2026-09-20 时点固件**，不可直接算到当前固件：
 
-> **当前固件基线（2026-12-30）**：`master` 提交 `d3d6644`，正式固件 ELF
-> `b1d8bcfd…` / BIN `250714f9…`（演练开关全 0）。Wi-Fi 核心架构已冻结
-> （见 `docs/firmware-architecture.md` v1.25）；整机稳定性验收进展、已完成项与待办项见
-> **`docs/stability-acceptance.md`**（其中 §3.3 记录 2026-12-31 的 16.33 h 挂接采集旁证，
-> 详 `docs/soak-attach-16h-20261231.md`）。旧版鲁棒性评估已标为历史基线（`docs/robustness-assessment.md`）。
+> **当前固件基线与证据范围**：以 **`docs/stability-acceptance.md` 顶部状态矩阵**为唯一事实源
+> （旧 `d3d6644` / ELF `b1d8bcfd…` 及 16.33 h 挂接采集属历史基线，不继承到当前固件）。
+> Wi-Fi 核心架构已冻结（见 `docs/firmware-architecture.md` v1.25）；旧版鲁棒性评估已标为历史基线
+> （`docs/robustness-assessment.md`）。
+
+### 🪝 提交前自检钩子（每次 commit 自动跑 `--selftest`）
+
+新 clone 或新开发环境需执行一次启用（本机仓库配置 `core.hooksPath` 不随 commit 传播）：
+
+```bash
+python tools/install_hooks.py          # 设置 core.hooksPath=tools/git-hooks
+python tools/install_hooks.py --check  # 应输出 GIT_HOOKS: OK
+git config --get core.hooksPath        # 应输出：tools/git-hooks
+```
+
+启用后每次 `git commit` 自动运行与 CI `tool-selftest` 同套的 4 项离线自检
+（`soak_check.py` / `soak_24h.py` / `check_build_config.py` / `render_release_body.py`
+的 `--selftest`，约 3.5 s），任一失败即阻止提交；不碰串口/硬件/网络。
+构建配置期若检测到未启用，CMake 也会打印提醒。
 
 ### 📦 固件自动构建与发布（GitHub Actions / Releases）
 
@@ -32,7 +46,8 @@
   `identity.txt`、`SHA256SUMS.txt`）作为 Actions Artifact 上传。
 - 推送 `v*` / `fw-*` 标签（或在 Actions 页面 `workflow_dispatch` 填写 `release_tag`）会创建
   GitHub Release，可直接下载固件整包（烧录 `write_flash 0x0 <merged.bin>`）与源码包；
-  同一工作流还会跑 `soak_check.py --selftest` 与 `soak_24h.py --selftest` 离线自检。
+  同一工作流还会跑 4 项离线自检（`soak_check.py` / `soak_24h.py` /
+  `check_build_config.py` / `render_release_body.py --selftest`）。
 - CI 产物使用占位凭据（不含真实 WiFi/MQTT 凭据），仅用于公开可复现构建；CI 绿灯不代表整机稳定性验收通过。
 
 | 层级         | 机制                                          | 作用                      |

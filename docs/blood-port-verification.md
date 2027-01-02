@@ -1,13 +1,27 @@
 # Blood → ESP32-S3 移植验证总览（一页版，2026-12-31）
 
+> ⚠️ **历史基线声明：下文 M0–M7 逐项结果属于 2026-12-31 当时的测试固件，
+> 不自动继承到当前 `master`。** 当前事实与证据有效范围以本横幅为准：
+>
+> - 当前提交：本轮审计响应提交（由 `493cdce` 推进，精确 SHA 见 `git log -1`）
+> - 实测 ELF：`9fb6dcb653500e8f057107016340aa6aae8c22b9eacee429f65942848b90b88a`
+> - 实测 BIN：`e498baddabd3f6191f8faec295ab9cca9d75ffcbe289501aa62cd7b5f631e18e`
+> - `libblood.a`：`e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a`
+> - 证据有效范围：✅ Blood 工具链 + M0–M7 / Map / 影子旁路单项板测；✅ EC11 纯 C 重写与按钮/旋钮真人实测；
+>   ❌ 24–72 h 整机长稳、AP 断电/NTP 恢复、弱信号（**当前固件未做**，见 `docs/stability-acceptance.md`）
+> - 现状更新：`std.Map` Xtensa 缺陷已通过 3 原语 IR 标量改写修复（`321dd24`，见
+>   `docs/blood-map-defect-rca.md` §7）；LoRa Blood 影子旁路已正式接入默认 ON（`8d2ac60`，
+>   见 `docs/blood-shadow-bypass.md`）。下表 Map 行与 §5 第 8 条为历史记录，不作现状判据。
+
 > 结论：**Blood 0.0.28 的代码可以在 ESP32-S3（ESP-IDF v6.1）上编译、链接并实板运行**——
 > 纯函数（M0）、`std` 堆分配 + FreeRTOS（M1）、受限并发（全局锁）、`std.tasks`、FFI 回调、
 > 受控 trap 捕获/返回（C 侧 `setjmp/longjmp`，**非通用 panic unwind**）全部实板差分通过。
 > 路径是「Blood 出 wasm32 LLVM IR → 离线改写 → esp-clang 编 Xtensa 对象 → IDF 链接」；
 > **Blood 官方无 Xtensa 目标**，全程未改 Blood 编译器、未改 IDF、未改主线固件源码
 > （`d3d6644` / ELF `b1d8bcfda...` 保持原样）。桥接工具链已入库：
-> **2027-01-01 注**：以上「保持原样」指本篇编写时（2026-12-31）的正式基线；正式固件此后
-> 已推进至 M8-1.4 系列（见 `docs/diag-rt-m811-forensics.md`），**Blood 仍未接入正式固件**。
+> **2027-01-02 注**：以上「保持原样」指本篇编写时（2026-12-31）的正式基线；此后正式固件
+> 已推进至 M8-1.4 系列并**正式接入 Blood 影子旁路（默认 ON）与 `std.Map` 修复**，
+> 见顶部横幅与 `docs/blood-shadow-bypass.md`、`docs/blood-map-defect-rca.md`。
 > `tools/blood/`（构建）+ `components/blood_bridge/`（运行时垫片/Executor）+ `tests/blood/`
 > （探针包与最小测试工程），详见第 2.1 节；M4/M5 见 `docs/blood-m4-m5-esp32s3.md`。
 
@@ -24,7 +38,7 @@
 | M5 | 单一 Blood Executor（FreeRTOS 单任务 + 8 深请求队列 + 静态槽位，`blood_bridge_call` 捕获 trap）：3 业务任务 1200 次提交 CRC/hex 差分、trap job（kind=9）恢复、统计与栈高水位 | **M5 12 / 12 PASS**，1200/1200 `fail=0 traps=0 heap_delta=0`，栈高水位 8508/12288 B | 同上 |
 | M6 | trap 恢复专项（M6.1 收口）：多层调用（深 1..6，每层 Vec+str 经 Sink 落地 C 缓冲阻止 DCE，逐层内容校验证明资源存活）、回调路径 trap、200 轮耐久、锁责任；泄漏判据为分配器计数+堆差值**硬断言** | **M6 PASS**：`deep(6) allocs=21 frees=21 leaked_blocks=0 heap_loss=0 sink_ok=1`（drop 全部入账，计数证明零泄漏）；via_cb kind=9；lock duty 200 项 `fail=0 traps_delta=26` 无死锁 | `a8f9cf7f35...` |
 | M7 | `lora_proto` 全量 Blood 化（crc16/build/parse/seq_newer/to_hex/from_hex）随机帧+损坏帧+回绕差分；**同 `-O2` 公平性能对比** | **M7 PASS**（1500 帧 build/parse 逐位一致、损坏帧一致拒绝、回绕表一致）；性能：C 2/4/5 µs vs Blood 15/19/20 µs（crc/build/parse，**Blood 慢 4–7.5×**） | 同上 |
-| Map | `std.Map<u64,u64>` 插入/查找/删除/len/contains | **桥接缺陷，不可用**：VM 引擎全过，实板 insert 后 len 正确但 lookup/find 失效，n≥5 trap kind=5，n≥500 连 trap 桥都无法恢复（-O2/-O1 均复现）；禁用并待上游复核 | 同上 |
+| Map（2026-12-31 历史结论） | `std.Map<u64,u64>` 插入/查找/删除/len/contains | **当时桥接缺陷、不可用**：VM 引擎全过，实板 insert 后 len 正确但 lookup/find 失效，n≥5 trap kind=5，n≥500 连 trap 桥都无法恢复；**已由 `321dd24` 修复**（3 个 `ctrl_*16` 原语标量 IR 改写 + fail-closed 门禁，板测 113/0、22/22，见 `docs/blood-map-defect-rca.md` §7） | 同上（历史）；修复后固件见顶部横幅 |
 | std.sys | `SleepSys`（usleep）与 `Clock.Live`（经 WASI clock shim） | 可用：usleep 60ms→tick+7；clock 单调 Δ≈99.88ms/100ms（ns）；Process/Fs/Env 不适用裸机 | 同上 |
 
 ## 2. 工具链链路
@@ -170,9 +184,11 @@ BLOOD_M2_RESULT: PASS (pass=1838 fail=0 conc_locked=PASS)
    验证通过。
 7. **性能口径**：M0 报告中 C 参照为 IDF 默认 Debug（`-Og`），Blood 对象为 `-O2`，**不可**据此
    说 Blood 更快；同优化等级（均 `-O2`）对比未做。
-8. **正式固件尚未接入 Blood**：主线仍是 C 实现（本篇编写时基线 `d3d6644` / ELF `b1d8bcfda...`；
-   2027-01-01 当前基线已到 M8-1.4 系列，见 `docs/diag-rt-m811-forensics.md`）；16.33 h 采集
-   记录对应的是该 C 固件，不能作为未来 Blood 集成固件的稳定性证据。
+8. **【历史】正式固件当时尚未接入 Blood**：本篇编写时基线 `d3d6644` / ELF `b1d8bcfda...`，
+   16.33 h 采集记录对应的是该 C 固件，**不能作为当前固件的稳定性证据**。
+   **2027-01-02 更新**：正式固件已默认接入 LoRa Blood 影子旁路（`8d2ac60`，`APP_LORA_SHADOW=1`）
+   与 `std.Map` 标量改写（`321dd24`）；当前实测 ELF 与证据边界见顶部横幅及
+   `docs/stability-acceptance.md`。CI 绿灯 ≠ 24 h 整机长稳通过。
 
 ## 6. 相关记录
 

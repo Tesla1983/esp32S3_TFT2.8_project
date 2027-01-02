@@ -24,3 +24,20 @@ set(APP_LORA_SHADOW_CONS_CORE "1" CACHE STRING "影子消费者任务核心（�
 set(APP_LORA_SHADOW_CONS_PRIO "1" CACHE STRING "影子消费者任务优先级（正式配置=1）")
 
 project(esp32S3_TFT2.8_project)
+
+# 2027-01-02：本地提交钩子提醒（不自动改 git 配置，仅构建期提示）。
+# 每次 commit 自动跑 4 项离线 --selftest（与 CI tool-selftest 同套）：
+#   python tools/install_hooks.py && python tools/install_hooks.py --check
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" config --local --get core.hooksPath
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _repo_hooks_path
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _hooks_rc)
+    if(NOT _hooks_rc EQUAL 0 OR NOT _repo_hooks_path STREQUAL "tools/git-hooks")
+        message(STATUS "[hooks] 未启用提交前 selftest 钩子；建议执行：python tools/install_hooks.py && python tools/install_hooks.py --check")
+    endif()
+endif()
