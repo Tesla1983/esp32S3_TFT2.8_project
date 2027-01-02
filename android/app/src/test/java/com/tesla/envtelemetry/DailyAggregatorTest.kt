@@ -27,8 +27,9 @@ class DailyAggregatorTest {
         agg.record(today.minusDays(2), 17.5, 45.0)
         val snap = agg.snapshot(today)
         assertEquals(7, snap.size)
-        assertNull(snap[4].avgTemperatureC)
-        assertEquals(17.5, snap[4 + 1].avgTemperatureC!!, 0.0001)
+        assertNull(snap[3].avgTemperatureC)
+        assertEquals(17.5, snap[4].avgTemperatureC!!, 0.0001)
+        assertNull(snap[5].avgTemperatureC)
         assertNull(snap[6].avgTemperatureC)
     }
 
