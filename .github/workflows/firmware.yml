@@ -130,8 +130,9 @@ jobs:
           # 构建开关与仓库当前交付固件配置一致（唯一来源 = 本 job 的 env.FIRMWARE_FLAGS）：
           #   ③ EC11 测试屏 + ④ LoRa 信息屏开启；AUTOSHOW/MQTT/基准默认关闭；
           #   Blood 影子旁路 ON 候选（APP_LORA_SHADOW=1 / APP_LORA_CORE=1）
+          read -r -a FLAGS <<< "$FIRMWARE_FLAGS"
           IDF_ARGS=()
-          for kv in $FIRMWARE_FLAGS; do
+          for kv in "${FLAGS[@]}"; do
             IDF_ARGS+=("-D$kv")
           done
           idf.py "${IDF_ARGS[@]}" build
@@ -141,8 +142,9 @@ jobs:
         run: |
           set -euo pipefail
           # 2027-01-02 审计响应：显式校验 CACHE 实际生效值，防止沿用旧缓存发布错误配置
+          read -r -a FLAGS <<< "$FIRMWARE_FLAGS"
           EXPECT_ARGS=()
-          for kv in $FIRMWARE_FLAGS; do
+          for kv in "${FLAGS[@]}"; do
             EXPECT_ARGS+=(--expect "$kv")
           done
           python3 tools/check_build_config.py --cache build/CMakeCache.txt "${EXPECT_ARGS[@]}"
@@ -178,6 +180,18 @@ jobs:
           EOF
           (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt > SHA256SUMS.txt)
           ls -la dist
+
+      - name: Verify release body flags (dry-run, no publish)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Release 发布步骤仅在 tag / 手动发布时执行；此处对 Release 正文使用的
+          # 同一变量做无发布校验，确保正文开关与 BUILD_INFO.txt 一致（2027-01-02 审计）。
+          render_flags='${{ env.FIRMWARE_FLAGS }}'
+          build_flags="$(sed -n 's/^flags=//p' dist/BUILD_INFO.txt)"
+          test "$render_flags" = "$build_flags"
+          grep -Eq '构建开关：.*FIRMWARE_FLAGS' .github/workflows/firmware.yml
+          echo "RELEASE_BODY_FLAGS_OK: $render_flags"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
