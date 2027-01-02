@@ -16,10 +16,10 @@ import android.os.Build
  *
  * 集成说明（详见 android/docs-integration/M3_INTEGRATION.md）：
  * - `MainActivity.onCreate` 调用 [ensureChannel]（幂等，重复创建无副作用）；
- * - Android 13+ 需在 Manifest 声明 `POST_NOTIFICATIONS`，首次进入主页时经
- *   `ActivityResultContracts.RequestPermission` 请求；本类**不主动弹窗**，
- *   调用方用 [canNotify]（等价 `NotificationManager.areNotificationsEnabled()` 语义）决定
- *   是否调用 [notifyHigh]/[notifyLow]；拒绝权限时仅消费横幅动作（仅应用内横幅）；
+ * - Manifest 已声明 `POST_NOTIFICATIONS`（commit 3ca476a）；Android 13+ 首次进入主页时经
+ *   `ActivityResultContracts.RequestPermission` 请求运行时授权；本类**不主动弹窗**，
+ *   调用方用 [canNotify]（三条件：运行时权限 / 应用总开关 / 渠道开关）决定是否调用
+ *   [notifyHigh]/[notifyLow]；任一条件不满足时仅消费横幅动作（仅应用内横幅）；
  * - 横幅展示由 TelemetryScreen 根据 ThresholdEngine 的 `isBannerActive` 状态渲染。
  */
 class AlertNotifier(private val context: Context) {
@@ -39,11 +39,28 @@ class AlertNotifier(private val context: Context) {
         manager.createNotificationChannel(channel)
     }
 
-    /** 是否允许发系统通知（Android 13+ 未授权 `POST_NOTIFICATIONS` 时为 false，仅横幅）。 */
+    /**
+     * 是否允许发系统通知（三条件全部满足才返回 true，任一不满足返回 false，界面据此只显横幅）：
+     * ① Android 13+（API 33+）运行时权限 `POST_NOTIFICATIONS` 已授权
+     *    （Manifest 声明已完成，commit 3ca476a；运行时请求由集成层负责）；
+     * ② `NotificationManager.areNotificationsEnabled()` 为 true（应用级通知总开关，所有版本都查）；
+     * ③ 渠道 `temp_alert` 存在且 `importance != IMPORTANCE_NONE`（用户未关闭该渠道）。
+     */
     fun canNotify(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+        val manager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // ② 应用总开关（所有版本）
+        if (!manager.areNotificationsEnabled()) return false
+        // ① Android 13+ 运行时权限
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        // ③ 渠道存在且未被用户关闭（importance == NONE 表示渠道被禁用）
+        val channel = manager.getNotificationChannel(CHANNEL_ID) ?: return false
+        return channel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
     /** 高温越界通知：内容含当前温度与高温阈值。 */
