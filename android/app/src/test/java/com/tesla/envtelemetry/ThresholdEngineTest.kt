@@ -202,7 +202,7 @@ class ThresholdEngineTest {
         val e = engine()
         assertNull(e.validate(30.0, 5.0))
         assertNull(e.validate(6.0, 5.0)) // 差值恰为 1.0 合法
-        assertNull(e.validate(-40.0, -40.0 + 1.0))
+        assertNull(e.validate(-39.0, -40.0)) // 下界 -40：high=-39 ≥ low=-40，差 1.0 合法
         assertNull(e.validate(85.0, 84.0))
     }
 

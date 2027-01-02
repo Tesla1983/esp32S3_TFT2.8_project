@@ -223,7 +223,10 @@ class HistoryBufferTest {
         val segs = b.snapshot(ChartMetric.TEMPERATURE)
         assertEquals(1, segs.size)
         assertEquals(3, segs[0].points.size)
-        assertEquals(2000L, segs[0].points[0].relMs) // uptime 0/1000 已被覆盖
+        // relMs 以段首点为基线：覆盖后首点 uptime=2000 ⇒ relMs=0
+        assertEquals(0L, segs[0].points[0].relMs)
+        assertEquals(1000L, segs[0].points[1].relMs)
+        assertEquals(2000L, segs[0].points[2].relMs)
     }
 
     // ---- snapshotAll / clear / from ----
