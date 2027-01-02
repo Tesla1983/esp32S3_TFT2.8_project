@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -39,7 +40,7 @@ class TelemetryViewModel(
     private suspend fun pollLoop() {
         val endpoint = Endpoint.parse(host) ?: error("invalid fixed host: $host")
         var intervalMs = BackoffPolicy.SUCCESS_INTERVAL_MS
-        while (isActive) {
+        while (currentCoroutineContext().isActive) {
             val outcome = withContext(Dispatchers.IO) { client.fetch(endpoint) }
             val (status, parsed) = StatusClassifier.classify(outcome)
             val current = _ui.value
