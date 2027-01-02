@@ -47,8 +47,11 @@ static const char *TAG = "EC11";
 /* 按下/松开 SW 瞬间机械耦合会在 A/B 相上产生虚假脉冲：SW 原始电平变化后
    开 150 ms 窗口，窗口内旋转增量一律吞掉并同步基准计数。 */
 #define PROBE_ROT_GUARD_US    (150 * 1000)
-/* 单拍允许累加的最大 |delta|（四倍频步）：PCNT 越限清零造成的巨大假 delta 丢弃。 */
-#define PROBE_MAX_STEP_DELTA  8
+/* 单拍允许累加的最大 |delta|（四倍频步）：PCNT 越限清零造成的巨大假 delta 丢弃。
+   2027-01-02 真人快旋实测（.workbuddy/log_ec11_fastspin.txt）：679 拍中 95% 为 1~2 步，
+   极快旋转峰值 |delta|=17，阈值 8 误丢 6 拍 / 69 步（占总步数 6.38%）。放宽到 32
+   （≈1.9× 实测峰值，仍远低于 PCNT ±1000 越限毛刺）以覆盖真人快旋；大步丢弃统计保留。 */
+#define PROBE_MAX_STEP_DELTA  32
 
 #define EC11_PIN_A   GPIO_NUM_5   /* S1 */
 #define EC11_PIN_B   GPIO_NUM_15  /* S2 */
@@ -207,7 +210,7 @@ static void probe_tick(int64_t now) {
 
     portENTER_CRITICAL(&s_mux);
     /* 常驻输入服务：10 ms 采样 vs LVGL ~33 ms 读取 ⇒ 累加而非覆盖；
-       |delta|>8 视为 PCNT 越限清零/毛刺丢弃；夹到 INT16 范围防溢出 UB。 */
+       |delta|>PROBE_MAX_STEP_DELTA 视为 PCNT 越限清零/毛刺丢弃；夹到 INT16 范围防溢出 UB。 */
     if (delta != 0 &&
         delta >= -PROBE_MAX_STEP_DELTA && delta <= PROBE_MAX_STEP_DELTA) {
         const int32_t next = s_step_accum + (int32_t)delta;
@@ -219,7 +222,7 @@ static void probe_tick(int64_t now) {
             s_step_accum = next;
         }
     } else if (delta != 0) {
-        /* |delta|>8：保留阈值不动，但记录丢弃统计，供快旋实测判断是否误伤有效计数。 */
+        /* |delta|>PROBE_MAX_STEP_DELTA：记录丢弃统计，用于识别 PCNT 越限/毛刺。 */
         const uint32_t abs_d = (delta < 0) ? (uint32_t)(-delta) : (uint32_t)delta;
         s_step_drop_large++;
         if (abs_d > s_step_drop_large_max) {

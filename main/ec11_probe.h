@@ -74,8 +74,8 @@ typedef struct {
 
 /** EC11 事件队列与大步丢弃可观测统计（2027-01-02 审计；只读快照）。
  *  event_drop_count>0 表示「事件已产生但消费端未及时取走」，可与
- *  「按键未触发」区分；step_drop_large_* 用于实测快旋时 PROBE_MAX_STEP_DELTA
- *  是否误丢有效旋转（阈值暂保持 8 不变）。 */
+ *  「按键未触发」区分；step_drop_large_* 统计 |delta|>PROBE_MAX_STEP_DELTA(32)
+ *  的毛刺/越限丢弃（2027-01-02 真人快旋实测后由 8 放宽至 32）。 */
 typedef struct {
     uint32_t publish_count;          /**< 成功入队的 SW 语义事件数 */
     uint32_t drop_count;             /**< 队列满被丢弃的事件数 */
