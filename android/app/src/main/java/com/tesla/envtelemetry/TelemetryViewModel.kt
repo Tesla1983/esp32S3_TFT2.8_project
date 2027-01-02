@@ -3,48 +3,114 @@ package com.tesla.envtelemetry
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * M0 固定主机轮询：单协程串行 + 基本退避；仅生命周期 ON_STOP/ON_START 起停。
- * 不引入 desired-state actor、epoch、网络恢复事件或设置页（M1 交付）。
+ * M1 desired-state reconcile：单 actor 独占 pollingJob / 期望状态 / epoch。
+ * 事件保序入队，Stop 最高优先；CONFLATED 不用于命令传递，避免覆盖 Stop。
  */
 class TelemetryViewModel(
     private val client: TelemetryClient = OkHttpTelemetryClient(),
-    private val host: String = Endpoint.DEFAULT_HOST,
+    host: String = Endpoint.DEFAULT_HOST,
     private val dailyStore: DailyStore? = null,
+    scope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
+    private val scope: CoroutineScope = scope ?: viewModelScope
     private val _ui = MutableStateFlow(UiState(host = host))
     val ui: StateFlow<UiState> = _ui.asStateFlow()
     private val _daily = MutableStateFlow(dailyStore?.snapshot().orEmpty())
     val daily: StateFlow<List<DailyPoint>> = _daily.asStateFlow()
 
+    private sealed interface ReconcileEvent {
+        data class LifecycleChanged(val wanted: Boolean) : ReconcileEvent
+        data class EndpointChanged(val endpoint: Endpoint) : ReconcileEvent
+        data object BackoffReset : ReconcileEvent
+    }
+
+    private val events = Channel<ReconcileEvent>(Channel.UNLIMITED)
+    private var lifecycleWanted = false
+    private var endpointEpoch = 0L
+    private var backoffResetEpoch = 0L
     private var pollingJob: Job? = null
+    private var runningEndpoint = -1L
+    private var runningBackoff = -1L
+    private var epoch = 0L
+    private var currentEndpoint: Endpoint = Endpoint.parse(host) ?: error("invalid host: $host")
 
-    fun onStart() {
-        if (pollingJob?.isActive == true) return
-        pollingJob = viewModelScope.launch { pollLoop() }
+    private val actorJob: Job = scope.launch {
+        for (event in events) {
+            apply(event)
+            reconcile()
+        }
     }
 
-    fun onStop() {
-        pollingJob?.cancel()
-        pollingJob = null
+    fun onStart() = events.trySend(ReconcileEvent.LifecycleChanged(true))
+    fun onStop() = events.trySend(ReconcileEvent.LifecycleChanged(false))
+    fun onNetworkAvailable() = events.trySend(ReconcileEvent.BackoffReset)
+
+    fun setHost(rawHost: String): Boolean {
+        val endpoint = Endpoint.parse(rawHost) ?: return false
+        events.trySend(ReconcileEvent.EndpointChanged(endpoint))
+        return true
     }
 
-    private suspend fun pollLoop() {
-        val endpoint = Endpoint.parse(host) ?: error("invalid fixed host: $host")
+    private fun apply(event: ReconcileEvent) {
+        when (event) {
+            is ReconcileEvent.LifecycleChanged -> lifecycleWanted = event.wanted
+            is ReconcileEvent.EndpointChanged -> {
+                currentEndpoint = event.endpoint
+                endpointEpoch++
+                _ui.value = _ui.value.copy(host = event.endpoint.host)
+            }
+            ReconcileEvent.BackoffReset -> backoffResetEpoch++
+        }
+    }
+
+    private suspend fun reconcile() {
+        if (!lifecycleWanted) {
+            pollingJob?.cancelAndJoin()
+            pollingJob = null
+            epoch++
+            return
+        }
+        val needRestart = pollingJob == null ||
+            runningEndpoint != endpointEpoch || runningBackoff != backoffResetEpoch
+        if (needRestart) {
+            pollingJob?.cancelAndJoin()
+            val myEpoch = ++epoch
+            runningEndpoint = endpointEpoch
+            runningBackoff = backoffResetEpoch
+            pollingJob = scope.launch { pollLoop(currentEndpoint, myEpoch) }
+        }
+    }
+
+    private suspend fun pollLoop(endpoint: Endpoint, myEpoch: Long) {
         var intervalMs = BackoffPolicy.SUCCESS_INTERVAL_MS
         while (currentCoroutineContext().isActive) {
-            val outcome = withContext(Dispatchers.IO) { client.fetch(endpoint) }
+            val outcome = try {
+                withContext(ioDispatcher) {
+                    coroutineContext.job.invokeOnCancellation { client.cancelActive() }
+                    client.fetch(endpoint)
+                }
+            } catch (e: CancellationException) {
+                client.cancelActive()
+                throw e
+            }
+            if (myEpoch != epoch || !lifecycleWanted) return
             val (status, parsed) = StatusClassifier.classify(outcome)
             val current = _ui.value
             val sample = when (parsed) {
@@ -65,7 +131,7 @@ class TelemetryViewModel(
             _ui.value = UiState(
                 status = status,
                 sample = sample,
-                host = host,
+                host = endpoint.host,
                 lastSuccessAtMs = if (status == ConnectionStatus.CONNECTED) {
                     SystemClock.elapsedRealtime()
                 } else {
@@ -84,6 +150,8 @@ class TelemetryViewModel(
 
     override fun onCleared() {
         onStop()
+        events.close()
+        actorJob.cancel()
         super.onCleared()
     }
 }
