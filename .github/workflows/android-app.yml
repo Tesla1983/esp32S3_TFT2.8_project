@@ -1,0 +1,255 @@
+name: Android app release (M4 gate)
+
+# 正式发布仅由 push app-v* tag 触发；workflow_dispatch 仅 dry-run（不建 Release）。
+# 与 android-m0.yml（dev-debug 门禁）分工：本工作流负责 release 签名/门禁/Release 发布。
+on:
+  push:
+    tags:
+      - 'app-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------- dry-run：手动触发，构建 dev 候选包，不创建 Release ----------
+  dry-run:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android platform 35 and build-tools 35.0.0
+        run: |
+          ANDROID_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$ANDROID_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_DIR/cmdline-tools" -name sdkmanager -type f -perm -u+x | head -1)
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Release gate script offline selftest (tool-selftest)
+        run: python3 tools/check_android_release_gate.py --selftest
+
+      - name: Build dev candidate (no Release)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Package dry-run artifact
+        run: |
+          SHORT=$(git rev-parse --short=8 HEAD)
+          mkdir -p dist/android-m4-dry-run
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "dist/android-m4-dry-run/app-m4-dry-run-${SHORT}-dev-debug.apk"
+          (cd dist/android-m4-dry-run && sha256sum * > SHA256SUMS.txt)
+
+      - name: Upload dry-run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-m4-dry-run-${{ github.sha }}
+          path: dist/android-m4-dry-run/
+          retention-days: 30
+
+  # ---------- 正式发布：门禁 + 签名构建（contents: read，不创建 Release） ----------
+  release-gate-and-build:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_PACKAGE: com.tesla.envtelemetry
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Fail-closed secret presence check
+        run: |
+          missing=0
+          for s in ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_CERT_SHA256; do
+            if [ -z "$(printenv "$s")" ]; then
+              echo "MISSING SECRET: $s"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "release 签名 Secrets 缺失 ⇒ fail-closed，绝不回退 debug key"
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android platform 35 and build-tools 35.0.0
+        run: |
+          ANDROID_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$ANDROID_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_DIR/cmdline-tools" -name sdkmanager -type f -perm -u+x | head -1)
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Read release identity from gradle.properties
+        working-directory: android
+        run: |
+          VERSION_CODE=$(grep -oP '^app\.versionCode=\K.*' gradle.properties)
+          VERSION_NAME=$(grep -oP '^app\.versionName=\K.*' gradle.properties)
+          test -n "$VERSION_CODE"
+          test -n "$VERSION_NAME"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "release identity: versionCode=$VERSION_CODE versionName=$VERSION_NAME"
+
+      - name: Build unsigned release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Decode release keystore (fail-closed)
+        run: |
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          test -s "$RUNNER_TEMP/release.keystore"
+
+      - name: Sign release APK with fixed keystore
+        run: |
+          ANDROID_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$ANDROID_DIR/build-tools/35.0.0/apksigner"
+          mkdir -p dist
+          "$APKSIGNER" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass pass:"$ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass pass:"$ANDROID_KEY_PASSWORD" \
+            --out dist/app-release.apk \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+
+      - name: Verify APK certificate fingerprint (fail-closed)
+        run: |
+          ANDROID_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$ANDROID_DIR/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs dist/app-release.apk > dist/certs.txt
+          cat dist/certs.txt
+          ACTUAL=$(sed -n 's/.*SHA-256 digest: //p' dist/certs.txt | head -n1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          EXPECTED=$(echo "$ANDROID_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          if [ -z "$ACTUAL" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "certificate fingerprint mismatch: actual=$ACTUAL expected=$EXPECTED"
+            exit 1
+          fi
+          echo "CERT_FINGERPRINT=$ACTUAL" >> "$GITHUB_ENV"
+
+      - name: Verify APK package name / versionCode / versionName
+        run: |
+          ANDROID_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT="$ANDROID_DIR/build-tools/35.0.0/aapt"
+          "$AAPT" dump badging dist/app-release.apk > dist/badging.txt
+          grep -q "package: name='$RELEASE_PACKAGE'" dist/badging.txt
+          grep -q "versionCode='$VERSION_CODE'" dist/badging.txt
+          grep -q "versionName='$VERSION_NAME'" dist/badging.txt
+          TAG_VERSION="${GITHUB_REF_NAME#app-v}"
+          if [ "$TAG_VERSION" != "$VERSION_NAME" ]; then
+            echo "tag ($GITHUB_REF_NAME) 与 versionName ($VERSION_NAME) 不一致"
+            exit 1
+          fi
+          echo "APK identity verified: $RELEASE_PACKAGE v$VERSION_NAME ($VERSION_CODE)"
+
+      - name: Run release gate (before creating any Release)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/check_android_release_gate.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
+            --build-sha "$GITHUB_SHA" \
+            --version-code "$VERSION_CODE" \
+            --version-name "$VERSION_NAME" \
+            --cert-sha256 "$CERT_FINGERPRINT" \
+            --package-name "$RELEASE_PACKAGE" \
+            --manifest android/release-manifest.json
+
+      - name: Generate release-meta.json and SHA256SUMS.txt
+        run: |
+          python3 - "$VERSION_CODE" "$VERSION_NAME" "$GITHUB_REF_NAME" "$GITHUB_SHA" "$CERT_FINGERPRINT" <<'PY'
+          import json, sys
+          meta = {
+              "versionCode": int(sys.argv[1]),
+              "versionName": sys.argv[2],
+              "tag": sys.argv[3],
+              "commit": sys.argv[4],
+              "certSha256": sys.argv[5],
+              "packageName": "com.tesla.envtelemetry",
+          }
+          with open("release-meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, sort_keys=True)
+              f.write("\n")
+          PY
+          mkdir -p dist/android-m4-release
+          cp dist/app-release.apk dist/android-m4-release/app-release.apk
+          cp release-meta.json dist/android-m4-release/release-meta.json
+          (cd dist/android-m4-release && sha256sum app-release.apk release-meta.json > SHA256SUMS.txt)
+
+      - name: Upload gated release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-m4-release-${{ github.sha }}
+          path: dist/android-m4-release/
+          retention-days: 30
+
+  # ---------- 发布：仅门禁+构建成功后，创建 Release 并上传资产（contents: write） ----------
+  publish-release:
+    needs: release-gate-and-build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download gated release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: app-m4-release-${{ github.sha }}
+          path: dist/android-m4-release
+
+      - name: Create GitHub Release (signed APK + release-meta.json + SHA256SUMS)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -f dist/android-m4-release/app-release.apk
+          test -f dist/android-m4-release/release-meta.json
+          test -f dist/android-m4-release/SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "ESP32-S3 环境遥测 Android App $GITHUB_REF_NAME" \
+            --notes "已签名正式包（commit $GITHUB_SHA）。机器可读元数据见 release-meta.json，校验和见 SHA256SUMS.txt。仅侧载分发。" \
+            dist/android-m4-release/app-release.apk \
+            dist/android-m4-release/release-meta.json \
+            dist/android-m4-release/SHA256SUMS.txt
+
+      - name: Manifest accounting reminder (android/release-manifest.json)
+        run: |
+          echo "RELEASE PUBLISHED: $GITHUB_REF_NAME"
+          echo "IMPORTANT: 按发布后记账要求，将本 tag 条目（tag/versionCode/versionName/commit/"
+          echo "certSha256/packageName/metaSha256）追加提交到默认分支 android/release-manifest.json；"
+          echo "metaSha256 见 SHA256SUMS.txt 中 release-meta.json 一行。未记账时下一次发布门禁 fail-closed。"
