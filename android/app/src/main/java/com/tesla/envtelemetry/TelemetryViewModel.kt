@@ -159,7 +159,8 @@ class TelemetryViewModel(
     }
 
     override fun onCleared() {
-        onStop()
+        client.cancelActive()
+        pollingJob?.cancel()
         events.close()
         actorJob.cancel()
         super.onCleared()
