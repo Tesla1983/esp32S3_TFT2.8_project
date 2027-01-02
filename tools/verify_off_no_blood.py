@@ -55,6 +55,8 @@ def main() -> int:
                     help="期望 build.ninja 中 -DAPP_LORA_SHADOW 的有效值（OFF 门禁通常传 0）")
     ap.add_argument("--expect-lora-test", choices=["0", "1"], default=None,
                     help="期望 build.ninja 中 -DAPP_LORA_TEST 的有效值")
+    ap.add_argument("--expect-http-telemetry", choices=["0"], default=None,
+                    help="额外校验 HTTP 只读遥测 OFF：ELF/map/build.ninja 无 http_telemetry 符号与宏")
     ap.add_argument("--map", default=None,
                     help="可选的 .map 文件（默认取 <elf 去掉扩展名>.map，存在才查）")
     ap.add_argument("--bin", default=None,
@@ -119,6 +121,21 @@ def main() -> int:
         elif args.map is not None:
             print(f"[OFF-GATE] FAIL: 指定的 map 不存在: {mpath}")
             return 2
+    http_checked = False
+    if args.expect_http_telemetry == "0":
+        http_bad = [l for l in out.splitlines() if "http_telemetry" in l.lower()]
+        if http_bad:
+            print("[OFF-GATE] FAIL: ELF 含 http_telemetry 符号:")
+            for l in http_bad[:10]:
+                print("  ", l)
+            return 1
+        if args.ninja and "-DAPP_HTTP_TELEMETRY=1" in txt:
+            print("[OFF-GATE] FAIL: build.ninja 中 APP_HTTP_TELEMETRY=1（非 OFF）")
+            return 1
+        if mpath and os.path.isfile(mpath) and "http_telemetry" in mtxt:
+            print("[OFF-GATE] FAIL: map 残留 http_telemetry 符号")
+            return 1
+        http_checked = True
     bin_checked = False
     if args.bin:
         if not os.path.isfile(args.bin):
@@ -132,6 +149,12 @@ def main() -> int:
         if hits:
             print("[OFF-GATE] FAIL: .bin 残留 Blood/影子字符串标记: " + ", ".join(hits))
             return 1
+        if args.expect_http_telemetry == "0":
+            http_markers = [b"HTTP_TLM", b"http_telemetry", b"/api/sensor"]
+            hh = [m.decode() for m in http_markers if m in data]
+            if hh:
+                print("[OFF-GATE] FAIL: .bin 残留 HTTP 遥测字符串标记: " + ", ".join(hh))
+                return 1
         bin_checked = True
     extra = ""
     if args.ninja:
@@ -141,6 +164,8 @@ def main() -> int:
         extra += "；map 无残留"
     if bin_checked:
         extra += "；.bin 无 Blood/影子字符串标记"
+    if http_checked:
+        extra += "；无 http_telemetry 符号/标记"
     print(f"[OFF-GATE] PASS: {args.elf} 无 blood/lora_shadow 符号" + extra)
     return 0
 

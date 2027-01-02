@@ -4,6 +4,7 @@
 
 #include "errlog.h"
 #include "esp_event.h"
+#include "http_telemetry.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_defaults.h"
@@ -543,6 +544,14 @@ static void wifi_on_got_ip(uint32_t ip_addr) {
   wifi_set_state(WIFI_STATE_CONNECTED);
   s_connect_gen++; /* 连接代次 +1：外部据此判断"刚重新连上" */
   xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+
+  /* HTTP 只读遥测：在状态所有者（wifi_task）拿到 IP 后幂等启动，
+     不在 esp_event 回调里启服务器；晚启动/重连均会再次调用。
+     先 publish 一次让 wifi_get_ip_str() 能取到新 IP（否则启动日志只能打印 <IP>）。 */
+#if APP_HTTP_TELEMETRY
+  wifi_publish();
+  (void)http_telemetry_start();
+#endif
 }
 
 static void wifi_on_disconnected(int reason, bool synthetic) {
@@ -578,6 +587,9 @@ static void wifi_on_disconnected(int reason, bool synthetic) {
   /* 断开后旧 IP 已无意义：清空避免上层读到已失效地址 */
   s_ip_string[0] = '\0';
   xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+#if APP_HTTP_TELEMETRY
+  http_telemetry_stop();
+#endif
 
   if (!s_auto_reconnect) {
     /* 用户 wifi_disconnect() 主动断开：不再拉起 */

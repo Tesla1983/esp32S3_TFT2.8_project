@@ -374,6 +374,43 @@ static void env_publish(float temperature_c, float humidity_pct,
   gui_update_env(&env);
 }
 
+/* ── HTTP 遥测独立快照（不触碰 GUI/LVGL）─────────────────────────────────
+   🔴 只由 sensor_display_task 更新；其它任务（HTTP handler）仅通过
+   sensor_app_get_env_snapshot() 在短临界区内拷出。esp_timer_get_time()
+   在临界区外取，保证临界区只有几次浮点/整数赋值。 */
+static portMUX_TYPE s_env_snap_mux = portMUX_INITIALIZER_UNLOCKED;
+static sensor_env_snapshot_t s_env_snap;
+
+static void sensor_env_record_th(float temperature_c, float humidity_pct) {
+  const int64_t now_ms = esp_timer_get_time() / 1000;
+  portENTER_CRITICAL(&s_env_snap_mux);
+  s_env_snap.temperature_c = temperature_c;
+  s_env_snap.humidity_pct = humidity_pct;
+  s_env_snap.th_valid = true;
+  s_env_snap.th_seq++;
+  s_env_snap.th_updated_ms = now_ms;
+  portEXIT_CRITICAL(&s_env_snap_mux);
+}
+
+static void sensor_env_record_pressure(float pressure_kpa) {
+  const int64_t now_ms = esp_timer_get_time() / 1000;
+  portENTER_CRITICAL(&s_env_snap_mux);
+  s_env_snap.pressure_kpa = pressure_kpa;
+  s_env_snap.pressure_valid = true;
+  s_env_snap.pressure_seq++;
+  s_env_snap.pressure_updated_ms = now_ms;
+  portEXIT_CRITICAL(&s_env_snap_mux);
+}
+
+void sensor_app_get_env_snapshot(sensor_env_snapshot_t *out) {
+  if (out == NULL) {
+    return;
+  }
+  portENTER_CRITICAL(&s_env_snap_mux);
+  *out = s_env_snap;
+  portEXIT_CRITICAL(&s_env_snap_mux);
+}
+
 #if APP_TWDT_STARVE_DRILL
 /** 【P0-1 演练】一次性门闩。`RTC_NOINIT_ATTR` 变量**不参与 C 运行时初始化**
     ⇒ 冷启动时其值是随机的，因此必须用 magic 校验，
@@ -458,6 +495,7 @@ static bool sensor_display_bringup(float *out_temp, float *out_hum,
              boot_env_hum);
     /* 立刻刷一次卡片：切页时标签里已经有文字，第一帧就有数 */
     env_publish(boot_env_temp, boot_env_hum, 0.0f, true);
+    sensor_env_record_th(boot_env_temp, boot_env_hum);
     /* 引导页结论行：只放中文结论（18 号字一行放不下温度+湿度），
        首次读数走串口日志，两路都能确认 AHT20 真的出数 */
     boot_flow_log_line("温湿度传感器就绪！", true);
@@ -646,6 +684,7 @@ static void sensor_display_poll_env(float *temperature, float *humidity,
     const esp_err_t ret_aht = sensor_env_poll_aht20(temperature, humidity);
     if (ret_aht == ESP_OK) {
       *env_temp_valid = true;
+      sensor_env_record_th(*temperature, *humidity);
       env_publish(*temperature, *humidity, *pressure, *env_temp_valid);
       /* 【阶段 2b / 第四梯队】L3 心跳：环境量流水线关口（**AHT20 自己那条**）。
          2026-09-25 拆两源：原先 AHT20 与 BMP280 共用一条
@@ -670,6 +709,7 @@ static void sensor_display_poll_env(float *temperature, float *humidity,
         sensor_env_poll_bmp280(&bmp280_temp, &pressure_pa);
     if (ret_p == ESP_OK) {
       *pressure = pressure_pa / 1000.0f; /* Pa -> kPa */
+      sensor_env_record_pressure(*pressure);
       env_publish(*temperature, *humidity, *pressure, *env_temp_valid);
       /* 【阶段 2b / 第四梯队】L3 心跳：环境量流水线关口（**BMP280 自己那条**）。
          与 AHT20 侧各喂各的源，理由见上面 AHT20 分支的注释。 */

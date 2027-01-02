@@ -118,3 +118,24 @@ typedef struct {
 } sensor_rt_stats_t;
 
 void sensor_rt_get_stats(sensor_rt_stats_t *out);
+
+/* ── HTTP 只读遥测：独立环境快照（2027-01-02 审计）────────────────────────
+   不复用 gui_env_t：GUI 结构只带「温度有效 + 气压存在」语义，且 BMP280 首次
+   读数前会以 pressure=0 调用 env_publish()，无法区分「无传感器」与「尚无读数」。
+   本快照由 AHT20 / BMP280 各自成功读取时独立更新，未采到值时有效位为 false，
+   绝不以 0.0 伪装有效数据。ts/age 一律用 esp_timer_get_time() 的单调毫秒，
+   NTP 未就绪或校时跳变不影响新鲜度判断。 */
+typedef struct {
+    float temperature_c;           /**< AHT20 温度（th_valid=false 时无意义） */
+    float humidity_pct;            /**< AHT20 相对湿度（th_valid=false 时无意义） */
+    float pressure_kpa;            /**< BMP280 气压（pressure_valid=false 时无意义） */
+    bool th_valid;                 /**< AHT20 温湿度是否至少成功读取过一次 */
+    bool pressure_valid;           /**< BMP280 是否至少成功读取过一次（≠传感器存在） */
+    uint32_t th_seq;               /**< AHT20 成功更新序号（每次 +1） */
+    uint32_t pressure_seq;         /**< BMP280 成功更新序号（每次 +1） */
+    int64_t th_updated_ms;         /**< 最近一次 AHT20 成功更新的单调毫秒 */
+    int64_t pressure_updated_ms;   /**< 最近一次 BMP280 成功更新的单调毫秒 */
+} sensor_env_snapshot_t;
+
+/** 临界区内一次拷贝出环境遥测快照（纯只读，不碰 I2C/LVGL/Wi-Fi，任意任务可调）。 */
+void sensor_app_get_env_snapshot(sensor_env_snapshot_t *out);

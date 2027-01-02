@@ -61,12 +61,25 @@ set(APP_LORA_SHADOW_SELFTEST "0" CACHE STRING
 set(APP_MQTT_REPORT "0" CACHE STRING
     "编译 MQTT 错误上报通道（默认关闭；需要有 broker 才打开）")
 
+# ── HTTP 只读环境遥测（2027-01-02；默认关闭）────────────────────────────
+# 1 = 手机同 Wi-Fi 浏览器访问 http://<设备IP>/ 与 GET /api/sensor；
+#     httpd 任务 core0/prio2/4096B，由 wifi_task 在拿到 IP 后幂等启停。
+# 0 = http_telemetry.c 为空编译单元（OFF 构建零 HTTP 遥测符号）。
+# 🔴 明文 HTTP 无认证，仅限可信局域网；本版不含 mDNS（避免 espressif/mdns 依赖）。
+set(APP_HTTP_TELEMETRY "0" CACHE STRING
+    "编译 HTTP 只读温湿度遥测（默认 0；1=手机同 Wi-Fi 浏览器可读）")
+if(NOT APP_HTTP_TELEMETRY MATCHES "^[01]$")
+    message(FATAL_ERROR "APP_HTTP_TELEMETRY 只能为 0 或 1（实际='${APP_HTTP_TELEMETRY}'）")
+endif()
+message(STATUS "HTTP 遥测开关：APP_HTTP_TELEMETRY=${APP_HTTP_TELEMETRY}（默认 0，正式固件不启）")
+
 set(APP_SRCS
     "i2c_scan.c" "WS2812_led.c" "wifi.c" "lcd.c" "lcd_test.c"
     "gui_boot_ui.c" "gui_draw.c" "gui.c" "time_sync.c"
     "diag.c" "twdt.c" "heartbeat.c" "ringlog.c" "errlog.c"
     "mqtt_report.c"
     "sensor_drivers.c" "sensor_app.c" "boot_flow.c"
+    "http_telemetry.c"
     "main.c"
     # ── EC11 常驻输入服务（2026-11-13）── **无条件**编入，与 APP_EC11_TEST 无关。
     #    ec11_probe.c：10 ms 采集任务 + 快照/事件队列/步数累加器（唯一驱动持有者）
@@ -112,6 +125,9 @@ set(APP_PRIV_REQUIRES
     # （已被 UART0 console 使用、本来就会链接的）依赖，无额外体积。
     esp_driver_uart
     esp_event esp_netif esp_wifi nvs_flash esp_psram
+    # HTTP 只读遥测：esp_http_server/soc 无条件列入（IDF 依赖图缓存陷阱同 ec11/blood_bridge），
+    # OFF 时 http_telemetry.c 为空编译单元、不引用任何 httpd 符号。
+    esp_http_server soc
     # heap：lvgl_mem_psram.c 用 heap_caps_malloc/heap_caps_get_info。
     heap
     esp_timer esp_driver_usb_serial_jtag
@@ -155,7 +171,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
                            APP_LORA_CORE=${APP_LORA_CORE}
                            APP_LORA_SHADOW_CONS_CORE=${APP_LORA_SHADOW_CONS_CORE}
                            APP_LORA_SHADOW_CONS_PRIO=${APP_LORA_SHADOW_CONS_PRIO}
-                           APP_MQTT_REPORT=${APP_MQTT_REPORT})
+                           APP_MQTT_REPORT=${APP_MQTT_REPORT}
+                           APP_HTTP_TELEMETRY=${APP_HTTP_TELEMETRY})
 if(APP_LORA_TEST)
     message(STATUS "APP_LORA_TEST=ON：UART1(GPIO17/18) LoRa 自检 + ④ 信息屏启用；RST(GPIO16) 保持高阻不驱动")
 else()
