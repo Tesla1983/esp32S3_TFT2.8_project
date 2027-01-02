@@ -1,8 +1,11 @@
 # Android 环境遥测 App 开发方案（v6 规划，待审计后动工）
 
-> 状态：**规划稿，未动工**——当前仓库仅有本文档，**尚无 `android/` 工程、Gradle Wrapper、
-> 签名配置、`.github/workflows/android-app.yml`、`tools/check_android_release_gate.py` 或任何真机联调证据**。
-> ⚠️ 本文中的验收项是**待实现目标**，不代表已完成功能；CI 绿灯不能替代真机验收。
+> 状态：**M0 已开工（工程落地，真机验收待执行）**——仓库已有 `android/`（Gradle Wrapper +
+> Compose 工程、固定主机、严格解析、三路分流、NSC 静态白名单、JVM 单测）、
+> `.github/workflows/android-m0.yml`（`dev-debug` 构建/单测/lint）与 `android/acceptance/M0.md`
+> 真机验收模板；**尚无 M1–M4 代码、签名配置、`.github/workflows/android-app.yml`、
+> `tools/check_android_release_gate.py` 或任何真机联调证据**。
+> ⚠️ M0 及后续阶段的验收项均为**待真机验证目标**；CI 绿灯不能替代真机验收。
 > 修订记录：
 > - v2：补齐网络安全白名单、固定签名/版本号、Release 分发、串行轮询+退避、阈值状态机、曲线断点、
 >   工具链锁定与真机验收项。
