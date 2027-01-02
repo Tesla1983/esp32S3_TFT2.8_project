@@ -23,10 +23,34 @@ set(APP_LORA_SHADOW_EXEC_PRIO "2" CACHE STRING "Blood Executor 任务优先级�
 set(APP_LORA_SHADOW_CONS_CORE "1" CACHE STRING "影子消费者任务核心（正式配置=1）")
 set(APP_LORA_SHADOW_CONS_PRIO "1" CACHE STRING "影子消费者任务优先级（正式配置=1）")
 
+# 2027-01-02 审计：调度参数范围校验（必须放在 project() 前，防越界值进入编译）。
+# ESP-IDF v6.1 FreeRTOSConfig.h: configMAX_PRIORITIES=25 ⇒ 合法任务优先级 1..24（0=idle）；
+# S3 双核 core 只能是 -1(不绑定)/0(PRO_CPU)/1(APP_CPU)，静态固定核任务不支持 -1。
+foreach(_core_var IN ITEMS APP_LORA_CORE APP_LORA_SHADOW_EXEC_CORE APP_LORA_SHADOW_CONS_CORE)
+    if(NOT "${${_core_var}}" MATCHES "^-?[01]$")
+        message(FATAL_ERROR "${_core_var} 必须为 -1/0/1（当前='${${_core_var}}'）")
+    endif()
+endforeach()
+foreach(_pinned_var IN ITEMS APP_LORA_SHADOW_EXEC_CORE APP_LORA_SHADOW_CONS_CORE)
+    if("${${_pinned_var}}" STREQUAL "-1")
+        message(FATAL_ERROR "${_pinned_var} 用于 xTaskCreateStaticPinnedToCore，不支持 -1（需 0 或 1）")
+    endif()
+endforeach()
+foreach(_prio_var IN ITEMS APP_LORA_SHADOW_EXEC_PRIO APP_LORA_SHADOW_CONS_PRIO)
+    if(NOT "${${_prio_var}}" MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "${_prio_var} 必须为正整数 1..24（当前='${${_prio_var}}'）")
+    elseif("${${_prio_var}}" LESS 1 OR "${${_prio_var}}" GREATER 24)
+        message(FATAL_ERROR "${_prio_var} 超出 1..24（IDF v6.1 configMAX_PRIORITIES=25，0=idle；当前='${${_prio_var}}'）")
+    endif()
+endforeach()
+message(STATUS "LoRa/Blood 调度参数：APP_LORA_CORE=${APP_LORA_CORE} "
+               "EXEC=${APP_LORA_SHADOW_EXEC_CORE}/p${APP_LORA_SHADOW_EXEC_PRIO} "
+               "CONS=${APP_LORA_SHADOW_CONS_CORE}/p${APP_LORA_SHADOW_CONS_PRIO}")
+
 project(esp32S3_TFT2.8_project)
 
 # 2027-01-02：本地提交钩子提醒（不自动改 git 配置，仅构建期提示）。
-# 每次 commit 自动跑 4 项离线 --selftest（与 CI tool-selftest 同套）：
+# 每次 commit 自动跑 5 项离线 --selftest（与 CI tool-selftest 同套）：
 #   python tools/install_hooks.py && python tools/install_hooks.py --check
 find_package(Git QUIET)
 if(GIT_FOUND)

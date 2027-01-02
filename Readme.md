@@ -33,9 +33,9 @@ python tools/install_hooks.py --check  # 应输出 GIT_HOOKS: OK
 git config --get core.hooksPath        # 应输出：tools/git-hooks
 ```
 
-启用后每次 `git commit` 自动运行与 CI `tool-selftest` 同套的 4 项离线自检
-（`soak_check.py` / `soak_24h.py` / `check_build_config.py` / `render_release_body.py`
-的 `--selftest`，约 3.5 s），任一失败即阻止提交；不碰串口/硬件/网络。
+启用后每次 `git commit` 自动运行与 CI `tool-selftest` 同套的 5 项离线自检
+（`soak_check.py` / `soak_24h.py` / `check_build_config.py` / `render_release_body.py` /
+`evidence_identity.py` 的 `--selftest`，约 3.6 s），任一失败即阻止提交；不碰串口/硬件/网络。
 构建配置期若检测到未启用，CMake 也会打印提醒。
 
 ### 📦 固件自动构建与发布（GitHub Actions / Releases）
@@ -43,11 +43,11 @@ git config --get core.hooksPath        # 应输出：tools/git-hooks
 - `.github/workflows/firmware.yml`：push `master` / PR 时在 `espressif/idf:v6.1` 容器自动编译
   （`APP_EC11_TEST=1`、`APP_LORA_TEST=1`、`APP_EC11_AUTOSHOW=0`、`APP_MQTT_REPORT=0`，凭据用
   `*.example` 占位），产物（`*-merged.bin` 整包、app bin、bootloader、分区表、ELF.gz、
-  `identity.txt`、`SHA256SUMS.txt`）作为 Actions Artifact 上传。
+  `identity.txt`、`EVIDENCE_IDENTITY.json` / `.md`、`SHA256SUMS.txt`）作为 Actions Artifact 上传。
 - 推送 `v*` / `fw-*` 标签（或在 Actions 页面 `workflow_dispatch` 填写 `release_tag`）会创建
   GitHub Release，可直接下载固件整包（烧录 `write_flash 0x0 <merged.bin>`）与源码包；
-  同一工作流还会跑 4 项离线自检（`soak_check.py` / `soak_24h.py` /
-  `check_build_config.py` / `render_release_body.py --selftest`）。
+  同一工作流还会跑 5 项离线自检（`soak_check.py` / `soak_24h.py` /
+  `check_build_config.py` / `render_release_body.py` / `evidence_identity.py --selftest`）。
 - CI 产物使用占位凭据（不含真实 WiFi/MQTT 凭据），仅用于公开可复现构建；CI 绿灯不代表整机稳定性验收通过。
 
 | 层级         | 机制                                          | 作用                      |

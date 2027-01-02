@@ -38,6 +38,8 @@ jobs:
         run: python tools/check_build_config.py --selftest
       - name: render_release_body.py --selftest
         run: python tools/render_release_body.py --selftest
+      - name: evidence_identity.py --selftest
+        run: python tools/evidence_identity.py --selftest
 
   # ── 固件构建（ESP-IDF v6.1 官方容器，与本地验证工具链一致）───────────────
   build:
@@ -180,7 +182,11 @@ jobs:
           credentials=placeholder (password.h.example / mqtt_secret.h.example)
           flash=python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 esp32S3_TFT2.8_project-${SAFE_VERSION}-merged.bin
           EOF
-          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt > SHA256SUMS.txt)
+          # 自动固化 commit / ELF / BIN / libblood.a SHA 与发布开关，避免文档手工维护漂移
+          python3 tools/evidence_identity.py \
+            --out-json dist/EVIDENCE_IDENTITY.json \
+            --out-md dist/EVIDENCE_IDENTITY.md
+          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt EVIDENCE_IDENTITY.json EVIDENCE_IDENTITY.md > SHA256SUMS.txt)
           ls -la dist
 
       - name: Render and verify release body (dry-run, no publish)
@@ -193,7 +199,8 @@ jobs:
           python3 tools/render_release_body.py \
             --out dist/RELEASE_BODY.md \
             --build-info dist/BUILD_INFO.txt
-          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt RELEASE_BODY.md > SHA256SUMS.txt)
+          python3 tools/evidence_identity.py --check dist/EVIDENCE_IDENTITY.json
+          (cd dist && sha256sum *.bin *.gz identity.txt BUILD_INFO.txt EVIDENCE_IDENTITY.json EVIDENCE_IDENTITY.md RELEASE_BODY.md > SHA256SUMS.txt)
           grep -F -- "- 构建开关：\`${FIRMWARE_FLAGS}\`" dist/RELEASE_BODY.md
 
       - name: Upload firmware artifact
