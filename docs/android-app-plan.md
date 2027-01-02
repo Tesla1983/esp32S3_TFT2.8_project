@@ -1,11 +1,14 @@
 # Android 环境遥测 App 开发方案（v6 规划，待审计后动工）
 
-> 状态：**M0 已开工（工程落地，真机验收待执行）**——仓库已有 `android/`（Gradle Wrapper +
-> Compose 工程、固定主机、严格解析、三路分流、NSC 静态白名单、JVM 单测）、
-> `.github/workflows/android-m0.yml`（`dev-debug` 构建/单测/lint）与 `android/acceptance/M0.md`
-> 真机验收模板；**尚无 M1–M4 代码、签名配置、`.github/workflows/android-app.yml`、
-> `tools/check_android_release_gate.py` 或任何真机联调证据**。
-> ⚠️ M0 及后续阶段的验收项均为**待真机验证目标**；CI 绿灯不能替代真机验收。
+> 状态：**M0 已通过（用户 2027-01-03 上机测试通过），M1 已实施（真机验收待执行）**——
+> 仓库已有 `android/`（Gradle Wrapper + Compose 工程、严格解析、三路分流、NSC 静态白名单、
+> 居中界面/日期时钟/七天双象限曲线、固定 debug 签名、desired-state reconcile actor、
+> 设置页与前台网络恢复、24 项 JVM 单测）、`.github/workflows/android-m0.yml`
+> （`dev-debug` 构建/单测/lint/签名指纹核验，Artifact 前缀 `app-m1-`）、
+> `android/acceptance/M0.md` 与 `android/acceptance/M1.md`；
+> **尚无 M2–M4 代码、release 签名配置、`.github/workflows/android-app.yml`、
+> `tools/check_android_release_gate.py`**。
+> ⚠️ M1 验收项为**待真机验证目标**；CI 绿灯不能替代真机验收。
 > 修订记录：
 > - v2：补齐网络安全白名单、固定签名/版本号、Release 分发、串行轮询+退避、阈值状态机、曲线断点、
 >   工具链锁定与真机验收项。

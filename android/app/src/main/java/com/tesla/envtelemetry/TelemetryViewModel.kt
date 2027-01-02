@@ -10,11 +10,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -26,10 +27,10 @@ class TelemetryViewModel(
     private val client: TelemetryClient = OkHttpTelemetryClient(),
     host: String = Endpoint.DEFAULT_HOST,
     private val dailyStore: DailyStore? = null,
-    scope: CoroutineScope? = null,
+    externalScope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
-    private val scope: CoroutineScope = scope ?: viewModelScope
+    private val scope: CoroutineScope = externalScope ?: viewModelScope
     private val _ui = MutableStateFlow(UiState(host = host))
     val ui: StateFlow<UiState> = _ui.asStateFlow()
     private val _daily = MutableStateFlow(dailyStore?.snapshot().orEmpty())
@@ -58,9 +59,17 @@ class TelemetryViewModel(
         }
     }
 
-    fun onStart() = events.trySend(ReconcileEvent.LifecycleChanged(true))
-    fun onStop() = events.trySend(ReconcileEvent.LifecycleChanged(false))
-    fun onNetworkAvailable() = events.trySend(ReconcileEvent.BackoffReset)
+    fun onStart() {
+        events.trySend(ReconcileEvent.LifecycleChanged(true))
+    }
+
+    fun onStop() {
+        events.trySend(ReconcileEvent.LifecycleChanged(false))
+    }
+
+    fun onNetworkAvailable() {
+        events.trySend(ReconcileEvent.BackoffReset)
+    }
 
     fun setHost(rawHost: String): Boolean {
         val endpoint = Endpoint.parse(rawHost) ?: return false

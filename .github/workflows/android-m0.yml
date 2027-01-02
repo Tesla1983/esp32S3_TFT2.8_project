@@ -1,4 +1,4 @@
-name: Android M0 (dev-debug)
+name: Android dev-debug (M0/M1 gate)
 
 on:
   push:
@@ -56,16 +56,16 @@ jobs:
           "$APKSIGNER" verify --print-certs "$APK" | grep -qi "SHA-256 digest: bc2e96e99d57e7772dc90d38f4c37577a011acb4887b3aab4ccb1ee9897f2d09"
           echo "dev-debug package/version/signing verified"
 
-      - name: Package M0 artifact
+      - name: Package M1 artifact
         run: |
           SHORT=$(git rev-parse --short=8 HEAD)
-          mkdir -p dist/android-m0
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/android-m0/app-m0-${SHORT}-dev-debug.apk"
-          (cd dist/android-m0 && sha256sum * > SHA256SUMS.txt)
+          mkdir -p dist/android-m1
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/android-m1/app-m1-${SHORT}-dev-debug.apk"
+          (cd dist/android-m1 && sha256sum * > SHA256SUMS.txt)
 
-      - name: Upload M0 dev-debug artifact
+      - name: Upload M1 dev-debug artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-m0-${{ github.sha }}
-          path: dist/android-m0/
+          name: app-m1-${{ github.sha }}
+          path: dist/android-m1/
           retention-days: 30

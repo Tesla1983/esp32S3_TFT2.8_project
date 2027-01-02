@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
@@ -35,7 +36,11 @@ private val DateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd
 private val TimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.CHINA)
 
 @Composable
-fun TelemetryScreen(state: UiState, dailyPoints: List<DailyPoint> = emptyList()) {
+fun TelemetryScreen(
+    state: UiState,
+    dailyPoints: List<DailyPoint> = emptyList(),
+    onOpenSettings: () -> Unit = {},
+) {
     val now by produceState(initialValue = LocalDateTime.now()) {
         while (true) {
             value = LocalDateTime.now()
@@ -101,8 +106,11 @@ fun TelemetryScreen(state: UiState, dailyPoints: List<DailyPoint> = emptyList())
         Text("地址: ${state.host}", color = Dim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
         Spacer(Modifier.height(14.dp))
         SevenDayChart(dailyPoints)
-        Spacer(Modifier.height(10.dp))
-        Text("M0 · dev-debug · 固定主机", color = Dim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onOpenSettings) {
+            Text("设置", color = Main, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+        }
+        Text("M1 · dev-debug · 可配置主机", color = Dim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
     }
 }
 
