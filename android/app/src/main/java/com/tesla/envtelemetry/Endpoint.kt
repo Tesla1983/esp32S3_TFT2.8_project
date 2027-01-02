@@ -10,16 +10,15 @@ data class Endpoint(val scheme: String, val host: String, val port: Int) {
         private val LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
         fun parse(input: String): Endpoint? {
-            val text = input.trim()
-            if (text.isEmpty()) return null
-            if (text.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
-            if (text.any { it == '/' || it == '?' || it == '#' || it == '@' || it == '\\' }) return null
+            if (input.isEmpty()) return null
+            if (input.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
             val authority = when {
-                text.startsWith("http://") -> text.removePrefix("http://")
-                text.contains("://") -> return null
-                else -> text
+                input.startsWith("http://") -> input.removePrefix("http://")
+                input.contains("://") -> return null
+                else -> input
             }
             if (authority.isEmpty()) return null
+            if (authority.any { it == '/' || it == '?' || it == '#' || it == '@' || it == '\\' }) return null
             val host: String
             val port: Int
             when (authority.count { it == ':' }) {
