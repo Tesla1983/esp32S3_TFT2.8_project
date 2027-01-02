@@ -1,4 +1,4 @@
-# Android 环境遥测 App 开发方案（v5 规划，待审计后动工）
+# Android 环境遥测 App 开发方案（v6 规划，待审计后动工）
 
 > 状态：**规划稿，未动工**——当前仓库仅有本文档，**尚无 `android/` 工程、Gradle Wrapper、
 > 签名配置、`.github/workflows/android-app.yml` 或任何真机联调证据**。
@@ -6,17 +6,17 @@
 > 修订记录：
 > - v2：补齐网络安全白名单、固定签名/版本号、Release 分发、串行轮询+退避、阈值状态机、曲线断点、
 >   工具链锁定与真机验收项。
-> - v3：补充签名密钥全生命周期与 Release 构建要求（`assembleRelease` 固定签名）；IP 白名单静态
->   NSC 边界；阈值范围/交叉校验；轮询取消状态机；曲线断点（长期断线、可选 `boot_id`）；CI 版本门禁；
->   结构化端点校验与端口/代理限制。
-> - v4：解决 mDNS 发现 IP 与静态 NSC 白名单冲突（发现不把任意 IP 写入 Endpoint）；去“吊销”表述；
->   区分 PR/push 非发布构建与 tag 正式发布签名门槛；阈值边界与改阈值通知规则；曲线断线改
->   “无有效样本时长”判定与 uptime 回退容错；轮询串行化 actor + epoch。
-> - v5（2027-01-02，审计四轮）：**明确 M0 为独立交付门槛（真机通过前不进 M1）**；dev 包独立
->   `applicationIdSuffix=".dev"` 与 release 包隔离共存；轮询 actor 同时处理 `Stop/Restart` 命令
->   并原子化 `STOPPED`；严格化 JSON 解析规则（缺字段/非数字/非有限数/`-0.0`/溢出）；mDNS TXT
->   `host=` 优先与真机验证门槛；发布门禁扩展（tag 不存在、tag 提交一致、versionCode 大于所有
->   已发布 Release、查询失败 fail-closed）；工期修正为 5–8 天并强调阶段独立验收。
+> - v3：补充签名密钥全生命周期与 Release 构建要求；IP 白名单静态 NSC 边界；阈值范围/交叉校验；
+>   轮询取消状态机；曲线断点；CI 版本门禁；结构化端点校验与端口/代理限制。
+> - v4：解决 mDNS 发现 IP 与静态 NSC 冲突；去“吊销”表述；区分 PR/push 与 tag 发布；
+>   阈值边界与改阈值通知规则；曲线断线改“无有效样本时长”；轮询 actor + epoch。
+> - v5：M0 独立交付门槛；dev 包 `applicationIdSuffix=".dev"`；Stop/Restart actor；严格 JSON 解析；
+>   mDNS TXT `host=` 与真机门槛；发布门禁扩展；工期 5–8 天。
+> - v6（2027-01-02，审计五轮）：修正发布 tag 门禁（tag 触发时已存在，改为“同名 Release 不存在 +
+>   不可变 tag 规则 + 查询全部 Release 分页 + 失败 fail-closed”）；`workflow_dispatch` 仅 dry-run；
+>   明确 dev/release `SharedPreferences` 不共享；mDNS TXT 标明固件未落地、≥2 台真机验证；
+>   JSON 解析独立模型层 `ParseResult`；轮询 actor 改 desired-state reconcile（Stop 最高优先）；
+>   发布门禁脚本离线自测；M0 真机验收补断电重连。
 > 背景：ESP32-S3 正式固件已默认开启 HTTP 只读遥测（`APP_HTTP_TELEMETRY=1`），mDNS 主机名
 > `esp32s3-env-<MAC末4位>`（本机 `esp32s3-env-5bf8.local`），接口 `GET /api/sensor` 已上线，
 > 手机浏览器同 Wi-Fi 可直接访问。本 App 为同一接口的原生 Android 客户端，**固件无需改动**。
@@ -60,14 +60,15 @@
   - **包名隔离**：release 固定 `applicationId = "com.tesla.envtelemetry"`；debug buildType 设
     `applicationIdSuffix = ".dev"`、`versionNameSuffix = "-dev"`（dev 包为 `com.tesla.envtelemetry.dev`）。
     这样 dev 包（debug key 签名）与正式包（release key 签名）可**在同一手机共存**，不会因签名/包名冲突
-    导致无法切换，也不会误覆盖正式版数据；
+    导致无法切换，也不会误覆盖正式版数据；**注意：不同 applicationId 的 `SharedPreferences` 独立，
+    两包不共享主机地址/阈值/曲线设置**，须各自配置，界面应标注 dev/正式版本；
   - **普通 push / PR（非发布）**：`./gradlew assembleDebug`（`applicationIdSuffix=.dev`，debug key 签名），
     Artifact 文件名明确带 `dev-debug-<shortsha>` 前缀并标明包名 `.dev`，**不是正式侧载包**；
     不需要 release Secret，外部 PR/fork 也能构建并通过单测/lint（fork PR 拿不到 Secrets 是 GitHub 默认行为）；
-  - **正式发布（仅 `app-v*` tag）**：必须配置 release 签名 Secrets（缺失即 fail-closed 失败），
-    执行 `./gradlew assembleRelease` 产出**已签名 Release APK**；不提供“任意手动选旧提交生成正式包”的入口；
-    `workflow_dispatch` 仅用于预演（产物标记 dry-run/不发 Release），或要求输入 tag 且必须指向当前
-    `github.sha` 并通过版本门禁；
+  - **正式发布（仅 `push` 到 `refs/tags/app-v*`）**：必须配置 release 签名 Secrets（缺失即 fail-closed 失败），
+    执行 `./gradlew assembleRelease` 产出**已签名 Release APK**；
+    **`workflow_dispatch` 仅用于 dry-run 预演**（构建 dev/候选包、上传标 `dry-run` 的 Artifact，不创建 Release、
+    不发布正式包），不再提供手动输入 tag 或选择旧提交发布正式版的入口；
   - `debuggable=false`；v1 可暂不开 R8 混淆（`isMinifyEnabled=false`，避免 OkHttp/协程反射问题），
     后续如开启须配齐 keep 规则并回归。
 - **Release 签名（fail-closed，仅正式发布路径）**：固定 release keystore（PKCS12，Base64 存 GitHub Secret
@@ -91,12 +92,28 @@
   - 每次正式构建校验：证书指纹 == Secret 期望值；包名固定；`versionCode` 单调递增。
 - **分发**：
   - push / PR：上传 **dev/debug** Artifact 供开发验证（文件名含 `dev` 标识、短 commit 与 SHA256）；
-  - 发布（仅 `app-v*` tag）：创建 GitHub Release，上传**已签名 Release APK**、`SHA256SUMS.txt` 与版本说明，
-    手机浏览器可直接下载侧载（Artifact 需登录且 30 天过期，不作为正式入口）；发布工作流必须校验
-    **tag 与源提交一致**（tag 指向的 commit == 检出构建的 `github.sha`，不接受手动拿旧提交冒充）；
-  - **发布门禁（CI 自动，人工漏增 versionCode 即失败）**：查询上一次 `app-v*` Release（无历史则跳过基线比较），
-    要求 `NEW_VERSION_CODE > OLD_VERSION_CODE`、`NEW_VERSION_NAME != OLD_VERSION_NAME`、
-    tag 与 `versionName` 一致（如 `app-v1.0.0` ↔ `1.0.0`）、APK 证书指纹 == `ANDROID_CERT_SHA256`、包名固定；
+  - 发布（仅 `push` tag `app-v*`）：创建 GitHub Release，上传**已签名 Release APK**、`SHA256SUMS.txt`、
+    `release-meta.json`（含 `versionCode`/`versionName`/`tag`/`commit`/`certSha256`/`packageName`）与版本说明；
+    `workflow_dispatch` 只做 dry-run（标 `dry-run` 产物，不建 Release）；
+  - **发布门禁（CI 自动，独立脚本 + 离线自测）**：
+    1. 仅在 `github.ref_type == tag` 且 `github.ref_name` 匹配 `^app-v` 时进入正式发布；`tag` 在触发时已存在，
+       **不再检查“tag 不存在”**（v5 错误）；校验 tag 指向的 commit == `github.sha`；
+    2. 通过 GitHub API 查询**同名 Release 是否已存在**（按 tag 分页查全部 Release；已有 ⇒ 失败，防 rerun/重复发布）；
+    3. **分页查询所有 Release（`per_page=100` 翻页直到结束）**，过滤 `draft=false && prerelease=false &&
+       tag_name.startswith("app-v")`；从各 Release 的 `release-meta.json` 资产（或 Release body 中机器可读标记）
+       读取 `versionCode`；要求 `NEW_VERSION_CODE > max(所有已发布正式 Release 的 versionCode)`，
+       `NEW_VERSION_NAME != 已有`、tag 与 `versionName` 一致；
+       若历史 Release 缺少机器可读 `versionCode` 元数据 ⇒ **fail-closed 失败**（需人工补录一次，不静默跳过）；
+    4. 任一 API 查询失败/分页截断/限流 ⇒ **fail-closed** 失败，不继续发布；
+    5. 校验 APK 的 `apksigner` 证书 SHA-256 == `ANDROID_CERT_SHA256`、包名 == `com.tesla.envtelemetry`、
+       `versionCode`/`versionName` 与 `gradle.properties` 及 tag 一致；
+    6. **防删后重建同名 tag**：GitHub API 无法证明“历史从未删除过同名 tag”；要求仓库设置
+       **tag 保护规则集（禁止删除/更新 `app-v*` tag）并启用 Release immutability**（一次性仓库配置，记录在案），
+       workflow 层再加同名 Release 已存在即失败 + rerun 幂等保护；
+    7. 离线自测（`tools/check_android_release_gate.py --selftest`，纳入 CI `tool-selftest`）覆盖：
+       无历史 Release、同名 Release 已存在/重复 tag、versionCode 相同或下降、versionName 未变、tag 与
+       versionName 不一致、tag 提交与构建 SHA 不一致、证书指纹错误、包名不符、API 查询失败/限流、
+       历史 Release 缺元数据等负例；门禁脚本本身需复用该自测逻辑跑 CI；
   - 手机侧载：允许“安装未知应用”→ 安装；同签名且 `versionCode` 递增即可覆盖更新，无需卸载。
 
 ## 3. 已有固件接口契约（只读，不改）
@@ -136,6 +153,17 @@
 - 连接失败、HTTP 非 200、JSON 解析异常、`v != 1`/`uptime_ms` 非法 ⇒ 进入断开/陈旧状态；
 - 新鲜度：`th_valid && th_age_ms != null && th_age_ms <= 5000` 才算新鲜的温湿度样本；
   气压同理（`pressure_age_ms <= 5000`）；超时为陈旧但仍可入曲线（标陈旧，见 §6.3）。
+- **独立解析模型层（`TelemetryParser.kt`，不混入网络/UI）**：
+  ```kotlin
+  sealed interface ParseResult {
+      data class Valid(val sample: TelemetrySample) : ParseResult      // 可信样本
+      data class Stale(val sample: TelemetrySample) : ParseResult      // 结构合法但字段缺失/无效/陈旧
+      data object InvalidProtocol : ParseResult                       // v/uptime_ms 等顶层协议错误
+  }
+  ```
+  顶层 `v != 1`、`uptime_ms` 缺失/非整数/负数/溢出（如 `1e309`、大整数字符串）⇒ `InvalidProtocol`；
+  单个数值字段字符串数字、`NaN`/`Infinity`、`1e309`、`-0.0` 等 ⇒ 映射 `null` 或 `Stale`，不做隐式字符串转换；
+  解析器为纯函数，单元测试覆盖固件真实响应文本与异常文本（`tests` 列表见 M0）。
 
 ## 4. 界面设计
 
@@ -218,8 +246,11 @@ android/
     （经 §6.4 校验并在真机验证 OkHttp 能按该名解析）；否则回落应用配置/默认 `.local` 主机名由用户确认；
     ④ 不把 `serviceName`（`"ESP32-S3 Env Telemetry"` 是实例名，不是主机名）当主机名；
   - 发现列表可展示解析 IP 供人工排障，但不作为请求目标、不写入默认地址池；
-  - **真机验证门槛**：M4 必须在目标手机上实测“发现返回的主机名 / TXT 主机名 → OkHttp 实际请求成功”，
-    若厂商 ROM 无法解析 `.local`，界面提示并回退静态 NSC 白名单内的手输 IP（不自动用发现 IP）；
+  - **真机验证门槛**：**当前固件尚未提供 mDNS TXT `host=` 记录**（现固件 `mdns_service_add` 无 TXT）；
+    M4 前必须在**至少 2 台不同 Android 版本/厂商真机**上实测 `NsdManager` 发现、系统 DNS 与 OkHttp
+    能否解析 `esp32s3-env-[0-9a-f]{4}.local`；通过后才启用模式推导回填，否则只保留“默认/手输 `.local`
+    主机名 + 白名单 IP”路径；若厂商 ROM 无法解析 `.local`，界面提示并回退静态 NSC 白名单内的手输 IP
+    （不自动用发现 IP）；
   - 可选手输 IP 仅作静态白名单内的兜底（见下），DHCP 固定分配是便利项而非发现前置要求；
 - **组播锁**：Manifest 声明 `CHANGE_WIFI_MULTICAST_STATE`；发现期间按需获取
   `WifiManager.MulticastLock`（`try/finally` 保证释放，发现超时 5 s 自动停并释放）。
@@ -235,9 +266,10 @@ android/
 - **手动 IP 白名单边界**：Android NSC 为编译期静态资源，**无法运行时动态生成**；手输 IP 仅允许
   NSC 中显式列出的地址（默认 `192.168.1.5`，建议路由器给板卡做 DHCP 固定分配）。DHCP 换 IP 后
   使用 `.local` 访问，或重新构建更新 NSC 白名单；App 保存“最近成功地址”仅作界面便利，不绕过白名单。
-  **固件可选增强（推荐用于 M4 自动发现）**：在 mDNS `_http._tcp` 服务增加 TXT 记录
-  `host=esp32s3-env-xxxx.local`（不改 `/api/sensor` JSON 协议；App 优先读取 TXT 主机名并校验，
-  即使固件未升级也能按上述回退规则工作）。
+  **固件 TXT 状态（未落地）**：当前固件 mDNS `_http._tcp` 服务未带 TXT `host=` 记录；若 M4 要采用
+  “TXT 主机名优先”，需同步对固件 `main/http_telemetry.c` 做小改（`mdns_service_add` 增加 TXT
+  `host=esp32s3-env-xxxx.local`，不改 `/api/sensor` JSON 协议）并重编烧录验收；在未落地前，App 不假设
+  TXT 存在，按上述“`.local` 主机名（真机验证后）/白名单 IP”回退工作。
 
 ### 6.2 阈值提醒（每方向独立状态机）
 
@@ -306,58 +338,61 @@ android/
 - 权限：`INTERNET`、`ACCESS_NETWORK_STATE`、`CHANGE_WIFI_MULTICAST_STATE`、`POST_NOTIFICATIONS`；
 - 连接/读取超时各 3 s，失败不崩溃，按 §6.5 退避重试，连续失败在状态栏提示。
 
-### 6.5 轮询与生命周期（单一串行 actor，Stop/Restart 原子化）
+### 6.5 轮询与生命周期（desired-state reconcile 单一 actor）
 
-- 用 `SupervisorJob` + **唯一** `pollingJob`，所有生命周期/网络/地址事件统一转为命令，汇入同一个
-  **串行 actor**（同一 `Channel` 被单一 collector 按序消费，Stop 与 Restart 不会并发改状态）：
+- 用 `SupervisorJob` + **唯一** `pollingJob`；事件不直接当“命令”执行，而是更新**期望状态**后发一个
+  “reconcile 唤醒”信号（`Channel.CONFLATED` 只做唤醒，不承载语义，避免丢 Stop/Restart）：
   ```kotlin
-  sealed interface PollingCommand {
-      data object Stop : PollingCommand
-      data object Restart : PollingCommand
-  }
-  private val commands = Channel<PollingCommand>(Channel.CONFLATED)
-  private var epoch: Long = 0
+  private var lifecycleWanted = false     // STARTED=true / STOPPED=false（Stop 最高优先）
+  private var endpointEpoch = 0L          // 地址修改时 +1
+  private var backoffResetEpoch = 0L      // 网络恢复时 +1（清除当前退避）
+  private val wake = Channel<Unit>(Channel.CONFLATED)
+  private var runningEndpoint = -1L
+  private var runningBackoff = -1L
+  private var epoch = 0L
 
-  // init: 单一 actor 串行消费
-  // viewModelScope.launch { for (cmd in commands) apply(cmd) }
+  // 单一 actor 串行 reconcile
+  // viewModelScope.launch { for (u in wake) reconcile() }
 
-  private suspend fun apply(cmd: PollingCommand) {
-      pollingJob?.cancelAndJoin()            // 取消旧协程与 OkHttp Call
-      val nextEpoch = ++epoch                // Stop 也递增 epoch，使旧结果一律失效
-      if (cmd is PollingCommand.Restart) {
-          backoffReset()
-          pollingJob = viewModelScope.launch { pollLoop(nextEpoch) }
+  private suspend fun reconcile() {
+      if (!lifecycleWanted) {             // Stop 最高优先：无论排队顺序如何都先停
+          pollingJob?.cancelAndJoin(); pollingJob = null; epoch++; return
+      }
+      val needRestart = pollingJob == null ||
+          runningEndpoint != endpointEpoch || runningBackoff != backoffResetEpoch
+      if (needRestart) {
+          pollingJob?.cancelAndJoin()
+          val myEpoch = ++epoch
+          runningEndpoint = endpointEpoch
+          runningBackoff = backoffResetEpoch
+          pollingJob = viewModelScope.launch { pollLoop(myEpoch) }
       }
   }
-  private fun requestRestart() {
-      if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) commands.trySend(PollingCommand.Restart)
-  }
   ```
-- **原子性**：`STOPPED` 发送 `PollingCommand.Stop`（不是直接操作 `pollingJob`），由 actor 串行
-  `cancelAndJoin` + `epoch++` + 置空，保证即使有旧网络回调也无法在停止后重启轮询；
-  `STARTED` 仅在 `currentState >= STARTED` 时发送 `Restart`；
-- **命令合并**：`Channel.CONFLATED` 保留最新命令：若 Stop 后紧接 Restart，只执行 Restart；若 Restart 后
-  STOPPED，最终执行 Stop；并发触发（地址修改 + 网络恢复）合并为一次实际重启；
-- **网络回调门控**：`ConnectivityManager.NetworkCallback.onAvailable` 仅在
-  `lifecycle.currentState.isAtLeast(STARTED)` 时发送 `Restart`（清除退避计数、优先于退避）；
-  后台/灭屏期间的网络恢复不启动轮询，回到 `STARTED` 时再 `Restart`；
-- **旧请求隔离**：`pollLoop`/OkHttp 请求绑定 `myEpoch`，仅当 `myEpoch == epoch && isActive` 才允许
-  更新 UI/缓存/状态机；`cancelAndJoin` 时用 `suspendCancellableCoroutine` 调 `call.cancel()` 取消旧请求；
+- **原子性**：生命周期 `STARTED/STOPPED` 只更新 `lifecycleWanted` 并唤醒 actor；`STOPPED` 执行
+  `cancelAndJoin` + `epoch++` + 置空，旧网络回调/旧结果无法在停止后重启或回写；
+  网络 `onAvailable` 仅在前台（`currentState >= STARTED`）时 `backoffResetEpoch++` 并唤醒；
+- **合并语义**：`CONFLATED` 丢失中间唤醒不影响结果——actor 每次按最新 `lifecycleWanted`/`endpointEpoch`/
+  `backoffResetEpoch` 计算“应运行/应重启/应停止”，因此连续 Restart/Stop 不会丢语义；
+- **网络恢复优先**：`backoffResetEpoch` 变化触发重启并重置退避，优先于当前退避等待；
+- **旧请求隔离**：`pollLoop`/OkHttp 请求绑定 `myEpoch`，仅当 `myEpoch == epoch && isActive &&
+  lifecycleWanted` 才允许更新 UI/缓存/状态机；`cancelAndJoin` 时用 `suspendCancellableCoroutine`
+  调 `call.cancel()` 取消旧请求；
 - **串行**：同一时刻最多 1 个在途请求；`delay(nextInterval)` 在上一轮完全结束后计时
   （禁止固定 2 s 轮询与 3 s 超时叠加）；
 - **间隔**：成功 2 s；失败退避 `2 → 4 → 8 → 30 s`，成功后重置 2 s；
-- **触发源**：生命周期 `STARTED` → `Restart`；`STOPPED` → `Stop`；网络 `onAvailable`（前台）→ `Restart`；
-  地址修改（校验通过并保存）→ `Restart`；阈值修改 → 不重启轮询，仅触发状态机立即重估。
+- **触发源**：生命周期 `STARTED`/`STOPPED` 更新 `lifecycleWanted`；网络 `onAvailable`（前台）`backoffResetEpoch++`；
+  地址修改（校验通过并保存）`endpointEpoch++`；阈值修改 → 不重启轮询，仅触发状态机立即重估。
 
 ## 7. 里程碑与验收
 
 | 阶段 | 任务 | 验收标准 |
 |---|---|---|
-| **M0 骨架与安全基线（独立交付门槛）** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryModels/Client`（严格解析规则 §3）；`Endpoint` 校验；NSC 静态白名单；最小固定主机轮询与主页数值区；CI：push/PR 产出 `dev-debug`（`.dev` 包名，无需 release Secret）并跑 JVM 单测/lint，`app-v*` tag 才 `assembleRelease` 签名并校验证书/包名/versionCode | **真机同 Wi-Fi 侧载 dev 包打开 1–2 s 内显示温湿度/气压、`null` 显示 `--`、非白名单/带路径/畸形端口/公网地址被拒绝**；CI 单测通过、dev 包名 `com.tesla.envtelemetry.dev`；**未通过真机验收不得进入 M1** |
-| **M1 稳定态与轮询** | 唯一 `pollingJob` + 串行 actor（`PollingCommand Stop/Restart`、`CONFLATED` 合并、`cancelAndJoin` + epoch）；串行轮询 + 指数退避（2→4→8→30 s）；断线/陈旧状态；`STOPPED` 原子取消 OkHttp Call；`STARTED`/前台网络 `onAvailable`/地址修改发送命令；设置页改地址存 `SharedPreferences` | ESP32 断电显示断开/陈旧并按退避重试；恢复后 2 s 内回到正常；并发 Stop/Restart 无重叠请求、旧 epoch 结果不回写；单测覆盖重启/取消/STOPPED 竞态 |
+| **M0 骨架与安全基线（独立交付门槛）** | `android/` Gradle + Compose 工程（`libs.versions.toml` + Wrapper 锁定）；`TelemetryParser` 独立模型层（`ParseResult` §3）；`Endpoint` 校验；NSC 静态白名单；最小固定主机轮询+基本重试与主页数值区；CI：push/PR 产出 `dev-debug`（`.dev` 包名，无需 release Secret）并跑 JVM 单测/lint，tag 路径脚本就绪 | **真机同 Wi-Fi 侧载 dev 包打开 1–2 s 内显示温湿度/气压；`null` 显示 `--`；非白名单/带路径/畸形端口/公网地址被拒绝；ESP32 断电显示断开/陈旧、恢复后自动回到正常；dev 包 `com.tesla.envtelemetry.dev` 可与正式包（若已安装）共存**；**未通过真机验收不得进入 M1** |
+| **M1 稳定态与轮询** | 唯一 `pollingJob` + desired-state reconcile actor（`lifecycleWanted`/`endpointEpoch`/`backoffResetEpoch`，`CONFLATED` 只唤醒）；串行轮询 + 指数退避（2→4→8→30 s）；`STOPPED` 原子取消 OkHttp Call；`STARTED`/前台 `onAvailable`/地址修改唤醒 actor；设置页改地址存 `SharedPreferences`（dev/正式不共享） | 并发 Stop/Restart/网络恢复不丢 Stop 语义、无重叠请求、旧 epoch 不回写；单测覆盖 actor reconcile/取消/STOPPED 竞态；退后台停止、回前台立即一轮恢复 |
 | **M2 曲线** | `HistoryBuffer` 600 点（按 `uptime_ms`、回退/连续相等断点、无有效样本 >10 s 断点、字段独立有效位）+ `HistoryChart` Canvas + 阈值虚线 + 曲线切换 | 曲线随轮询滚动刷新；设备重启/断线恢复后出现断点不连线；单次 `uptime_ms` 相等不误断；无效字段正确断开；满 600 点覆盖最旧 |
 | **M3 提醒** | 高/低温独立状态机（边界 `>`/`<`、解除 `<= high-0.5`/`>= low+0.5`）、回差 0.5℃、独立冷却 5 分钟（`elapsedRealtime`）、阈值范围/交叉校验（`high-low ≥1.0℃`）、无效/陈旧不改状态、改阈值重估与通知规则（NORMAL→ACTIVE 受冷却约束）、`AlertNotifier` + 横幅 + JVM 单元测试 | 阈值设到当前温度以下可触发通知与横幅；边界值（等于阈值不激活、等于回差线解除）、回差/冷却/无效样本/陈旧样本/阈值冲突均单测覆盖；冲突保存被拒且保留旧配置；改阈值进入 ACTIVE 遵守冷却；拒绝通知权限仍显示横幅 |
-| **M4 发现与发布** | `NsdDiscovery`（`_http._tcp.` + MulticastLock best-effort，**只回填 TXT/有效 `.local` 主机名，不回填 IP**）+ 回退手输白名单 IP；固定 release keystore（仅 tag 路径要求 Secret，缺失/指纹不符 fail-closed）；`app-v*` tag 发布 Release（已签名 Release APK + `SHA256SUMS.txt` + 说明）；CI 发布门禁：tag 必须不存在、tag 提交 == 构建提交、versionCode > **所有已发布正式 `app-v*` Release 的最大值**、versionName 变化、tag 与 versionName 一致、证书/包名/versionCode 校验（查询失败 fail-closed 不清空）；密钥恢复演练 | **真机验证发现返回的 TXT 主机名 / `.local` 可被 OkHttp 实际请求**（失败则提示并回退手输白名单 IP），DHCP 换址仍可访问；Release 页面可直接下载安装；同签名 + versionCode 递增可覆盖安装；tag 已存在/漏增 versionCode 的发布 CI 失败；密钥恢复流程演练通过；文末真机验收项通过 |
+| **M4 发现与发布** | `NsdDiscovery`（`_http._tcp.` + MulticastLock best-effort；**固件 TXT 未落地，暂不依赖**；只回填真机验证过的 `.local` 主机名，不回填 IP）+ 回退手输白名单 IP（≥2 台真机验证 `NsdManager`/系统 DNS/OkHttp）；固定 release keystore（仅 tag 路径要求 Secret）；`app-v*` tag 发布 Release（已签名 Release APK + `SHA256SUMS.txt` + `release-meta.json`）；发布门禁脚本 `tools/check_android_release_gate.py`：同名 Release 不存在、分页查全部正式 Release 比 versionCode（取 meta，缺 meta fail-closed）、tag 提交==构建提交、证书/包名/versionCode/versionName/tag 校验、API 失败 fail-closed；仓库启用 tag 保护规则集/Release immutability；脚本 `--selftest` 覆盖无历史/重复 tag/版本相同或下降/API 失败/证书错/包名错/tag 提交不一致；密钥恢复演练 | **≥2 台真机验证 `.local` 可被 OkHttp 实际请求**（失败则提示并回退手输白名单 IP），DHCP 换址仍可访问；Release 页面可直接下载安装；同签名 + versionCode 递增可覆盖安装；门禁 `--selftest` 全过且并入 CI；重复发布/漏增版本/API 失败发布均被拦截；密钥恢复流程演练通过；文末真机验收项通过 |
 
 每个阶段独立交付、独立验收，**不允许用 CI 绿灯替代真机证据**；M0 真机验收通过前不进入 M1。
 工作量预估：M0–M4 约 **5–8 天**开发 + 真机联调（含网络安全配置、签名密钥管理与发布门禁、通知渠道、
@@ -375,31 +410,38 @@ android/
    合法保存后用最近有效温度立即重估；改阈值导致 `NORMAL→ACTIVE` 受该方向冷却约束（冷却中不重复通知但显示横幅）；
 5. 曲线持续更新、超过 600 点自动滚动，`pressure_kpa:null` 不显示错值；设备重启（`uptime_ms` 回退或连续相等）
    与无有效样本 >10 s 恢复后均出现断点不连线；单次 `uptime_ms` 相等不误断；
-6. 退后台发送 `Stop` 原子停止轮询（actor 内 `cancelAndJoin`+`epoch++`，旧网络回调无法在后台重启）；
-   `STARTED` 发 `Restart` 立即一轮恢复；前台 `onAvailable` 清除退避并 `Restart`；并发 Stop/Restart 由
-   `CONFLATED` 通道串行处理，旧 epoch 请求不回写；地址修改与网络恢复同时触发只产生一次实际请求；
-7. JSON 严格解析（单测）：`v!=1`/`uptime_ms` 非非负整数 ⇒ 整条无效；缺失字段/字符串数字/`NaN`/`Infinity`/
-   溢出 ⇒ `null`；`-0.0` 规范化为 `0.0`；缺有效位/年龄字段 ⇒ 标陈旧且不进阈值引擎；
+6. 退后台/`STOPPED` 由 desired-state reconcile actor 原子停止（`lifecycleWanted=false`、`cancelAndJoin`、
+   `epoch++`；旧网络回调无法在后台重启）；`STARTED` 立即恢复一轮；前台 `onAvailable` 通过
+   `backoffResetEpoch++` 清退避优先重启；连续 Restart/Stop 由 reconcile 计算最终状态不丢 Stop 语义；
+   旧 epoch 请求不回写；地址修改与网络恢复同时触发只产生一次实际请求；
+7. JSON 独立模型层 `ParseResult`（单测）：`v!=1`/`uptime_ms` 非非负整数 ⇒ `InvalidProtocol` 整条无效；
+   缺失字段/字符串数字/`NaN`/`Infinity`/`1e309`/溢出 ⇒ `null` 或 `Stale`；`-0.0` 规范化为 `0.0`；
+   缺有效位/年龄字段 ⇒ `Stale` 不进阈值引擎；不依赖隐式字符串转换；
 8. 普通 push/PR 构建上传 `dev` 包（`applicationId=com.tesla.envtelemetry.dev`、`versionName` 带 `-dev`、
-   debug 签名，无需 release Secret），可与正式包同机共存；`app-v*` tag 才构建已签名 Release APK
-   （`com.tesla.envtelemetry`）并生成 GitHub Release（+ SHA256SUMS）；发布门禁：tag 不存在、tag 提交==构建提交、
-   证书指纹==Secret 期望值、包名固定、versionCode **大于所有已发布正式 Release**、versionName 变化、
-   tag 与 versionName 一致、Release/tag 查询失败 fail-closed；同签名可覆盖安装升级；
-9. 自动发现：同一局域网可发现 `esp32s3-env-*` 服务；优先使用固件 TXT `host=<hostname>.local`，
-   无 TXT 时只接受经校验的 `.local` 主机名（不回填发现 IP）；**真机实测该主机名可被 OkHttp 实际请求**，
-   失败则提示并回退 NSC 白名单内手输 IP；DHCP 换址后仍可访问；
+   debug 签名，无需 release Secret），可与正式包同机共存（**但不共享 SharedPreferences 数据**，需各自设置）；
+   **仅 `push` tag `app-v*`** 才构建已签名 Release APK（`com.tesla.envtelemetry`）并生成 GitHub Release
+   （+ SHA256SUMS + `release-meta.json`）；`workflow_dispatch` 仅 dry-run 不建 Release；
+   发布门禁：同名 Release 必须不存在（tag 触发时已存在，不再检查“tag 不存在”）、tag 提交==构建提交、
+   证书指纹==Secret 期望值、包名固定、分页查询**所有已发布正式 `app-v*` Release**（过滤 draft/pre-release，
+   从 meta 取 versionCode，缺 meta fail-closed）且 versionCode 更大、versionName 变化、tag 与 versionName 一致、
+   API 查询失败 fail-closed；**tag 保护规则集禁止删除/重建同名 tag + Release immutability** 一次性配置到位；
+   门禁脚本 `tools/check_android_release_gate.py --selftest` 覆盖无历史/重复发布/版本相同或下降/API 失败/
+   证书错/包名错/tag 提交不一致并纳入 CI；同签名可覆盖安装升级；
+9. 自动发现：同一局域网可发现 `esp32s3-env-*` 服务；**现存固件未带 mDNS TXT `host=`**，App 不依赖 TXT；
+   ≥2 台不同 Android 版本/厂商真机实测 `NsdManager`/系统 DNS/OkHttp 能解析 `.local` 后才启用回填；
+   只回填校验过的 `.local` 主机名（不回填发现 IP）；失败则提示并回退 NSC 白名单内手输 IP；DHCP 换址后仍可访问；
 10. 安全校验：非白名单地址（公网域名/IP、file://、含路径/查询/用户名密码、畸形端口、非 80 端口）被拒绝；
     重定向禁用、代理禁用；
 11. 密钥管理：离线加密双备份可恢复；keystore/密码不入库不入日志；缺 Secret 只在 tag 发布路径 fail-closed；
     证书指纹/有效期/包名记录在文档；无“吊销”表述，泄露按新 `applicationId` 处置；
 12. 真机覆盖：至少 2 种 Android 版本或厂商机型（前台/后台切换、断网重连、通知权限拒绝/允许、升级安装、
-    dev/release 共存切换）。
+    dev/release 共存切换与配置独立）。
 
 ## 9. 默认参数
 
 | 参数 | 默认值 | 备注 |
 |---|---|---|
-| 轮询周期 | 2 s（串行，成功后计时） | 失败退避 2→4→8→30 s，成功后重置；生命周期/网络/改地址走 `Stop/Restart` 串行 actor |
+| 轮询周期 | 2 s（串行，成功后计时） | 失败退避 2→4→8→30 s，成功后重置；生命周期/网络/改地址走 desired-state reconcile actor |
 | 高温阈值 | 30.0 ℃ | 设置页可改；范围 `[-40,85]℃` |
 | 低温阈值 | 5.0 ℃ | 设置页可改；范围 `[-40,85]℃` |
 | 阈值校验 | `high - low ≥ 1.0 ℃`（2×回差） | 不合法拒保存、保留旧配置 |
@@ -407,8 +449,8 @@ android/
 | 通知冷却 | 5 分钟/方向，独立计时 | `elapsedRealtime` 单调时钟 |
 | 历史点数 | 600（≈20 min） | 内存环形缓冲；断点：`uptime_ms` 回退/连续相等 或 无有效样本 >10 s |
 | 默认主机 | `esp32s3-env-5bf8.local` | 结构化端点 http/80；NSC 静态白名单含 `.local` 与 `192.168.1.5`；发现只回填 `.local` 不回填 IP |
-| 签名 | 固定 release keystore（仅 `app-v*` 发布要求 Secret，缺失/指纹不符 fail-closed） | 密钥离线双备份、泄露换 applicationId（无吊销机制）；dev 构建 `applicationIdSuffix=.dev`/`versionNameSuffix=-dev` + debug key，与正式包共存 |
-| 发布构建 | 仅 `app-v*` tag：`assembleRelease`（签名 Release APK） | CI 门禁：tag 不存在、tag 提交==构建提交、versionCode 大于所有已发布正式 Release、versionName 变化、tag/证书/包名一致；查询失败 fail-closed；push/PR 只发 dev 包 |
+| 签名 | 固定 release keystore（仅 `app-v*` 发布要求 Secret，缺失/指纹不符 fail-closed） | 密钥离线双备份、泄露换 applicationId（无吊销机制）；dev 构建 `applicationIdSuffix=.dev`/`versionNameSuffix=-dev` + debug key，与正式包共存但 SharedPreferences 独立 |
+| 发布构建 | 仅 `push` tag `app-v*`：`assembleRelease`（签名 Release APK）；`workflow_dispatch` 仅 dry-run | CI 门禁：同名 Release 不存在、tag 提交==构建提交、分页查全部正式 Release 的 release-meta.json 且 versionCode 更大（缺 meta/API 失败 fail-closed）、versionName 变化、tag/证书/包名一致；tag 保护规则+Release immutability；push/PR 只发 dev 包 |
 | 版本 | `versionCode` 每次发布 +1，`versionName` 语义化 | `libs.versions.toml` + Gradle Wrapper 锁定 |
 | 后台提醒 | 不做（仅前台） | 如需要列为 v2 前台服务 |
 
