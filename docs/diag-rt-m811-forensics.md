@@ -436,4 +436,27 @@ if (seq_after != seq_snapshot || tmp.seq != seq_snapshot) → 重试/计数
 - 长期边界（记录不修）：uint32 序号约 478 天 @104 帧/s 回绕，回绕到 0 的该拍被当作
   「尚无数据」跳过，下一次发布恢复；64 槽位整除 2^32，槽位映射不错位。
 - 后续如需修改 `imu_source` 发布/读取逻辑或新增 Blood 集成，视作新里程碑，
-  须重跑发布窗口注入与常规板测；Blood 仍维持独立组件验证（未接入正式固件）。
+  须重跑发布窗口注入与常规板测。（历史表述：封存时 Blood 仍维持独立组件验证；
+  当前正式固件已默认接入 Blood 影子旁路，见 `docs/blood-shadow-bypass.md`。）
+
+---
+
+## M8-1.4.1 后续设计红线与语义说明（2027-01-02 审计补充；FIFO 逻辑保持冻结）
+
+1. 🔴 **无锁环形缓冲的单核约束（长期红线）**：`imu_source_task`（生产者，core1 / prio 2）
+   与 `sensor_display_task`（`imu_source_get_latest()` 唯一消费者，core1 / prio 3）
+   **必须同核固定在 APP_CPU（core1）**。该协议依赖「高优先级读者可抢占低优先级写者、
+   但两者不在不同 CPU 上并发访问同一槽位」；高优先级读者通过 `s_write_seq` 已提交序号
+   快照 + 双重校验避免读到撕裂帧。将来若确需跨核，必须重新设计槽位访问协议
+   （原子/双缓冲/自旋锁），**不能直接沿用当前普通结构体复制方案**。
+2. **时间戳语义**：`imu_sample_t.timestamp_us` 是 `ring_publish()` 时的**软件发布时刻**
+   （`esp_timer_get_time()`），**不是 LSM6DS3 硬件采样时刻**；`sensor_app.c` 的
+   `IMU_SAMPLE_STALE_US=1500 ms` 与 `seq` 新鲜度判据均以软件发布为基准，仅用于判断
+   「多久没有新发布」，不得据此推算传感器物理采样抖动或 ODR 精度。硬件 FIFO ODR
+   存在 ST 数据手册 Rev8（104 Hz）与 AN4650（100 Hz）文档口径差异，已在 §M8-1.3 并列记录。
+3. **uint32 序号回绕自动模型校验**：`tools/test_imu_seq_wrap.py --selftest`
+   （已纳入 6 项提交前离线自检与 CI `tool-selftest`）以模型方式检验
+   `idx = (seq_snapshot - 1) % 64` 与 `out->seq == seq_snapshot` 双重校验在
+   `2^32` 回绕邻域的行为；边界结论仍按封存记录：回绕到 0 的该拍被当作「尚无数据」
+   跳过一次，下一拍恢复，64 槽位整除 `2^32` 不错位。该脚本校验的是发布/选取算法模型，
+   不替代实板 C 代码回归。

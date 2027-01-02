@@ -72,8 +72,25 @@ typedef struct {
     uint8_t raw_g15;           /**< GPIO15 实时电平 0/1 */
 } ec11_snapshot_t;
 
+/** EC11 事件队列与大步丢弃可观测统计（2027-01-02 审计；只读快照）。
+ *  event_drop_count>0 表示「事件已产生但消费端未及时取走」，可与
+ *  「按键未触发」区分；step_drop_large_* 用于实测快旋时 PROBE_MAX_STEP_DELTA
+ *  是否误丢有效旋转（阈值暂保持 8 不变）。 */
+typedef struct {
+    uint32_t publish_count;          /**< 成功入队的 SW 语义事件数 */
+    uint32_t drop_count;             /**< 队列满被丢弃的事件数 */
+    uint32_t queue_depth;            /**< 当前队列深度（诊断近似值） */
+    uint32_t queue_max_depth;        /**< 历史最大队列深度（上限 PROBE_EVT_QUEUE_LEN） */
+    int64_t last_event_us;           /**< 最近一次成功发布的 esp_timer 时刻（0=从未） */
+    uint32_t step_drop_large_count;  /**< |delta|>PROBE_MAX_STEP_DELTA 被丢弃的拍数 */
+    uint32_t step_drop_large_abs_max;/**< 被丢弃的最大 |delta| */
+} ec11_event_stats_t;
+
 /** 由 main.c 在 app_main 里调用一次；失败降级不 abort。 */
 void ec11_probe_start(void);
+
+/** 拷出事件队列/大步丢弃统计（临界区一次结构体赋值；不在 ISR 中调用）。 */
+void ec11_probe_get_event_stats(ec11_event_stats_t *out);
 
 /** 拷出当前快照（临界区内一次结构体赋值；供普通任务调用，本项目固定由
  *  sensor_display_task 使用；不要在 ISR 里调用）。 */

@@ -6,9 +6,9 @@
 > - 机器事实源：构建产物 `build/EVIDENCE_IDENTITY.json`（Release/CI 为 `dist/EVIDENCE_IDENTITY.json`，
 >   由 `tools/evidence_identity.py` 自动生成 commit/ELF/BIN/libblood 哈希与发布开关），
 >   下方哈希仅为 2027-01-02 快照，若与该文件不一致以该文件为准。
-> - 当前提交：`924ef54`（2027-01-02，后续推进以 `git log` 为准）
-> - 实测 ELF：`c01c9424d0c9b1e597cf5ae5f0583cd11266e54a45dbaaf50a1d4e7f8d7e217a`
-> - 实测 BIN：`5bb66761852b4f6868de28428b0585d729b66bbb1beb0bd8f3e4a636e910b7ed`
+> - 当前提交：本轮微调提交（由 `924ef54` 推进，精确 SHA 见 `git log -1`）
+> - 实测 ELF：`b4babacf89c9ec51752d7ef2fdfb2df924fde865ef82e8125cf7dbf19dcab009`
+> - 实测 BIN：`3ebee566985c683de842499fa0de37b71d7117c876ef63476b1044503985cac8`
 > - `libblood.a`：`e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a`
 > - 证据有效范围：✅ Blood 工具链 + M0–M7 / Map / 影子旁路单项板测；✅ EC11 纯 C 重写与按钮/旋钮真人实测；
 >   ❌ 24–72 h 整机长稳、AP 断电/NTP 恢复、弱信号（**当前固件未做**，见 `docs/stability-acceptance.md`）

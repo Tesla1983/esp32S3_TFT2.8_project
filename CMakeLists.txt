@@ -50,7 +50,7 @@ message(STATUS "LoRa/Blood 调度参数：APP_LORA_CORE=${APP_LORA_CORE} "
 project(esp32S3_TFT2.8_project)
 
 # 2027-01-02：本地提交钩子提醒（不自动改 git 配置，仅构建期提示）。
-# 每次 commit 自动跑 5 项离线 --selftest（与 CI tool-selftest 同套）：
+# 每次 commit 自动跑 6 项离线 --selftest（与 CI tool-selftest 同套）：
 #   python tools/install_hooks.py && python tools/install_hooks.py --check
 find_package(Git QUIET)
 if(GIT_FOUND)

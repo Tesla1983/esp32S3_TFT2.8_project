@@ -7,7 +7,9 @@
  *  - 所有 Blood 导出调用都在 Executor 任务里执行，天然串行，不再需要业务模块
  *    各自管理全局互斥量；业务任务通过请求队列 + 完成信号量提交并等待结果。
  *  - 固定槽位池（静态内存）+ 固定请求队列，队列满时提交方阻塞（背压），Executor
- *    始终在消费，不会死锁；不在运行时 malloc。
+ *    始终在消费，不会死锁；无逐帧资源创建，不在运行时 malloc。
+ *    注：队列/完成信号量/Executor 任务本身在 init 时用 FreeRTOS 动态创建接口
+ *    一次性建立（非全部静态 RTOS 对象），详见 docs/blood-shadow-bypass.md 口径说明。
  *  - 每个任务用 blood_bridge_call() 包裹：trap 被捕获为 job 失败（记录 kind），
  *    清 latch 后继续服务下一个请求，不会整机 panic。
  */

@@ -40,6 +40,8 @@ jobs:
         run: python tools/render_release_body.py --selftest
       - name: evidence_identity.py --selftest
         run: python tools/evidence_identity.py --selftest
+      - name: test_imu_seq_wrap.py --selftest
+        run: python tools/test_imu_seq_wrap.py --selftest
 
   # ── 固件构建（ESP-IDF v6.1 官方容器，与本地验证工具链一致）───────────────
   build:

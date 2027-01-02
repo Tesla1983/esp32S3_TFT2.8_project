@@ -1,8 +1,22 @@
-# 嵌入式环境监测与显示系统
+# ESP32-S3 嵌入式环境监测与显示系统（主版本）
 
 ## 📖 项目概述
 
-本项目是一个基于微控制器的环境数据采集与TFT屏幕可视化系统。系统通过温湿度/气压传感器实时采集环境数据，并驱动2.8寸彩色TFT屏幕进行直观显示，同时支持板载RGB指示灯状态反馈。
+本项目是 ESP32-S3（ESP-IDF v6.1，TFT 2.8" 240×320）上的实时环境/姿态监测与多屏显示系统，
+采用工业级绿光 CRT/LED 单色终端风 UI，支持板载 WS2812 状态指示。
+
+**正式功能（默认编译）**
+- 温湿度（AHT20）/ 气压（BMP280）采集、LSM6DS3 六轴姿态与 FIFO 100 Hz 采集（无锁单核环 + 序号快照）；
+- Wi-Fi STA + NTP 授时 + 退避重连，三级看门狗 + 应用心跳假活检测，ringlog/errlog/diag/心跳/黑匣子；
+- LoRa / TP1110-MK20（UART1，帧协议 v1 + 停止-等待 ARQ，与 RA6E2 对端定向通信）；
+- EC11 旋钮常驻输入服务（PCNT 四倍频 + 静态 core1/prio2 任务、LVGL encoder indev、③ 测试屏）；
+- Blood 影子旁路（`APP_LORA_SHADOW=1`）：C 主线保持权威解析，Blood 0.0.28 在独立 Executor 中旁路差分并异常熔断，
+  `-DAPP_LORA_SHADOW=0` 可完全关闭（OFF 回归验证无 Blood 符号）。
+
+**诊断/测试功能与证据体系**
+- ③ EC11 测试屏（`APP_EC11_TEST=1`）、④ LoRa 信息屏（`APP_LORA_TEST=1`）、SELFTEST 分歧桶注入；
+- 自动化：CI 发布开关单一来源、5 项离线 `--selftest` 提交钩子、配置门禁、Release 正文模板与
+  `EVIDENCE_IDENTITY.json` 证据身份固化；整机长稳验收边界见 `docs/stability-acceptance.md`。
 
 **✨ 关键特性：**
 
@@ -33,9 +47,10 @@ python tools/install_hooks.py --check  # 应输出 GIT_HOOKS: OK
 git config --get core.hooksPath        # 应输出：tools/git-hooks
 ```
 
-启用后每次 `git commit` 自动运行与 CI `tool-selftest` 同套的 5 项离线自检
+启用后每次 `git commit` 自动运行与 CI `tool-selftest` 同套的 6 项离线自检
 （`soak_check.py` / `soak_24h.py` / `check_build_config.py` / `render_release_body.py` /
-`evidence_identity.py` 的 `--selftest`，约 3.6 s），任一失败即阻止提交；不碰串口/硬件/网络。
+`evidence_identity.py` / `test_imu_seq_wrap.py` 的 `--selftest`，约 4 s），
+任一失败即阻止提交；不碰串口/硬件/网络。
 构建配置期若检测到未启用，CMake 也会打印提醒。
 
 ### 📦 固件自动构建与发布（GitHub Actions / Releases）
@@ -46,8 +61,9 @@ git config --get core.hooksPath        # 应输出：tools/git-hooks
   `identity.txt`、`EVIDENCE_IDENTITY.json` / `.md`、`SHA256SUMS.txt`）作为 Actions Artifact 上传。
 - 推送 `v*` / `fw-*` 标签（或在 Actions 页面 `workflow_dispatch` 填写 `release_tag`）会创建
   GitHub Release，可直接下载固件整包（烧录 `write_flash 0x0 <merged.bin>`）与源码包；
-  同一工作流还会跑 5 项离线自检（`soak_check.py` / `soak_24h.py` /
-  `check_build_config.py` / `render_release_body.py` / `evidence_identity.py --selftest`）。
+  同一工作流还会跑 6 项离线自检（`soak_check.py` / `soak_24h.py` /
+  `check_build_config.py` / `render_release_body.py` / `evidence_identity.py` /
+  `test_imu_seq_wrap.py --selftest`）。
 - CI 产物使用占位凭据（不含真实 WiFi/MQTT 凭据），仅用于公开可复现构建；CI 绿灯不代表整机稳定性验收通过。
 
 | 层级         | 机制                                          | 作用                      |

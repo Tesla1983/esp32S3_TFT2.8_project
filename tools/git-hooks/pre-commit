@@ -21,7 +21,8 @@ for script in \
     tools/soak_24h.py \
     tools/check_build_config.py \
     tools/render_release_body.py \
-    tools/evidence_identity.py; do
+    tools/evidence_identity.py \
+    tools/test_imu_seq_wrap.py; do
     if ! out="$("$PY" "$script" --selftest 2>&1)"; then
         echo "$out" >&2
         echo "[pre-commit] FAIL: $script --selftest" >&2
@@ -30,4 +31,4 @@ for script in \
     echo "[pre-commit] OK  $script --selftest"
 done
 
-echo "[pre-commit] 5/5 --selftest PASS"
+echo "[pre-commit] 6/6 --selftest PASS"

@@ -1,8 +1,18 @@
-# Blood 真实 LoRa 接收链影子旁路设计方案（M8-1.5 预备）
+# Blood 真实 LoRa 接收链影子旁路（M8-1.5；已正式接入）
 
-> 状态：**设计基线（已按 2027-01-01 复审意见修订）**；S0（开关+空 stub+调用点接入）已实现，
-> S1A 起待 LoRa 硬件链路就绪后实施。当前正式基线：C 主线 ELF `014523f9…`（M8-1.4.1 封存），
-> Blood 版本锁 0.0.28，不进入正式固件。
+> ⚠️ **当前状态（2027-01-02，权威；下文 §1–§14 为设计阶段历史记录，§15 起为落地记录）**：
+> - **正式构建默认启用 Blood Shadow**：根 `CMakeLists.txt` 中 `APP_LORA_SHADOW=1`、
+>   `APP_LORA_TEST=1`、`APP_LORA_CORE=1`（构建开关唯一来源见 `.github/workflows/firmware.yml`
+>   的 `FIRMWARE_FLAGS` 与 `build/EVIDENCE_IDENTITY.json`）。
+> - **C 仍是 LoRa 权威解析与业务路径**：解析、ACK/REQ、统计、状态机完全不变；
+>   Blood 仅作旁路差分验证，绝不阻塞 UART 与 C 主线。
+> - **Blood 仅在独立 Executor 中运行**：core1 / prio 2 / 12288 B，固定容量请求槽位，
+>   无逐帧资源创建；异常只熔断影子，不影响 C 路径。
+> - **可通过 `-DAPP_LORA_SHADOW=0` 完全关闭**；OFF 回归构建不链接 `libblood.a`、
+>   ELF 中无 Blood / lora_shadow 符号（见 `tools/verify_off_no_blood.py` 与 CI `off-regression`）。
+> - Blood 版本锁 0.0.28（#905363dd）；`std.Map` 已由 `321dd24` 修复。
+> - 历史记录：S0 阶段曾以 C 主线 ELF `014523f9…`（M8-1.4.1 封存）为基线、Shadow 默认 OFF；
+>   该表述已被 §15「ON 候选接入正式固件」取代，不再作为现状判据。
 
 ## 1. 目标与不变量
 
@@ -11,7 +21,7 @@
 - C 路径（解析、ACK/REQ 处理、统计、响应）**保持权威且行为不变**；
 - 影子旁路**绝不阻塞** UART 接收 / `lora_task` / ISR；队列满即丢弃并计数；
 - 影子自身故障（队列满、trap、Executor 停摆、初始化失败）只影响影子并可见；
-- 编译开关 `APP_LORA_SHADOW` 默认 `0`（OFF），OFF 构建不引入 Blood 链接或符号。
+- 编译开关 `APP_LORA_SHADOW` **当前默认 `1`（ON，2027-01-01 S3 起）**；设 `0` 时 OFF 构建不引入 Blood 链接或符号。
 
 ## 2. 现有链路与注入点（精确语义）
 
@@ -454,7 +464,10 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 - 静态 RAM 增量解释（+9,328 B bss）：影子静态队列 `s_q_storage` 2,496 B（16×156 B）
   + 消费者静态任务栈 `s_task_stack` 4,096 B + Blood 运行时 TLS/root 1,536 B
   （`__blood_rt_root` 1,024 + `__blood_rt_tls` 512）≈ 8,128 B，其余 ~1.2 KB 为
-  Executor 静态槽位/队列/信号量/统计与 lora_shadow 统计、C 干扰统计静态变量。
+  Executor 固定容量槽位/统计与 lora_shadow 统计、C 干扰统计静态变量。
+  🔴 口径说明（2027-01-02 审计）：Executor 的**请求槽位**是静态数组，但队列/信号量/任务
+  在初始化阶段由 `xQueueCreate()` / `xSemaphoreCreateBinary()` / `xTaskCreatePinnedToCore()`
+  动态创建（仅一次，非逐帧）；因此准确表述是「固定容量、无逐帧资源创建」，不是「全部 RTOS 对象静态化」。
 - 运行时堆（稳态）：OFF `int=88K(块31K) psram=7357K`；ON `int=65K(块31K) psram=7355K`
   ⇒ 内部堆差 ~23 KB（Executor 12,288 B 任务栈+TCB、队列、信号量、Blood 运行时分配），
   PSRAM 差 ~2 KB；两者历史最低均为 `int=62,871 B / 块 31,744 B`（不跌落，无泄漏迹象）。

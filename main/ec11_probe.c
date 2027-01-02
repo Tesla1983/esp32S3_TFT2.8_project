@@ -63,6 +63,14 @@ static ec11_route_t s_route = EC11_ROUTE_LEGACY;
 static uint32_t s_take_calls;      /* 诊断：take_steps 调用次数 */
 static uint32_t s_steps_consumed;  /* 诊断：累计消费步数 */
 static bool s_sw_press_latch;      /* SW 按下粘性锁存（补一帧 PRESSED） */
+/* 事件队列与大步丢弃观测（2027-01-02 审计；均受 s_mux 保护） */
+static uint32_t s_evt_pub;
+static uint32_t s_evt_drop;
+static uint32_t s_evt_qdepth;
+static uint32_t s_evt_qmax;
+static int64_t s_last_evt_us;
+static uint32_t s_step_drop_large;
+static uint32_t s_step_drop_large_max;
 
 /* ── 采集任务静态 TCB / 栈（启动时分配一次，不使用动态堆）── */
 static StaticTask_t s_probe_tcb;
@@ -99,9 +107,25 @@ static const char *evt_name(ec11_event_t e) {
 const char *ec11_probe_event_name(ec11_event_t evt) { return evt_name(evt); }
 
 static void publish_event(ec11_event_t e) {
-    if (s_evt_q != NULL) {
-        (void)xQueueSend(s_evt_q, &e, 0); /* 队列满则丢弃，绝不阻塞采集任务 */
+    if (s_evt_q == NULL) {
+        return;
     }
+    /* 队列满则丢弃，绝不阻塞采集任务；返回值必须计入观测，
+       否则无法区分「按键没触发」与「事件触发了但消费端没及时取走」。 */
+    const BaseType_t ok = xQueueSend(s_evt_q, &e, 0);
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    if (ok == pdTRUE) {
+        s_evt_pub++;
+        s_evt_qdepth++;
+        if (s_evt_qdepth > s_evt_qmax) {
+            s_evt_qmax = s_evt_qdepth;
+        }
+        s_last_evt_us = now;
+    } else {
+        s_evt_drop++;
+    }
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* 在 poll 任务内兑现复位请求：clear 与 count 采样串行，避免产生虚假大 delta。 */
@@ -194,6 +218,13 @@ static void probe_tick(int64_t now) {
         } else {
             s_step_accum = next;
         }
+    } else if (delta != 0) {
+        /* |delta|>8：保留阈值不动，但记录丢弃统计，供快旋实测判断是否误伤有效计数。 */
+        const uint32_t abs_d = (delta < 0) ? (uint32_t)(-delta) : (uint32_t)delta;
+        s_step_drop_large++;
+        if (abs_d > s_step_drop_large_max) {
+            s_step_drop_large_max = abs_d;
+        }
     }
     s_snap.raw_g5 = (uint8_t)lv5;
     s_snap.raw_g6 = (uint8_t)lv6;
@@ -249,11 +280,22 @@ static void probe_heartbeat(uint32_t beat) {
     take_calls = s_take_calls;
     steps_consumed = s_steps_consumed;
     portEXIT_CRITICAL(&s_mux);
+    ec11_event_stats_t es;
+    ec11_probe_get_event_stats(&es);
+    const uint32_t evt_age_ms = es.last_event_us
+        ? (uint32_t)((esp_timer_get_time() - es.last_event_us) / 1000)
+        : 0u;
     ESP_LOGI(TAG,
              "任务栈高水位 = %u B | 输入服务：read_cb 取步数 %u 次 / 累计消费 %u 步 / 路由 %s",
              (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
              (unsigned)take_calls, (unsigned)steps_consumed,
              (ec11_probe_get_route() == EC11_ROUTE_LVGL) ? "LVGL" : "LEGACY");
+    ESP_LOGI(TAG,
+             "事件队列：pub=%u drop=%u qmax=%u qnow=%u last=%ums | 大步丢弃=%u(max=%u)",
+             (unsigned)es.publish_count, (unsigned)es.drop_count,
+             (unsigned)es.queue_max_depth, (unsigned)es.queue_depth,
+             (unsigned)evt_age_ms, (unsigned)es.step_drop_large_count,
+             (unsigned)es.step_drop_large_abs_max);
 }
 
 static void probe_task(void *arg) {
@@ -290,7 +332,32 @@ bool ec11_probe_poll_event(ec11_event_t *out_evt) {
     if (s_evt_q == NULL || out_evt == NULL) {
         return false;
     }
-    return xQueueReceive(s_evt_q, out_evt, 0) == pdTRUE;
+    const BaseType_t got = xQueueReceive(s_evt_q, out_evt, 0);
+    if (got == pdTRUE) {
+        portENTER_CRITICAL(&s_mux);
+        if (s_evt_qdepth > 0) {
+            s_evt_qdepth--;
+        }
+        portEXIT_CRITICAL(&s_mux);
+    }
+    return got == pdTRUE;
+}
+
+void ec11_probe_get_event_stats(ec11_event_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&s_mux);
+    *out = (ec11_event_stats_t){
+        .publish_count = s_evt_pub,
+        .drop_count = s_evt_drop,
+        .queue_depth = s_evt_qdepth,
+        .queue_max_depth = s_evt_qmax,
+        .last_event_us = s_last_evt_us,
+        .step_drop_large_count = s_step_drop_large,
+        .step_drop_large_abs_max = s_step_drop_large_max,
+    };
+    portEXIT_CRITICAL(&s_mux);
 }
 
 void ec11_probe_reset(void) {
