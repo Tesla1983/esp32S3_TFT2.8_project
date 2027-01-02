@@ -170,7 +170,10 @@ class NsdDiscovery(
 
                 override fun onServiceResolved(info: NsdServiceInfo) {
                     val name = info.serviceName ?: return
-                    val trusted = trustedHostName(info.hostName)
+                    // 方案 §6.1：经 InetAddress 取主机名（Android 常返回 IP 字面量，
+                    // 由 trustedHostName 的 .local + Endpoint 校验自然过滤），不依赖 API 34+ 的
+                    // NsdServiceInfo.hostName。
+                    val trusted = trustedHostName(info.host?.hostName)
                     val ips = displayIpsOf(info)
                     synchronized(mutex) {
                         if (stopped) return
