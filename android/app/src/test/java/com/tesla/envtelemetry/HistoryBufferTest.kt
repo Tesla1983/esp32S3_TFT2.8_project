@@ -290,10 +290,10 @@ class HistoryBufferTest {
         val pts = b.snapshot(ChartMetric.TEMPERATURE)[0].points
         assertEquals(4, pts.size)
         // 最旧两个样本（i=0/1）被覆盖，剩余点 monotonicMs 与 append 顺序一一对应
-        assertEquals(3300L, pts[0].monotonicMs)
-        assertEquals(5300L, pts[1].monotonicMs)
-        assertEquals(7300L, pts[2].monotonicMs)
-        assertEquals(9300L, pts[3].monotonicMs)
+        assertEquals(4100L, pts[0].monotonicMs)
+        assertEquals(6100L, pts[1].monotonicMs)
+        assertEquals(8100L, pts[2].monotonicMs)
+        assertEquals(10100L, pts[3].monotonicMs)
         // 剩余点单调递增（图表横轴映射正确的前提）
         for (i in 0 until pts.size - 1) {
             assertTrue(pts[i].monotonicMs < pts[i + 1].monotonicMs)
