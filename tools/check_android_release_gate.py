@@ -5,7 +5,8 @@
 设计：
 - 纯逻辑核心 + 注入式 API fetcher（输入结构化数据，不直接依赖网络），离线可测；
 - `--selftest` 用内置夹具离线跑全部正例与负例（§2 第 7 点），退出码 0=全过、1=有失败；
-- 门禁任何 API 失败/限流/缺资产/缺清单条目/格式错/SHA 不符 ⇒ fail-closed（不降级、不跳过）；
+- 门禁任何 API 失败/限流/缺资产（meta/APK/SHA256SUMS）/缺清单条目/格式错/SHA 不符
+  ⇒ fail-closed（不降级、不跳过）；
 - 只用 Python 标准库；token 仅经环境变量 GITHUB_TOKEN 注入，本文件不含任何凭据。
 
 CLI（CI 用，门禁在创建 Release 之前执行）：
@@ -32,9 +33,12 @@ TAG_PREFIX = "app-v"
 PACKAGE_NAME = "com.tesla.envtelemetry"
 PER_PAGE = 100
 META_ASSET_NAME = "release-meta.json"
+APK_ASSET_NAME = "app-release.apk"
+SUMS_ASSET_NAME = "SHA256SUMS.txt"
 META_FIELDS = ("versionCode", "versionName", "tag", "commit", "certSha256", "packageName")
 MANIFEST_FIELDS = ("tag", "versionCode", "versionName", "commit",
-                   "certSha256", "packageName", "metaSha256")
+                   "certSha256", "packageName", "metaSha256",
+                   "apkSha256", "checksumsSha256")
 SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TAG_RE = re.compile(r"^app-v.+$")
@@ -191,6 +195,9 @@ def validate_manifest_entry(entry):
         raise MetaError("清单条目 packageName 非法")
     if not isinstance(entry["metaSha256"], str) or not HEX64_RE.match(entry["metaSha256"].lower()):
         raise MetaError("清单条目 metaSha256 格式错误")
+    for field in ("apkSha256", "checksumsSha256"):
+        if not isinstance(entry[field], str) or not HEX64_RE.match(entry[field].lower()):
+            raise MetaError("清单条目 %s 格式错误" % field)
     return {
         "tag": tag,
         "versionCode": code,
@@ -199,6 +206,8 @@ def validate_manifest_entry(entry):
         "certSha256": norm_cert(entry["certSha256"]),
         "packageName": entry["packageName"],
         "metaSha256": entry["metaSha256"].lower(),
+        "apkSha256": entry["apkSha256"].lower(),
+        "checksumsSha256": entry["checksumsSha256"].lower(),
     }
 
 
@@ -221,10 +230,14 @@ def formal_releases(raw_releases):
     return out
 
 
-def compare_meta_entry(tag_name, meta, meta_sha, entry, failures):
-    """Release meta 资产与仓库清单条目交叉校验（SHA256 + 全字段一致）。"""
+def compare_meta_entry(tag_name, meta, meta_sha, apk_sha, sums_sha, entry, failures):
+    """Release 资产与仓库清单条目交叉校验（meta/APK/SHA256SUMS 的 SHA256 + 全字段一致）。"""
     if entry["metaSha256"] != meta_sha:
         failures.append("%s: 资产 SHA256 与清单 metaSha256 不符（资产可能被替换，fail-closed）" % tag_name)
+    if entry["apkSha256"] != apk_sha:
+        failures.append("%s: APK 资产 SHA256 与清单 apkSha256 不符（APK 可能被单独替换，fail-closed）" % tag_name)
+    if entry["checksumsSha256"] != sums_sha:
+        failures.append("%s: SHA256SUMS.txt 资产 SHA256 与清单 checksumsSha256 不符（校验和文件可能被替换，fail-closed）" % tag_name)
     mismatches = []
     if meta["versionCode"] != entry["versionCode"]:
         mismatches.append("versionCode(%s!=%s)" % (meta["versionCode"], entry["versionCode"]))
@@ -274,9 +287,9 @@ def resolve_tag_commit(fetch, repo, tag):
     return sha
 
 
-def download_meta_asset(fetch, repo, release):
-    """下载某 Release 的 release-meta.json 资产（只认 JSON 资产，不认 body 文本），
-    返回 (meta, asset_sha256)。缺资产/URL 非法/下载失败 ⇒ fail-closed。"""
+def download_release_assets(fetch, repo, release):
+    """下载某 Release 的三个正式资产（release-meta.json / app-release.apk / SHA256SUMS.txt），
+    返回 (meta, meta_sha, apk_sha, sums_sha)。缺资产/URL 非法/下载失败 ⇒ fail-closed。"""
     rel_id = release.get("id")
     if isinstance(rel_id, bool) or not isinstance(rel_id, int):
         raise MetaError("Release id 非法")
@@ -285,21 +298,27 @@ def download_meta_asset(fetch, repo, release):
         "%s/repos/%s/releases/%d/assets?per_page=%d" % (API_BASE, repo, rel_id, PER_PAGE),
         "Release 资产列表",
     )
-    asset = None
-    for a in assets:
-        if isinstance(a, dict) and a.get("name") == META_ASSET_NAME:
-            asset = a
-            break
-    if asset is None:
-        raise MetaError("缺少 release-meta.json 资产")
-    asset_url = asset.get("url")
-    if not isinstance(asset_url, str) or not asset_url.startswith(API_BASE + "/"):
-        raise MetaError("release-meta.json 资产 URL 非法")
-    status, _h, body = fetch(asset_url, headers={"Accept": "application/octet-stream"})
-    if status != 200:
-        raise ApiError("下载 release-meta.json 资产失败 HTTP %d（fail-closed）" % status)
-    meta = parse_meta(body)
-    return meta, sha256_hex(body)
+    bodies = {}
+    for name in (META_ASSET_NAME, APK_ASSET_NAME, SUMS_ASSET_NAME):
+        asset = None
+        for a in assets:
+            if isinstance(a, dict) and a.get("name") == name:
+                asset = a
+                break
+        if asset is None:
+            raise MetaError("缺少 %s 资产" % name)
+        asset_url = asset.get("url")
+        if not isinstance(asset_url, str) or not asset_url.startswith(API_BASE + "/"):
+            raise MetaError("%s 资产 URL 非法" % name)
+        status, _h, body = fetch(asset_url, headers={"Accept": "application/octet-stream"})
+        if status != 200:
+            raise ApiError("下载 %s 资产失败 HTTP %d（fail-closed）" % (name, status))
+        bodies[name] = body
+    meta = parse_meta(bodies[META_ASSET_NAME])
+    return (meta,
+            sha256_hex(bodies[META_ASSET_NAME]),
+            sha256_hex(bodies[APK_ASSET_NAME]),
+            sha256_hex(bodies[SUMS_ASSET_NAME]))
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +370,9 @@ def run_gate(repo, tag, build_commit, version_code, version_name,
             failures.append("查询同名 Release 网络错误（fail-closed）: %s" % e)
 
     # 3. 全分页列出 Release（draft=false && prerelease=false && app-v*），
-    #    逐个下载 release-meta.json 资产并与仓库清单交叉校验
+    #    逐个下载三个正式资产（meta/APK/SHA256SUMS），校验 meta 与 Release 本身
+    #    一致（meta.tag==tag_name、meta.versionName==tag 去前缀），并与仓库清单
+    #    条目交叉校验三个 SHA256 + 全字段
     api_ok = True
     formal = []
     try:
@@ -388,15 +409,23 @@ def run_gate(repo, tag, build_commit, version_code, version_name,
             tag_name = r.get("tag_name")
             api_tags.add(tag_name)
             try:
-                meta, meta_sha = download_meta_asset(fetch, repo, r)
+                meta, meta_sha, apk_sha, sums_sha = download_release_assets(fetch, repo, r)
             except (ApiError, MetaError) as e:
-                failures.append("Release %s meta 资产校验失败（fail-closed）: %s" % (tag_name, e))
+                failures.append("Release %s 资产校验失败（fail-closed）: %s" % (tag_name, e))
                 continue
+            # meta 与 Release 本身一致性（meta 整体被替换而不改 tag 字段也拦得住）
+            if meta["tag"] != tag_name:
+                failures.append("%s: meta.tag(%s) 与 Release tag_name(%s) 不一致（fail-closed）"
+                                % (tag_name, meta["tag"], tag_name))
+            expected_name = tag_name[len(TAG_PREFIX):]
+            if meta["versionName"] != expected_name:
+                failures.append("%s: meta.versionName(%s) 与 tag 不一致（期望 %s，fail-closed）"
+                                % (tag_name, meta["versionName"], expected_name))
             entry = manifest_by_tag.get(tag_name)
             if entry is None:
                 failures.append("仓库清单缺少条目: %s（需人工补录，fail-closed）" % tag_name)
             else:
-                compare_meta_entry(tag_name, meta, meta_sha, entry, failures)
+                compare_meta_entry(tag_name, meta, meta_sha, apk_sha, sums_sha, entry, failures)
             validated_metas.append(meta)
 
         manifest_tags = set(manifest_by_tag)
@@ -496,6 +525,13 @@ CERT_OK = "bc2e96e99d57e7772dc90d38f4c37577a011acb4887b3aab4ccb1ee9897f2d09"
 CERT_BAD = "zzzz-not-a-fingerprint"
 REPO = "example/envtelemetry"
 
+# 历史 Release 的 APK / SHA256SUMS.txt 夹具字节及其 SHA256（清单默认值）
+HIST_APK = b"PK\x03\x04 historical signed apk bytes"
+HIST_SUMS = (sha256_hex(HIST_APK) + "  app-release.apk\n"
+             + "0" * 64 + "  release-meta.json\n").encode("utf-8")
+APK_OK_SHA = sha256_hex(HIST_APK)
+SUMS_OK_SHA = sha256_hex(HIST_SUMS)
+
 
 def api_url(path):
     return API_BASE + "/repos/" + REPO + path
@@ -525,10 +561,23 @@ def release_json(rel_id, tag, draft=False, prerelease=False):
 
 
 def manifest_entry(tag, version_code, version_name, commit=COMMIT_A,
-                   cert=CERT_OK, package=PACKAGE_NAME, meta_sha=None):
+                   cert=CERT_OK, package=PACKAGE_NAME, meta_sha=None,
+                   apk_sha=APK_OK_SHA, sums_sha=SUMS_OK_SHA):
     return {"tag": tag, "versionCode": version_code, "versionName": version_name,
             "commit": commit, "certSha256": cert, "packageName": package,
-            "metaSha256": meta_sha}
+            "metaSha256": meta_sha, "apkSha256": apk_sha, "checksumsSha256": sums_sha}
+
+
+def assets_triple(base_id):
+    """一组完整正式资产（meta + APK + SHA256SUMS.txt），asset id 连续。"""
+    return [
+        {"id": base_id, "name": META_ASSET_NAME,
+         "url": api_url("/releases/assets/%d" % base_id)},
+        {"id": base_id + 1, "name": APK_ASSET_NAME,
+         "url": api_url("/releases/assets/%d" % (base_id + 1))},
+        {"id": base_id + 2, "name": SUMS_ASSET_NAME,
+         "url": api_url("/releases/assets/%d" % (base_id + 2))},
+    ]
 
 
 def json_response(payload):
@@ -560,8 +609,11 @@ class Fixture:
 
 
 def build_fixture(tag_ref_commit=COMMIT_B, same_name_status=404,
-                  release_pages=None, assets_map=None, meta_map=None):
-    """标准夹具：tag ref + 同名 Release 查询 + 分页 Release 列表 + 资产列表 + 资产下载。"""
+                  release_pages=None, assets_map=None, asset_data=None):
+    """标准夹具：tag ref + 同名 Release 查询 + 分页 Release 列表 + 资产列表 + 资产下载。
+
+    assets_map: {rel_id: [资产 dict]}；asset_data: {asset_id: 字节}（按资产 URL 路由）。
+    """
     api = Fixture()
     api.route(lambda u: "/git/ref/tags/" in u, lambda u: json_response(
         {"ref": "refs/tags/app-vX",
@@ -578,8 +630,8 @@ def build_fixture(tag_ref_commit=COMMIT_B, same_name_status=404,
     for rel_id, assets in (assets_map or {}).items():
         api.route(lambda u, rid=rel_id: ("/releases/%d/assets?" % rid) in u,
                   lambda u, a=assets: json_response(a))
-    for rel_id, data in (meta_map or {}).items():
-        asset_url = api_url("/releases/assets/%d" % rel_id)
+    for asset_id, data in (asset_data or {}).items():
+        asset_url = api_url("/releases/assets/%d" % asset_id)
         api.route(lambda u, target=asset_url: u == target,
                   lambda u, d=data: (200, {}, d))
     return api
@@ -617,17 +669,16 @@ def run_selftest():
     print("check_android_release_gate.py --selftest")
     results = []
 
-    # ---- 历史夹具：1 个正式 Release app-v0.1.0（id=11），meta/资产/清单一致 ----
+    # ---- 历史夹具：1 个正式 Release app-v0.1.0（id=11），三资产/清单一致 ----
     hist_meta = meta_bytes("app-v0.1.0", 2, "0.1.0", commit=COMMIT_A)
     hist_sha = sha256_hex(hist_meta)
-    hist_assets = [{"id": 1, "name": META_ASSET_NAME,
-                    "url": api_url("/releases/assets/1")}]
 
-    def hist_fixture(same_name_status=404):
+    def hist_fixture(same_name_status=404, apk_data=HIST_APK, sums_data=HIST_SUMS):
         return build_fixture(
             tag_ref_commit=COMMIT_B, same_name_status=same_name_status,
             release_pages=[[release_json(11, "app-v0.1.0")]],
-            assets_map={11: hist_assets}, meta_map={1: hist_meta})
+            assets_map={11: assets_triple(1)},
+            asset_data={1: hist_meta, 2: apk_data, 3: sums_data})
 
     hist_manifest = {"releases": [manifest_entry(
         "app-v0.1.0", 2, "0.1.0", commit=COMMIT_A, meta_sha=hist_sha)]}
@@ -718,11 +769,10 @@ def run_selftest():
     # versionName 未变：历史条目 versionName=0.2.0（旧 tag 命名不一致的遗留条目），
     # 新发布 tag app-v0.2.0 / versionName 0.2.0 与历史一致 ⇒ versionName 已出现过
     name_dup_meta = meta_bytes("app-v0.1.0", 2, "0.2.0", commit=COMMIT_A)
-    name_dup_assets = [{"id": 2, "name": META_ASSET_NAME,
-                        "url": api_url("/releases/assets/2")}]
     name_dup_fixture = build_fixture(
         release_pages=[[release_json(12, "app-v0.1.0")]],
-        assets_map={12: name_dup_assets}, meta_map={2: name_dup_meta})
+        assets_map={12: assets_triple(2)},
+        asset_data={2: name_dup_meta, 3: HIST_APK, 4: HIST_SUMS})
     name_dup_manifest = {"releases": [manifest_entry(
         "app-v0.1.0", 2, "0.2.0", commit=COMMIT_A, meta_sha=sha256_hex(name_dup_meta))]}
     results.append(run_fixture(
@@ -741,7 +791,8 @@ def run_selftest():
         "负例: tag 提交不一致",
         build_fixture(tag_ref_commit=COMMIT_C,
                       release_pages=[[release_json(11, "app-v0.1.0")]],
-                      assets_map={11: hist_assets}, meta_map={1: hist_meta}),
+                      assets_map={11: assets_triple(1)},
+                      asset_data={1: hist_meta, 2: HIST_APK, 3: HIST_SUMS}),
         hist_manifest, "app-v0.2.0", 3, "0.2.0",
         expect_keyword="构建提交"))
 
@@ -749,7 +800,8 @@ def run_selftest():
     bad_cert_meta = meta_bytes("app-v0.1.0", 2, "0.1.0", cert=CERT_BAD)
     bad_cert_fixture = build_fixture(
         release_pages=[[release_json(11, "app-v0.1.0")]],
-        assets_map={11: hist_assets}, meta_map={1: bad_cert_meta})
+        assets_map={11: assets_triple(1)},
+        asset_data={1: bad_cert_meta, 2: HIST_APK, 3: HIST_SUMS})
     bad_cert_manifest = {"releases": [manifest_entry(
         "app-v0.1.0", 2, "0.1.0", cert=CERT_BAD, meta_sha=sha256_hex(bad_cert_meta))]}
     results.append(run_fixture(
@@ -767,7 +819,8 @@ def run_selftest():
     bad_pkg_meta = meta_bytes("app-v0.1.0", 2, "0.1.0", package="com.other.app")
     bad_pkg_fixture = build_fixture(
         release_pages=[[release_json(11, "app-v0.1.0")]],
-        assets_map={11: hist_assets}, meta_map={1: bad_pkg_meta})
+        assets_map={11: assets_triple(1)},
+        asset_data={1: bad_pkg_meta, 2: HIST_APK, 3: HIST_SUMS})
     bad_pkg_manifest = {"releases": [manifest_entry(
         "app-v0.1.0", 2, "0.1.0", package="com.other.app", meta_sha=sha256_hex(bad_pkg_meta))]}
     results.append(run_fixture(
@@ -785,9 +838,18 @@ def run_selftest():
     results.append(run_fixture(
         "负例: 缺 release-meta.json 资产",
         build_fixture(release_pages=[[release_json(11, "app-v0.1.0")]],
-                      assets_map={11: []}, meta_map={}),
+                      assets_map={11: []}, asset_data={}),
         hist_manifest, "app-v0.2.0", 3, "0.2.0",
         expect_keyword="缺少 release-meta.json"))
+
+    # 历史 Release 缺 APK 资产
+    results.append(run_fixture(
+        "负例: 缺 app-release.apk 资产",
+        build_fixture(release_pages=[[release_json(11, "app-v0.1.0")]],
+                      assets_map={11: [assets_triple(1)[0]]},
+                      asset_data={1: hist_meta}),
+        hist_manifest, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="缺少 app-release.apk"))
 
     # 仓库清单缺条目（API 有 app-v0.1.0，清单为空 ⇒ 缺条目 + 集合不等）
     results.append(run_fixture(
@@ -809,7 +871,8 @@ def run_selftest():
     results.append(run_fixture(
         "负例: meta JSON 格式错",
         build_fixture(release_pages=[[release_json(11, "app-v0.1.0")]],
-                      assets_map={11: hist_assets}, meta_map={1: b"{ this is not json"}),
+                      assets_map={11: assets_triple(1)},
+                      asset_data={1: b"{ this is not json", 2: HIST_APK, 3: HIST_SUMS}),
         hist_manifest, "app-v0.2.0", 3, "0.2.0",
         expect_keyword="JSON"))
 
@@ -820,7 +883,8 @@ def run_selftest():
     results.append(run_fixture(
         "负例: meta 缺 commit 字段",
         build_fixture(release_pages=[[release_json(11, "app-v0.1.0")]],
-                      assets_map={11: hist_assets}, meta_map={1: missing_field}),
+                      assets_map={11: assets_triple(1)},
+                      asset_data={1: missing_field, 2: HIST_APK, 3: HIST_SUMS}),
         hist_manifest, "app-v0.2.0", 3, "0.2.0",
         expect_keyword="字段"))
 
@@ -842,6 +906,72 @@ def run_selftest():
         "负例: 清单条目格式错误",
         hist_fixture(), bad_entry_manifest, "app-v0.2.0", 3, "0.2.0",
         expect_keyword="清单条目"))
+
+    # ---- 新增负例：APK / SHA256SUMS.txt 资产完整性 + meta 与 tag_name 一致性 ----
+
+    # APK 资产被单独替换（实际 SHA256 与清单 apkSha256 不符）
+    apk_swap_fixture = build_fixture(
+        release_pages=[[release_json(11, "app-v0.1.0")]],
+        assets_map={11: assets_triple(1)},
+        asset_data={1: hist_meta, 2: b"PK\x03\x04 tampered apk bytes", 3: HIST_SUMS})
+    results.append(run_fixture(
+        "负例: APK 资产被单独替换",
+        apk_swap_fixture, hist_manifest, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="apkSha256"))
+
+    # SHA256SUMS.txt 资产被单独替换（实际 SHA256 与清单 checksumsSha256 不符）
+    sums_swap_fixture = build_fixture(
+        release_pages=[[release_json(11, "app-v0.1.0")]],
+        assets_map={11: assets_triple(1)},
+        asset_data={1: hist_meta, 2: HIST_APK, 3: b"tampered checksum list"})
+    results.append(run_fixture(
+        "负例: SHA256SUMS.txt 被替换",
+        sums_swap_fixture, hist_manifest, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="checksumsSha256"))
+
+    # meta.tag 与 Release tag_name 不一致（meta 整体被替换但清单 metaSha256 同步改）
+    wrong_tag_meta = meta_bytes("app-v9.9.9", 2, "0.1.0", commit=COMMIT_A)
+    wrong_tag_fixture = build_fixture(
+        release_pages=[[release_json(11, "app-v0.1.0")]],
+        assets_map={11: assets_triple(1)},
+        asset_data={1: wrong_tag_meta, 2: HIST_APK, 3: HIST_SUMS})
+    wrong_tag_manifest = {"releases": [manifest_entry(
+        "app-v0.1.0", 2, "0.1.0", commit=COMMIT_A, meta_sha=sha256_hex(wrong_tag_meta))]}
+    results.append(run_fixture(
+        "负例: meta.tag 与 tag_name 不一致",
+        wrong_tag_fixture, wrong_tag_manifest, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="meta.tag"))
+
+    # meta.versionName 与 tag 不一致
+    wrong_name_meta = meta_bytes("app-v0.1.0", 2, "9.9.9", commit=COMMIT_A)
+    wrong_name_fixture = build_fixture(
+        release_pages=[[release_json(11, "app-v0.1.0")]],
+        assets_map={11: assets_triple(1)},
+        asset_data={1: wrong_name_meta, 2: HIST_APK, 3: HIST_SUMS})
+    wrong_name_manifest = {"releases": [manifest_entry(
+        "app-v0.1.0", 2, "9.9.9", commit=COMMIT_A, meta_sha=sha256_hex(wrong_name_meta))]}
+    results.append(run_fixture(
+        "负例: meta.versionName 与 tag 不一致",
+        wrong_name_fixture, wrong_name_manifest, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="meta.versionName"))
+
+    # 清单条目缺 apkSha256 字段
+    miss_apk_entry = dict(
+        manifest_entry("app-v0.1.0", 2, "0.1.0", commit=COMMIT_A, meta_sha=hist_sha))
+    del miss_apk_entry["apkSha256"]
+    results.append(run_fixture(
+        "负例: 清单缺 apkSha256 字段",
+        hist_fixture(), {"releases": [miss_apk_entry]}, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="apkSha256"))
+
+    # 清单条目缺 checksumsSha256 字段
+    miss_sums_entry = dict(
+        manifest_entry("app-v0.1.0", 2, "0.1.0", commit=COMMIT_A, meta_sha=hist_sha))
+    del miss_sums_entry["checksumsSha256"]
+    results.append(run_fixture(
+        "负例: 清单缺 checksumsSha256 字段",
+        hist_fixture(), {"releases": [miss_sums_entry]}, "app-v0.2.0", 3, "0.2.0",
+        expect_keyword="checksumsSha256"))
 
     ok = sum(1 for r in results if r)
     total = len(results)

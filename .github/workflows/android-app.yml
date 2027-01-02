@@ -251,5 +251,8 @@ jobs:
         run: |
           echo "RELEASE PUBLISHED: $GITHUB_REF_NAME"
           echo "IMPORTANT: 按发布后记账要求，将本 tag 条目（tag/versionCode/versionName/commit/"
-          echo "certSha256/packageName/metaSha256）追加提交到默认分支 android/release-manifest.json；"
-          echo "metaSha256 见 SHA256SUMS.txt 中 release-meta.json 一行。未记账时下一次发布门禁 fail-closed。"
+          echo "certSha256/packageName/metaSha256/apkSha256/checksumsSha256）追加提交到默认分支"
+          echo "android/release-manifest.json。metaSha256 与 apkSha256 取自 SHA256SUMS.txt 中"
+          echo "release-meta.json / app-release.apk 两行；checksumsSha256 由"
+          echo "sha256sum SHA256SUMS.txt 对清单文件自身计算。下一次发布门禁将实测三个资产的"
+          echo "SHA256 并与清单条目交叉校验；未记账或资产被替换时 fail-closed。"

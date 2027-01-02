@@ -9,7 +9,7 @@
 | `android/app/src/main/java/com/tesla/envtelemetry/NsdDiscovery.kt` | `NsdManager` mDNS 发现（只展示，不回填 IP） |
 | `tools/check_android_release_gate.py` | 正式发布门禁（纯逻辑核心 + 注入 fetcher，`--selftest` 离线自测） |
 | `.github/workflows/android-app.yml` | `app-v*` tag 正式发布 workflow（+ `workflow_dispatch` dry-run） |
-| `android/release-manifest.json` | 仓库侧发布清单（初始 `{"releases": []}`，发布后记账追加） |
+| `android/release-manifest.json` | 仓库侧发布清单（初始 `{"releases": []}`，发布后记账追加；条目含 tag/versionCode/versionName/commit/certSha256/packageName/metaSha256/apkSha256/checksumsSha256） |
 
 ## 1. App 侧集成步骤
 
@@ -39,8 +39,11 @@ discovery.start { devices ->
 回填规则（不可放宽）：
 
 1. **只回填主机名，绝不回填解析 IP**。`displayIps` 仅用于人工排障展示。
-2. 优先回填 `device.trustedHost`（来自 `NsdServiceInfo.hostName`，且已满足
-   `endsWith(".local")` + `Endpoint.isValidHost()` 双校验）。
+2. 优先回填 `device.trustedHost`（当前实现来自 NSD 解析结果
+   `InetAddress.hostName`——Android 常返回 IP 字面量，由
+   `endsWith(".local")` + `Endpoint.isValidHost()` 双校验自然过滤；
+   **注意这不是** `NsdServiceInfo.hostName`，后者仅 API 34+ 才有且行为随
+   版本变化，见 §3 的 NSD 版本兼容分层计划）。
 3. `trustedHost` 为空时，可展示 `device.candidateHost`（实例名匹配
    `esp32s3-env-[0-9a-f]{4}` 推导的 `esp32s3-env-xxxx.local`）。**回填该候选属于
    真机门槛功能**：必须先完成 §3 的 ≥2 台真机验证后才允许把 `candidateHost`
@@ -86,10 +89,17 @@ discovery.start { devices ->
    updates**（禁止删除与更新同名 tag）。这是「防删后重建同名 tag」的仓库层防线
    （GitHub API 无法证明历史从未删除过同名 tag）。
 
-5. **Release 资产不可变约定**：仓库层不提供原生 Release immutability 开关，
-   依靠 ①仅 CI（`publish-release` job）创建 Release；②`release-meta.json` 资产
-  一经上传不得修改/删除/替换（维护纪律）；③门禁对每个历史 Release 资产做
-   SHA256 交叉校验，任何替换都会被下一次发布拦截（fail-closed）。
+5. **Release 资产三层不可变保护**：
+   ① 平台不可变保护——GitHub 已提供 **Immutable Releases**（仓库
+   Settings → General → Releases 启用），**必须在首次正式发布前启用**；
+   该开关主要对启用后创建的 Release 生效，对既有历史 Release 不追溯；
+   ② 仓库清单 SHA256 交叉校验——`release-meta.json` / `app-release.apk` /
+   `SHA256SUMS.txt` 三资产一经上传不得修改/删除/替换（维护纪律），其 SHA256
+   （`metaSha256` / `apkSha256` / `checksumsSha256`）记账进
+   `android/release-manifest.json`；
+   ③ 发布门禁 fail-closed——门禁对每个历史正式 Release 下载三资产实测
+   SHA256 并与清单条目交叉校验，任何替换都会被下一次发布拦截。
+   第 4 步的 tag 保护 ruleset 继续保留，作为「防删后重建同名 tag」的独立防线。
 
 6. **发布流程**（每次）：
    - 在默认分支提交递增 `gradle.properties` 的 `app.versionCode`、
@@ -98,10 +108,12 @@ discovery.start { devices ->
    - 打 tag `app-v<versionName>` 并 push → workflow 自动执行：Secret 检查 →
      `assembleRelease` → apksigner 签名 → 指纹/包名/版本核验 → **门禁脚本** →
      创建 Release（签名 APK + `release-meta.json` + `SHA256SUMS.txt`）；
-   - **发布后记账（人工，必需）**：把 `SHA256SUMS.txt` 中 `release-meta.json`
-     一行的 SHA256 作为 `metaSha256`，连同 tag/versionCode/versionName/commit/
-     certSha256/packageName 追加进 `android/release-manifest.json` 并提交到默认
-     分支。**未记账时下一次发布门禁 fail-closed，直到补齐。**
+   - **发布后记账（人工，必需）**：从 `SHA256SUMS.txt` 取 `release-meta.json`
+     一行的 SHA256 作为 `metaSha256`、`app-release.apk` 一行的 SHA256 作为
+     `apkSha256`，并用 `sha256sum SHA256SUMS.txt` 对清单文件自身计算
+     `checksumsSha256`，连同 tag/versionCode/versionName/commit/certSha256/
+     packageName 追加进 `android/release-manifest.json` 并提交到默认分支。
+     **未记账时下一次发布门禁 fail-closed，直到补齐。**
 
 7. **dry-run 预演**：`workflow_dispatch` 手动触发只构建 dev 候选包并上传
    `app-m4-dry-run-*` Artifact（含门禁脚本 `--selftest`），不创建 Release。
@@ -118,7 +130,13 @@ discovery.start { devices ->
 - **NSC 白名单是编译期静态资源**：手输 IP 仅允许 NSC 中显式列出的地址；
   DHCP 换址后应使用 `.local` 访问，或重新构建更新白名单。
 - **密钥恢复演练**：待 release keystore 生成后按 §2 第 2 步执行一次并记录。
+- **NSD 版本兼容分层计划（M4 集成阶段实施，本轮不改代码）**：当前实现统一走
+  旧 `resolveService()` 路径并以解析结果 `InetAddress.hostName` 过滤；后续分层：
+  API 26–33 保留旧 `resolveService()` 路径；API 34–35 改用
+  `registerServiceInfoCallback()`；API 36+ 可用时用 `NsdServiceInfo.getHostname()`。
 - **门禁脚本的 GitHub API 分页**：`per_page=100` 直到 `Link` 无 `rel="next"`，
   403/429/5xx/网络错误/截断一律 fail-closed；统一 `GITHUB_TOKEN` 认证，无匿名降级。
 - **自测**：`python tools/check_android_release_gate.py --selftest`（离线、无网络、
-  仅标准库）覆盖正例 2 个 + 负例 22 个（§2 第 7 点全量），退出码 0=全过。
+  仅标准库）覆盖正例 2 个 + 负例 29 个（§2 第 7 点全量，含 APK/SHA256SUMS 资产
+  替换、meta 与 tag_name 一致性、清单缺 `apkSha256`/`checksumsSha256` 字段），
+  退出码 0=全过。

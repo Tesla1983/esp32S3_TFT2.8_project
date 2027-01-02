@@ -61,7 +61,13 @@ class NsdDiscovery(
     private val devices = LinkedHashMap<String, DiscoveredDevice>()
     private var onResult: ((List<DiscoveredDevice>) -> Unit)? = null
 
-    /** 启动发现；结果在 5 s 超时或手动 [stop] 后一次性回调（主线程）。 */
+    /** 启动发现；结果在 5 s 超时或手动 [stop] 后一次性回调（始终投递到主线程）。
+     *
+     * 线程约定：start/stop 应在主线程调用（stop 允许任意线程兜底调用，回调仍会
+     * 切回主线程）；NSD 生命周期（discover/resolve/stop 回调）当前按“一次发现
+     * 会话内串行、结果一次性交付”的弱串行化假设设计，深度并发改造留待 M4
+     * 集成阶段（见 M4_INTEGRATION.md §3）。
+     */
     fun start(callback: (List<DiscoveredDevice>) -> Unit) {
         synchronized(mutex) {
             if (discovering) return
@@ -124,7 +130,7 @@ class NsdDiscovery(
         handler.postDelayed({ stop() }, timeoutMs)
     }
 
-    /** 手动停止（可在任意线程调用）；释放组播锁并一次性交付结果。 */
+    /** 手动停止（可在任意线程调用）；释放组播锁并一次性在主线程交付结果。 */
     fun stop() {
         val manager: NsdManager?
         val listener: NsdManager.DiscoveryListener?
@@ -158,7 +164,10 @@ class NsdDiscovery(
             callback = onResult
             onResult = null
         }
-        callback?.invoke(snapshot)
+        // 回调统一投递到主线程：stop() 允许在后台线程调用（如调用方超时兜底），
+        // handler 即主线程 Looper Handler，保证结果回调始终在主线程执行，
+        // 与 start() KDoc 的主线程回调承诺一致。
+        handler.post { callback?.invoke(snapshot) }
     }
 
     private fun resolveBestEffort(manager: NsdManager, serviceInfo: NsdServiceInfo) {
