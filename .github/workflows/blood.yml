@@ -79,8 +79,22 @@ jobs:
           echo "AR=$AR"; echo "CLANG=$CLANG"
           test -n "$AR"; test -n "$CLANG"
           "$CLANG" --version | head -1
+          OBJDUMP=$(command -v xtensa-esp32s3-elf-objdump || true)
+          if [ -z "${OBJDUMP:-}" ]; then
+            OBJDUMP=$(find /opt/esp /opt "$IDF_TOOLS_PATH" -type f -name 'xtensa-esp32s3-elf-objdump' 2>/dev/null | head -1 || true)
+          fi
+          echo "OBJDUMP=$OBJDUMP"
+          test -n "$OBJDUMP"
           echo "XTENSA_AR=$AR" >> "$GITHUB_ENV"
           echo "ESP_CLANG=$CLANG" >> "$GITHUB_ENV"
+          echo "XTENSA_OBJDUMP=$OBJDUMP" >> "$GITHUB_ENV"
+
+      - name: Map fix regression (golden/gates + Xtensa compile/disasm)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tests/blood/map_fix/test_map_rewrite.py --require-xtensa \
+            --esp-clang "$ESP_CLANG" --xtensa-objdump "$XTENSA_OBJDUMP"
 
       - name: Build libblood.a (strict IR rewrite + rt surgery)
         shell: bash
@@ -118,3 +132,25 @@ jobs:
             tests/blood/esp32s3_app/build/blood_m1_test.bin
             tests/blood/esp32s3_app/identity.txt
             dist_blood_build_manifest.json
+
+  # ── std.Map IR 修复回归（主机语义对拍；ubuntu-latest 自带 clang，不依赖 IDF 容器）──
+  map-fix-regression:
+    name: std.Map rewrite golden/gates + host semantic equivalence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure host clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update -y && sudo apt-get install -y clang
+          fi
+          clang --version | head -1
+
+      - name: Run map_fix regression (host semantic required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/blood/map_fix/test_map_rewrite.py --require-host

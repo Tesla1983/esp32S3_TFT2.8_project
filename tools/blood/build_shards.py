@@ -11,7 +11,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from ir2xtensa import BloodIRError, compile_ll, find_clang, rewrite  # noqa: E402
+from ir2xtensa import BloodIRError, compile_ll, find_clang, rewrite, std_map_rewrite_stats  # noqa: E402
 
 
 def is_rt_shard(p: pathlib.Path) -> bool:
@@ -19,8 +19,11 @@ def is_rt_shard(p: pathlib.Path) -> bool:
 
 
 def compile_shards(ir_dir: pathlib.Path, out_dir: pathlib.Path, clang: str,
-                   log=print) -> list[pathlib.Path]:
-    """编译所有非 rt shard，返回生成的目标文件列表；任何分片失败即抛 BloodIRError。"""
+                   log=print, stats: dict | None = None) -> list[pathlib.Path]:
+    """编译所有非 rt shard，返回生成的目标文件列表；任何分片失败即抛 BloodIRError。
+
+    stats（可选）：累计各 std.Map 控制原语 define 命中次数（用于构建期命中校验）。
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     objs: list[pathlib.Path] = []
     failed: list[tuple[str, str]] = []
@@ -29,7 +32,11 @@ def compile_shards(ir_dir: pathlib.Path, out_dir: pathlib.Path, clang: str,
             continue
         obj = out_dir / (p.stem + ".o")
         try:
-            ll = rewrite(p.read_text(encoding="utf-8"), p.name)
+            orig = p.read_text(encoding="utf-8")
+            if stats is not None:
+                for kind, cnt in std_map_rewrite_stats(orig).items():
+                    stats[kind] = stats.get(kind, 0) + cnt
+            ll = rewrite(orig, p.name)
             compile_ll(ll, obj, clang)
             objs.append(obj)
         except BloodIRError as e:

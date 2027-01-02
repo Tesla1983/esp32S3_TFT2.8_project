@@ -64,7 +64,7 @@
       "M5.1.2 4/4 组合×60s（M5.1.2.1 门禁加固 + M5.1.2.2 largest 真双向/EventGroup 停止/清理竞态消除/per-task 量化: jobs ok=12001 fail=0, missed=0, 堆与最大块 Δ=0, neg_wakes=tick 相位特性已取证）",
       "M6 11/11 (Sink 逃逸阻止 DCE + 零泄漏硬门禁 + trap 时刻快照：实测每层急切 drop、trap 时无活动分配 + 锁责任)",
       "M7 6/6 (lora_proto 全量 Blood 化 + 同 -O2 性能对比: Blood 慢 4-7.5x)",
-      "std.Map 桥接缺陷 known-fail（VM 正确/实板 lookup 失效，禁用）",
+      "std.Map Xtensa 缺陷修复正式接入（3 原语 IR 标量改写 + fail-closed 门禁 + map_fix 回归材料；实板 MAP 113/0、全量 2134/0）",
       "std.sys SleepSys/Clock 可用（WASI clock shim）",
       "M8-0.3 影子演练 1201/1201（M8-0 封存：fatal 真保留资源、free_send_fail 入门禁、producer 归还检查、free 队列指针完整性、队列部分创建清理; core1/p3）",
       "M8-1 增量1 DIAG_RT 埋点上线 + 10 分钟稳态基线（sensor 19.98Hz、汇聚拍 115ms/1Hz、发现 IMU FIFO 首帧启动竞态 P0 待专项排查）",

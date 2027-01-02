@@ -12,12 +12,17 @@
   4. `define private` -> `define internal`（Xtensa 后端对 private 函数改 .L 名导致链接失败）
   5. `align 64/128` -> `align 16`（规避 esp-clang Xtensa 栈重对齐 bug，见 docs/blood-port-verification.md）
   6. malloc/calloc/realloc/free -> m1_blood_*8 垫片（IDF malloc 只保证 4 字节对齐）
+  7. std.Map 控制掩码原语（std.ctrl_match16/ctrl_empty16/ctrl_deleted16）函数体 ->
+     逐字节标量循环等价体（规避 esp-clang Xtensa 后端 `<16 x i8>` icmp 标量化
+     lane↔字节映射错乱；见 docs/blood-map-defect-rca.md）
 
 严格门禁（避免 Blood 升级后静默放行未知 IR）：
   - 只允许白名单内的 llvm.* intrinsic；出现未知 intrinsic 立即报错退出。
   - 只允许已知的属性组形态（#0 wasm 特征组已改写、#1 cold/noreturn）。
+  - 未登记函数出现 `bitcast <N x i1> -> iK`（向量 i1 掩码）=> 报错（除显式登记的
+    既有非 Map std 辅助函数）；已知 ctrl 原语形态/签名/哨兵不符 => 报错（未命中不放行）。
   - 改写后自检：不得残留 thread_local、llvm.threadlocal.address、align 64/128、
-    target-features；非 rt 分片不得残留 llvm.wasm.*。
+    target-features；非 rt 分片不得残留 llvm.wasm.*；不得残留未登记向量 i1 掩码。
 """
 from __future__ import annotations
 
@@ -121,52 +126,242 @@ def _is_known_intrinsic(name: str) -> bool:
     return any(name.startswith(p) for p in KNOWN_INTRINSIC_PREFIXES)
 
 
-# M7 已证实：std.Map 在 Xtensa 上存在代码生成缺陷（VM 正确、实板 lookup/contains/remove
-# 失效，n>=500 时 trap 桥也无法恢复）⇒ 构建期门禁拒绝任何 std.Map 使用。
-# 唯一豁免：探针包中用于 known-fail 回归跟踪的 map_probe 测试函数（符号含 .map_probe$），
-# 以及 std.Map 库函数自身的 define/declare（被 map_probe 触达时生成）；其余任何函数块
-# 引用 std.Map 一律拒绝（防止未来序列化/缓存/解析模块误用）。
-STD_MAP_ALLOWED_FN_RE = re.compile(
-    r"^blood\$(?:[^@]*\.map_probe\$|std\.(?:Map\.|MapKeyMatch_|map_))")
-STD_MAP_LIB_DECL_RE = re.compile(r"^declare\b.*@blood\$std\.Map\.")
+# ── std.Map 控制掩码原语定向修补（2027-01，见 docs/blood-map-defect-rca.md）────
+# esp-clang 21.1.3 Xtensa 后端把 `icmp eq <16 x i8>` 标量化展开为 i1 向量再
+# `bitcast <16 x i1> -> i16` 时 lane↔字节映射错乱（Xtensa BR 布尔寄存器路径），
+# 导致 std.Map 的 SWAR 控制字节原语输出掩码失真（VM 正确、实板 lookup/remove 失效）。
+# 这里在 IR 层把这三个原语替换为逐字节标量循环等价体，并把产物形态纳入门禁：
+#   - 已知原语必须命中预期形态并被替换，形态/签名不符 => 报错（不静默放行）；
+#   - 任何其他函数出现 `bitcast <N x i1> -> iK`（int）形态 => 报错（除显式登记的既有
+#     非 Map std 辅助函数，见 VECTOR_I1_KNOWN_EXEMPT）。
+CTRL_FN_RE = re.compile(r"^blood\$std\.(ctrl_(?:match16|empty16|deleted16))(?:\$[0-9a-f]+)?$")
+CTRL_EXPECT_PARAMS = {
+    "ctrl_match16": ("ptr", "i8"),
+    "ctrl_empty16": ("ptr",),
+    "ctrl_deleted16": ("ptr",),
+}
+CTRL_EXPECT_SENTINEL = {"ctrl_empty16": "128", "ctrl_deleted16": "254"}
+
+# 既有、不属于 std.Map 的 std 辅助函数（ascii/utf8 校验）也使用同类向量 i1 掩码形态。
+# 它们不在本次 std.Map 修复范围（探针套件未调用），但绝不静默扩张：新增任何此类
+# 函数/形态一律被门禁拒绝。跟踪项见 docs/blood-map-defect-rca.md 附录。
+VECTOR_I1_KNOWN_EXEMPT_PREFIXES = (
+    "blood$std.is_ascii_short$",
+    "blood$std.bytes.find_non_ascii$",
+    "blood$std.find_non_ascii_near$",
+    "blood$std.kl_is_valid$",
+    "blood$std.skip_ascii_ge64$",
+    "blood$std.validate_utf8_nonascii$",
+)
+_VECTOR_I1_BITCAST_RE = re.compile(r"bitcast <\d+ x i1> [^\n]* to i\d+")
 
 
-def _std_map_gate(ll: str, where: str) -> None:
-    """构建期 std.Map 门禁（M8-1.5 审计补齐）：按 define 块扫描 std.Map 引用。"""
+def _split_ir_params(params_str: str) -> list[tuple[str, str]] | None:
+    """把 IR 形参列表拆成 (type, name)；括号内逗号不拆。失败返回 None。"""
+    parts: list[str] = []
+    depth = 0
+    cur = ""
+    for ch in params_str:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    out: list[tuple[str, str]] = []
+    for part in parts:
+        toks = part.split()
+        if len(toks) < 2 or not toks[-1].startswith("%"):
+            return None
+        out.append((toks[0], toks[-1]))
+    return out
+
+
+def _parse_define_header(line: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """解析 define 行 -> (函数名, [(type, %name)])。解析不了返回 None。"""
+    if not line.startswith("define "):
+        return None
+    at = line.find("@")
+    if at < 0:
+        return None
+    lp = line.find("(", at)
+    if lp < 0:
+        return None
+    depth = 0
+    rp = -1
+    for q in range(lp, len(line)):
+        if line[q] == "(":
+            depth += 1
+        elif line[q] == ")":
+            depth -= 1
+            if depth == 0:
+                rp = q
+                break
+    if rp < 0:
+        return None
+    name = line[at + 1:lp]
+    params = _split_ir_params(line[lp + 1:rp].strip())
+    return (name, params) if params is not None else None
+
+
+def _ctrl_scalar_body(kind: str, p_ctrl: str, p_needle: str | None) -> str:
+    """生成与 VM 语义等价的标量循环函数体（lane i -> bit i）。"""
+    if kind == "ctrl_match16":
+        rhs = p_needle
+    else:
+        rhs = CTRL_EXPECT_SENTINEL[kind]
+    return "\n".join([
+        "entry:",
+        "  br label %blood_map_loop",
+        "blood_map_loop:",
+        "  %blood_map_i = phi i32 [ 0, %entry ], [ %blood_map_i_next, %blood_map_loop ]",
+        "  %blood_map_mask = phi i32 [ 0, %entry ], [ %blood_map_mask_next, %blood_map_loop ]",
+        "  %blood_map_p = getelementptr inbounds i8, ptr " + p_ctrl + ", i32 %blood_map_i",
+        "  %blood_map_c = load i8, ptr %blood_map_p, align 1",
+        "  %blood_map_eq = icmp eq i8 %blood_map_c, " + rhs,
+        "  %blood_map_z = zext i1 %blood_map_eq to i32",
+        "  %blood_map_b = shl i32 %blood_map_z, %blood_map_i",
+        "  %blood_map_mask_next = or i32 %blood_map_mask, %blood_map_b",
+        "  %blood_map_i_next = add nuw i32 %blood_map_i, 1",
+        "  %blood_map_done = icmp eq i32 %blood_map_i_next, 16",
+        "  br i1 %blood_map_done, label %blood_map_done_bb, label %blood_map_loop",
+        "blood_map_done_bb:",
+        "  ret i32 %blood_map_mask_next",
+        "}",
+    ])
+
+
+def _match_ctrl_define(header: str, body: str) -> tuple[str, str, str | None] | None:
+    """校验一个 define 头+体是否为待替换的 ctrl 原语形态。
+
+    返回 (kind, ctrl_param, needle_param) 或 None（不是 ctrl 原语名）。形态不符抛错。
+    """
+    parsed = _parse_define_header(header)
+    if parsed is None:
+        return None
+    name, params = parsed
+    m = CTRL_FN_RE.match(name)
+    if not m:
+        return None
+    kind = m.group(1)
+    expect = CTRL_EXPECT_PARAMS[kind]
+    got = tuple(t for t, _ in params)
+    if got != expect:
+        raise BloodIRError(
+            f"std.Map 控制原语 {name} 签名不符（期望 {expect}，实际 {got}）→ 定向改写未命中，拒绝放行")
+    p_ctrl = params[0][1]
+    p_needle = params[1][1] if kind == "ctrl_match16" else None
+    # 必须仍是「<16 x i8> 向量 icmp + bitcast <16 x i1> -> i16」形态
+    if ("icmp eq <16 x i8>" not in body or "bitcast <16 x i1>" not in body
+            or "trunc <16 x i8>" not in body):
+        raise BloodIRError(
+            f"std.Map 控制原语 {name} 函数体未命中已知缺陷形态（期望 <16 x i8> icmp + "
+            f"trunc + bitcast <16 x i1>）→ 拒绝静默放行，请重新审计 IR")
+    if kind == "ctrl_match16":
+        if ("store i8 " + str(p_needle)) not in body:
+            raise BloodIRError(f"std.Map 控制原语 {name} 未使用预期 needle 形参 {p_needle}")
+    else:
+        sent = CTRL_EXPECT_SENTINEL[kind]
+        if ("insertelement <16 x i8> poison, i8 " + sent + ",") not in body:
+            raise BloodIRError(
+                f"std.Map 控制原语 {name} 哨兵值不是预期的 {sent}（{kind} 语义可能已变更）")
+    return kind, p_ctrl, p_needle
+
+
+def rewrite_ctrl16(ll: str, where: str) -> tuple[str, list[str]]:
+    """把所有 std.Map 控制掩码原语 define 体替换为标量循环等价体。
+
+    返回 (新 IR, 被替换函数名列表)。任何 ctrl 原语形态不符 => 抛 BloodIRError。
+    """
+    lines = ll.splitlines()
+    out: list[str] = []
+    replaced: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.startswith("define "):
+            out.append(line)
+            i += 1
+            continue
+        # 收集整个函数块（到顶格 "}"）
+        j = i
+        while j < n and lines[j] != "}":
+            j += 1
+        if j >= n:
+            raise BloodIRError(f"{where}: define 块未闭合（{line[:60]}）")
+        block = lines[i:j + 1]
+        header = block[0]
+        body = "\n".join(block[1:-1])
+        parsed = _match_ctrl_define(header, body)
+        if parsed is None:
+            out.extend(block)
+        else:
+            kind, p_ctrl, p_needle = parsed
+            out.append(header)
+            out.append(_ctrl_scalar_body(kind, p_ctrl, p_needle))
+            fname = _parse_define_header(header)[0]  # type: ignore[index]
+            replaced.append(fname)
+        i = j + 1
+    return "\n".join(out) + "\n", replaced
+
+
+def _vector_i1_gate(ll: str, where: str, after_rewrite: bool = False) -> None:
+    """fail-closed 门禁：除已改写/显式豁免外，任何函数不得含 bitcast <N x i1> -> iK。"""
     hits: list[str] = []
-    cur_fn: str | None = None
-    cur_has = False
+    cur: str | None = None
+    cur_body: list[str] = []
 
     def flush() -> None:
-        nonlocal cur_has
-        if cur_has:
-            if cur_fn is None or not STD_MAP_ALLOWED_FN_RE.search(cur_fn):
-                hits.append(cur_fn or "<outside-define>")
-        cur_has = False
+        if cur is None:
+            return
+        m = CTRL_FN_RE.match(cur)
+        if m and not after_rewrite:
+            return  # 待定向改写（rewrite_ctrl16 会校验形态并替换）
+        body = "\n".join(cur_body)
+        if _VECTOR_I1_BITCAST_RE.search(body):
+            if cur.startswith(VECTOR_I1_KNOWN_EXEMPT_PREFIXES):
+                return
+            hits.append(cur)
 
     for line in ll.splitlines():
-        m = re.match(r"^define\s+.*@([^\s(]+)\(", line)
-        if m:
+        if line.startswith("define "):
             flush()
-            cur_fn = m.group(1)
+            parsed = _parse_define_header(line)
+            cur = parsed[0] if parsed else None
+            cur_body = []
         elif line.startswith("}"):
             flush()
-            cur_fn = None
-        if "std.Map" in line:
-            if cur_fn is None and STD_MAP_LIB_DECL_RE.match(line.strip()):
-                continue  # 库函数声明本身允许（使用方在各自函数块里受检）
-            cur_has = True
+            cur = None
+            cur_body = []
+        elif cur is not None:
+            cur_body.append(line)
     flush()
     uniq = list(dict.fromkeys(hits))
     if uniq:
         raise BloodIRError(
-            f"{where}: IR 门禁拒绝 std.Map 使用（Xtensa 代码生成缺陷 known-fail，"
-            f"仅 map_probe 测试函数豁免）：" + ", ".join(uniq[:10]))
+            f"{where}: IR 门禁拒绝（未登记的向量 i1 掩码形态，Xtensa 后端缺陷 known-risk）："
+            + ", ".join(uniq[:10]))
+
+
+def std_map_rewrite_stats(ll: str) -> dict[str, int]:
+    """返回本分片里 std.Map 控制原语 define 的数量（用于构建期命中校验）。"""
+    stats: dict[str, int] = {}
+    for m in re.finditer(r"^define [^\n]*@([^\s(]+)\(", ll, flags=re.M):
+        name = m.group(1)
+        cm = CTRL_FN_RE.match(name)
+        if cm:
+            stats[cm.group(1)] = stats.get(cm.group(1), 0) + 1
+    return stats
 
 
 def validate_before(ll: str, where: str, is_rt: bool = False) -> None:
-    """改写前门禁：未知 intrinsic / wasm 内存 / 异常属性组 / std.Map => 直接抛错。"""
-    _std_map_gate(ll, where)
+    """改写前门禁：未知 intrinsic / wasm 内存 / 异常属性组 / 未登记向量 i1 形态 => 直接抛错。"""
+    _vector_i1_gate(ll, where)
     bad: list[str] = []
     for m in re.finditer(r"@(llvm\.[A-Za-z0-9_.]+)\(", ll):
         name = m.group(1)
@@ -206,6 +401,8 @@ def validate_after(ll: str, where: str, is_rt: bool = False) -> None:
     uniq = list(dict.fromkeys(bad))
     if uniq:
         raise BloodIRError(f"{where}: 改写后自检失败：" + "；".join(uniq[:10]))
+    # 定向改写后不得残留任何未登记的向量 i1 掩码形态（含 ctrl 原语未替换成功的情况）
+    _vector_i1_gate(ll, where, after_rewrite=True)
 
 
 TLS_CALL_RE = re.compile(
@@ -277,6 +474,9 @@ def rewrite(ll: str, where: str = "<ir>", is_rt: bool = False) -> str:
             line = re.sub(r"@free\(", "@m1_blood_free8(", line)
         alloc_lines.append(line)
     ll = "\n".join(alloc_lines) + "\n"
+
+    # ── std.Map 控制掩码原语：定向标量改写（Xtensa 后端向量 i1 缺陷）──────────
+    ll, _replaced = rewrite_ctrl16(ll, where)
 
     validate_after(ll, where, is_rt=is_rt)
     return ll

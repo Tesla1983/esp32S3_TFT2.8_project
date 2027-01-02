@@ -124,6 +124,13 @@ pub fn main() -> u8 {
         let t6 = trap_deep(1)
         let t7 = trap_via_cb(0)
         let m7 = map_probe(2)
+        let m8 = map_update_probe()
+        let m9 = map_remove_probe(5)
+        let m10 = map_reinsert_probe(5)
+        let m11 = map_grow_probe(3)
+        let m12 = map_delete_all_probe(3)
+        let m13 = map_full_probe()
+        let m14 = map_collide_probe()
         let u7 = sys_usleep(1000)
         let k7 = sys_clock_now()
         let l1 = lp_crc16_x(b)
@@ -144,6 +151,8 @@ pub fn main() -> u8 {
           + i6.to_u32() + dm.to_u32() + f32v + f64v + ps + pp2.a + wm.to_u32()
           + bs.to_u32() + bm.e.to_u32() + cv + sl + vs
           + t6 + t7 + m7.to_u32() + u7.to_u32() + k7.to_u32() + l1.to_u32()
+          + m8.to_u32() + m9.to_u32() + m10.to_u32() + m11.to_u32()
+          + m12.to_u32() + m13.to_u32() + m14.to_u32()
           + l2 + l3 + l4.to_u32() + l5 + l6 + l7.to_u32() + l8.to_u32() + l9.to_u32()) & 1).to_u8()
     }
 }
@@ -653,6 +662,229 @@ pub fn sys_clock_now() -> u64 {
 test "map probe VM" {
     assert map_probe(2) == 11
     assert map_probe(1) == 0
+}
+
+// ── std.Map 语义回归矩阵（Xtensa 向量 icmp 修复回归，见 docs/blood-map-defect-rca.md）──
+// 返回值约定：packed 探针返回精确期望值；矩阵探针返回 0=全部通过，非 0=首个失败检查编号。
+
+@export("blood_map_update_probe")
+pub fn map_update_probe() -> u64 {
+    let m = std.Map<u64, u64>.with_capacity(8)
+    std.Map.insert(mut m, 7, 100)
+    std.Map.insert(mut m, 7, 200)
+    let l = std.Map.len(m)
+    let v = match std.Map.lookup(m, 7) { .Some(x) => x, .None => 999 }
+    let c = if std.Map.contains(m, 7) { 1 } else { 0 }
+    (l & 0xF) | ((v & 0xFFF) << 4) | (c << 16)
+}
+
+@export("blood_map_remove_probe")
+pub fn map_remove_probe(k: u32) -> u64 {
+    let key = k.to_u64()
+    let m = std.Map<u64, u64>.with_capacity(8)
+    std.Map.insert(mut m, key, 11)
+    let l1 = std.Map.len(m)
+    let v1 = match std.Map.lookup(m, key) { .Some(x) => x, .None => 99 }
+    let r1 = match std.Map.remove(mut m, key) { .Some(x) => x, .None => 99 }
+    let l2 = std.Map.len(m)
+    let v2 = match std.Map.lookup(m, key) { .Some(x) => x, .None => 99 }
+    let c2 = if std.Map.contains(m, key) { 1 } else { 0 }
+    ((l1 & 0xF)) | ((v1 & 0xFF) << 4) | ((r1 & 0xFF) << 12) | ((l2 & 0xF) << 20)
+        | ((v2 & 0xFF) << 24) | (c2 << 31)
+}
+
+@export("blood_map_reinsert_probe")
+pub fn map_reinsert_probe(k: u32) -> u64 {
+    let key = k.to_u64()
+    let m = std.Map<u64, u64>.with_capacity(8)
+    std.Map.insert(mut m, key, 11)
+    let _ = std.Map.remove(mut m, key)
+    std.Map.insert(mut m, key, 33)
+    let l1 = std.Map.len(m)
+    let v1 = match std.Map.lookup(m, key) { .Some(x) => x, .None => 99 }
+    std.Map.insert(mut m, key, 44)
+    let l2 = std.Map.len(m)
+    let v2 = match std.Map.lookup(m, key) { .Some(x) => x, .None => 99 }
+    let c = if std.Map.contains(m, key) { 1 } else { 0 }
+    ((l1 & 0xF)) | ((v1 & 0xFF) << 4) | ((l2 & 0xF) << 12) | ((v2 & 0xFF) << 16) | (c << 24)
+}
+
+// 零预分配 new() 生长/重哈希 + 删除再插入（tombstone 复用）+ 全键回查
+@export("blood_map_grow_probe")
+pub fn map_grow_probe(n: u32) -> u64 {
+    let cnt = n.to_u64()
+    let m = std.Map<u64, u64>.new()
+    for i in 0..cnt {
+        std.Map.insert(mut m, i, i * 3 + 1)
+    }
+    if std.Map.len(m) != cnt { return 1 }
+    for i in 0..cnt {
+        let ok = match std.Map.lookup(m, i) { .Some(v) => v == i * 3 + 1, .None => false }
+        if !ok { return 2 }
+    }
+    if std.Map.contains(m, cnt) { return 3 }
+    for i in 0..cnt {
+        if i % 3 == 0 {
+            let ok = match std.Map.remove(mut m, i) { .Some(v) => v == i * 3 + 1, .None => false }
+            if !ok { return 4 }
+        }
+    }
+    let want = cnt - (cnt + 2) / 3
+    if std.Map.len(m) != want { return 5 }
+    for i in 0..cnt {
+        if i % 3 == 0 {
+            if std.Map.contains(m, i) { return 6 }
+        } else {
+            let ok = match std.Map.lookup(m, i) { .Some(v) => v == i * 3 + 1, .None => false }
+            if !ok { return 7 }
+        }
+    }
+    for i in 0..cnt {
+        if i % 3 == 0 {
+            std.Map.insert(mut m, i, i * 5 + 2)
+        }
+    }
+    if std.Map.len(m) != cnt { return 8 }
+    for i in 0..cnt {
+        let exp = if i % 3 == 0 { i * 5 + 2 } else { i * 3 + 1 }
+        let ok = match std.Map.lookup(m, i) { .Some(v) => v == exp, .None => false }
+        if !ok { return 9 }
+    }
+    0
+}
+
+// with_capacity(n) 边界容量：插满 n 个键后顺序全删、全键回查、再全量插回
+@export("blood_map_delete_all_probe")
+pub fn map_delete_all_probe(n: u32) -> u64 {
+    let cnt = n.to_u64()
+    let m = std.Map<u64, u64>.with_capacity(cnt)
+    for i in 0..cnt {
+        std.Map.insert(mut m, i * 7 + 3, i * 11)
+    }
+    if std.Map.len(m) != cnt { return 1 }
+    for i in 0..cnt {
+        let k = i * 7 + 3
+        let ok = match std.Map.remove(mut m, k) { .Some(v) => v == i * 11, .None => false }
+        if !ok { return 2 }
+        if std.Map.len(m) != cnt - i - 1 { return 3 }
+    }
+    if std.Map.len(m) != 0 { return 4 }
+    for i in 0..cnt {
+        if std.Map.contains(m, i * 7 + 3) { return 5 }
+    }
+    for i in 0..cnt {
+        std.Map.insert(mut m, i * 7 + 3, i * 13)
+    }
+    if std.Map.len(m) != cnt { return 6 }
+    for i in 0..cnt {
+        let ok = match std.Map.lookup(m, i * 7 + 3) { .Some(v) => v == i * 13, .None => false }
+        if !ok { return 7 }
+    }
+    0
+}
+
+// 槽容量满负载边界（with_capacity(23) => 32 slots, 75% = 24 条）：第 24 条触发扩容
+@export("blood_map_full_probe")
+pub fn map_full_probe() -> u64 {
+    let m = std.Map<u64, u64>.with_capacity(23)
+    for i in 0..24u64 {
+        std.Map.insert(mut m, i * 3, i * 7 + 1)
+    }
+    if std.Map.len(m) != 24 { return 1 }
+    for i in 0..24u64 {
+        let ok = match std.Map.lookup(m, i * 3) { .Some(v) => v == i * 7 + 1, .None => false }
+        if !ok { return 2 }
+    }
+    std.Map.insert(mut m, 72, 169)
+    if std.Map.len(m) != 25 { return 3 }
+    for i in 0..25u64 {
+        let ok = match std.Map.lookup(m, i * 3) { .Some(v) => v == i * 7 + 1, .None => false }
+        if !ok { return 4 }
+    }
+    for i in 0..25u64 {
+        if i % 2 == 0 {
+            let ok = match std.Map.remove(mut m, i * 3) { .Some(v) => v == i * 7 + 1, .None => false }
+            if !ok { return 5 }
+        }
+    }
+    if std.Map.len(m) != 12 { return 6 }
+    for i in 0..25u64 {
+        if i % 2 == 0 {
+            if std.Map.contains(m, i * 3) { return 7 }
+        } else {
+            let ok = match std.Map.lookup(m, i * 3) { .Some(v) => v == i * 7 + 1, .None => false }
+            if !ok { return 8 }
+        }
+    }
+    0
+}
+
+// 固定碰撞键集（Hash.hash(u64)=identity; swar_mix=rotl32(k*0xD1342543DE82EF95)）：
+// 全部键 mixed & 0x3F == 0（同 home group）；其中 13 个 h2=0（同 tag 冲突），
+// 另 15 个 h2 互不相同（填满一个 16 槽组）；87386 作同组同 tag 的缺失键对照。
+@export("blood_map_collide_probe")
+pub fn map_collide_probe() -> u64 {
+    let keys: [u64] = [
+        0, 2779, 13266, 19568, 30055, 40542, 43321, 46844, 57331, 67818, 70597, 74120, 84607,
+        579, 546, 513, 397, 364, 331, 976, 943, 910, 182, 149, 116, 794, 761, 728
+    ]
+    let m = std.Map<u64, u64>.with_capacity(64)
+    for i in 0..keys.len() {
+        std.Map.insert(mut m, keys[i], i * 17 + 5)
+    }
+    if std.Map.len(m) != 28 { return 1 }
+    for i in 0..keys.len() {
+        let ok = match std.Map.lookup(m, keys[i]) { .Some(v) => v == i * 17 + 5, .None => false }
+        if !ok { return 2 }
+    }
+    if std.Map.contains(m, 87386) { return 3 }
+    match std.Map.lookup(m, 87386) { .Some(_) => { return 4 }, .None => {} }
+    match std.Map.remove(mut m, 87386) { .Some(_) => { return 5 }, .None => {} }
+    for i in 0..keys.len() {
+        if i % 2 == 0 {
+            let ok = match std.Map.remove(mut m, keys[i]) { .Some(v) => v == i * 17 + 5, .None => false }
+            if !ok { return 6 }
+        }
+    }
+    if std.Map.len(m) != 14 { return 7 }
+    for i in 0..keys.len() {
+        if i % 2 == 0 {
+            if std.Map.contains(m, keys[i]) { return 8 }
+        } else {
+            let ok = match std.Map.lookup(m, keys[i]) { .Some(v) => v == i * 17 + 5, .None => false }
+            if !ok { return 9 }
+        }
+    }
+    for i in 0..keys.len() {
+        if i % 2 == 0 {
+            std.Map.insert(mut m, keys[i], i * 23 + 7)
+        }
+    }
+    if std.Map.len(m) != 28 { return 10 }
+    for i in 0..keys.len() {
+        let exp = if i % 2 == 0 { i * 23 + 7 } else { i * 17 + 5 }
+        let ok = match std.Map.lookup(m, keys[i]) { .Some(v) => v == exp, .None => false }
+        if !ok { return 11 }
+    }
+    0
+}
+
+test "map regress matrix VM" {
+    assert map_update_probe() == (1u64 | (200u64 << 4) | (1u64 << 16))
+    assert map_remove_probe(5) == (1u64 | (11u64 << 4) | (11u64 << 12) | (99u64 << 24))
+    assert map_reinsert_probe(5) == (1u64 | (33u64 << 4) | (1u64 << 12) | (44u64 << 16) | (1u64 << 24))
+    assert map_grow_probe(1) == 0
+    assert map_grow_probe(2) == 0
+    assert map_grow_probe(5) == 0
+    assert map_grow_probe(64) == 0
+    assert map_grow_probe(300) == 0
+    assert map_delete_all_probe(12) == 0
+    assert map_delete_all_probe(13) == 0
+    assert map_delete_all_probe(24) == 0
+    assert map_delete_all_probe(25) == 0
+    assert map_delete_all_probe(96) == 0
+    assert map_full_probe() == 0
+    assert map_collide_probe() == 0
 }
 
 test "seq newer VM" {

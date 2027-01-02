@@ -1,10 +1,11 @@
 # std.Map Xtensa 缺陷根因分析与定向修复探索报告
 
-- 日期：2027-01-02（收尾审计建议的 P0/P1/P2 探索，全程隔离执行）
-- 状态：**根因已定位、定向修复已在实板验证有效（P0 矩阵 22/22 PASS，n≤1000）**
-- 隔离声明：探索全程只在 `.workbuddy/` 临时区进行，正式仓库代码零改动（`git status` 干净、
-  隔离检查 RC=0），正式固件 `libblood.a`（`db1a1336…`）与工具链锁（Blood 0.0.28）未动；
-  探索结束后板已恢复正式 ON 固件、临时构建产物已删除，本报告与证据日志保留。
+- 日期：2027-01-02（收尾审计建议的 P0/P1/P2 探索，先在隔离区完成；同日另一轮正式集成，见 §7）
+- 状态：**根因已定位（高置信度）；定向标量改写已正式接入 `tools/blood/ir2xtensa.py` 并通过
+  主机/VM/Xtensa 编译与实板回归（`BLOOD_MAP_RESULT: PASS`，全量 2134/0）**
+- 隔离声明（§1–§6 为隔离探索阶段记录）：探索阶段只在 `.workbuddy/` 临时区进行，未动正式
+  管线与 `libblood.a`（当时 `db1a1336…`）；探索产物后来全部移入独立项目
+  `E:\blood_map_fix`（不删除），随后按 §7 正式合入本仓库。
 
 ## 1. 结论（一句话）
 
@@ -88,3 +89,46 @@
   `.workbuddy/log_r2_on.txt`（正式 ON 恢复复核）；
 - 正式固件最终状态：板载正式 ON（重编 ELF `7f5160d1…`，与 `742b6a2e…` 同配置同行为），
   `libblood.a` 未变（`db1a1336…`）。
+
+---
+
+## 7. 正式集成（2027-01-02，主仓库）
+
+独立项目 `E:\blood_map_fix` 验证后合入本仓库，改动清单：
+
+- `tools/blood/ir2xtensa.py`：新增规则 7 `rewrite_ctrl16()`——对
+  `blood$std.(ctrl_match16|ctrl_empty16|ctrl_deleted16)$*` 三个原语（本次新发现
+  `ctrl_deleted16` 同样受害，0xFE 哨兵）做签名/哨兵/缺陷形态校验后替换为逐字节标量循环；
+  新增 `_vector_i1_gate()` fail-closed 门禁（未登记函数出现 `bitcast <N x i1>→iK` 即拒绝；
+  显式豁免名单为既有非 Map std ascii/utf8 辅助：`is_ascii_short`、`find_non_ascii*`、
+  `kl_is_valid`、`skip_ascii_ge64`、`validate_utf8_nonascii`，作为后续跟踪项）；移除旧
+  `_std_map_gate`（不再禁止 std.Map 使用）。
+- `tools/blood/build_shards.py` / `build_esp32s3.py`：累计 `ctrl_rewrite_hits` 写入
+  manifest；IR 引用 `std.Map` 时三类原语必须全部命中，否则构建失败。
+- 回归材料入库 `tests/blood/map_fix/`：`ir/ctrl_pre.ll`（修复前真实 IR 片段）、
+  `ir/ctrl_post.ll`（golden 输出）、`test_map_rewrite.py`（golden/形态/5 个门禁负例/可选
+  主机语义对拍/可选 Xtensa 编译与反汇编 BR 指令计数）、`README.md`。
+- 探针与固件：`tests/blood/probe/lib.blood` 新增 7 个 Map 语义矩阵导出
+  （update/remove+reinsert/grow 零容量/delete_all 边界容量/full 满载扩容/collide 固定碰撞
+  键集）+ VM 断言；`main()` 补齐新探针调用；`tests/blood/esp32s3_app/main/main.c` 全量
+  ck 计数 + 重复运行 + 堆平衡（±256B），移除 known-fail 豁免。
+- CI：`.github/workflows/blood.yml` 新增 `map-fix-regression` job（ubuntu-latest 自带 clang，
+  `--require-host` 跑主机语义对拍）；`blood-build` job 增加 Xtensa 编译/反汇编回归步骤
+  （`--require-xtensa`）。
+
+### 7.1 验证记录
+
+| 项 | 结果 |
+|---|---|
+| `python tests/blood/map_fix/test_map_rewrite.py`（本机无 clang） | golden/shape/5 门禁负例 PASS；Xtensa -O0/-O1/-O2 编译通过且 `rsr.br/wsr.br` 计数 0；主机对拍待 CI |
+| `blood check` / `blood test --engine vm` | check ok；VM 7/7 passed |
+| `libblood.a`（主仓库重建） | `e7e086908732b2107da550add1e7eefd2b17fc698e2c1b2cfcd75afa7162e94a`（1,511,522 B；39 shard 0 失败；`ctrl_rewrite_hits`: 3 类各 2） |
+| 主仓库测试固件 ELF | `bea69127df3b191e6a69dc6d7b2c55f5e2d9d1eee6cdeb69b51e61ced75f2046`；板上 `app_elf_sha256` 一致，`MAP verdict: PASS`，`MAP heap balance delta=0`（`.workbuddy/log_mapfix_main_boot.txt`） |
+| 独立项目同源测试固件全量回归（ELF `18fe1d…`） | `checks: pass=2134 fail=0`；`BLOOD_MAP_RESULT: PASS (pass=113 fail=0)`；M2/M4/M5/M6/M7/SYS/M512/M8 全 PASS |
+| 正式 ON 固件（链接新 libblood.a） | ELF `32802bab46ad48972103d7670fbfbe26b9ec5811f079520889c6c528e1f6287d`；BIN `ba728a76fb020be86c75c2fee90b2907d3f1034dcd52ef598605f46b51c5281b`；已烧录，`app_init` ELF SHA 一致，25s 日志：影子 `prod=proc=31 drop=0 fused=0`、LoRa ROUND 3 `10/10`、IMU 健康 |
+
+### 7.2 待上游审计确认
+
+- CI（`map-fix-regression` 主机语义对拍 + `blood-build` Xtensa 回归）结果；
+- 非 Map 的 std ascii/utf8 辅助函数同类向量 i1 形态（当前豁免名单）是否另立项修复；
+- 上游 AI 审计本集成。

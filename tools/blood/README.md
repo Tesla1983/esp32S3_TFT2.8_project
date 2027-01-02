@@ -85,6 +85,11 @@ idf.py set-target esp32s3 build
 - 非 rt 分片出现 `llvm.wasm.*` 立即拒绝；rt 分片 `grow_to` 桩化后必须无 `llvm.wasm.*` 残留。
 - 改写后自检：无 `thread_local`、无 `llvm.threadlocal.address`、无 `align 64/128`、
   无 `target-features`/`target-cpu`、无 `wasm-export-name`。
+- `std.Map` 控制掩码原语（`std.ctrl_match16/empty16/deleted16`）定向改写为标量循环等价体：
+  define 签名/哨兵（128 / 254）/缺陷形态任一不符即拒绝；未登记函数出现
+  `bitcast <N x i1> -> iK` 亦拒绝（除显式登记的非 Map std ascii/utf8 辅助函数）；
+  构建期还校验 `ctrl_rewrite_hits`：IR 引用 `std.Map` 时三类原语必须全部命中
+  （回归材料见 `tests/blood/map_fix/`，根因见 `docs/blood-map-defect-rca.md`）。
 - `blood --version` 与 `toolchain.lock.json` 不符即拒绝（除非显式 `--allow-version-mismatch`）。
 
 ## CI

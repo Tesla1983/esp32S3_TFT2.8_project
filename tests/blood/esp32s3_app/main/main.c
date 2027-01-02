@@ -80,6 +80,13 @@ extern uint16_t blood_lp_crc16_bit(const uint8_t *data, uint32_t len);
 
 /* Map / std.sys */
 extern uint64_t blood_map_probe(uint32_t n);
+extern uint64_t blood_map_update_probe(void);
+extern uint64_t blood_map_remove_probe(uint32_t k);
+extern uint64_t blood_map_reinsert_probe(uint32_t k);
+extern uint64_t blood_map_grow_probe(uint32_t n);
+extern uint64_t blood_map_delete_all_probe(uint32_t n);
+extern uint64_t blood_map_full_probe(void);
+extern uint64_t blood_map_collide_probe(void);
 extern int32_t  blood_sys_usleep(int32_t us);
 extern uint64_t blood_sys_clock_now(void);
 
@@ -109,7 +116,6 @@ static uint32_t rnd32(void)
 }
 
 static int s_pass, s_fail;
-static int s_map_known_fail; /* std.Map Xtensa 桥接已知缺陷（VM 正确），单独计数不计入 M6/M7 */
 static void ck(int cond, const char *what, uint32_t a, uint32_t b)
 {
     if (cond) { s_pass++; return; }
@@ -2000,10 +2006,14 @@ static void test_lproto_perf(void)
  * Map 与 std.sys 验证
  * ══════════════════════════════════════════════════════════════════════════ */
 typedef struct { uint32_t x; } m_u32_arg_t;
-static int wrap_map_probe(void *arg)
-{
-    return (int)blood_map_probe(((m_u32_arg_t *)arg)->x);
-}
+static int wrap_map_probe(void *arg)      { return (int)blood_map_probe(((m_u32_arg_t *)arg)->x); }
+static int wrap_map_update(void *arg)     { (void)arg; return (int)blood_map_update_probe(); }
+static int wrap_map_remove(void *arg)     { return (int)blood_map_remove_probe(((m_u32_arg_t *)arg)->x); }
+static int wrap_map_reinsert(void *arg)   { return (int)blood_map_reinsert_probe(((m_u32_arg_t *)arg)->x); }
+static int wrap_map_grow(void *arg)       { return (int)blood_map_grow_probe(((m_u32_arg_t *)arg)->x); }
+static int wrap_map_delete_all(void *arg) { return (int)blood_map_delete_all_probe(((m_u32_arg_t *)arg)->x); }
+static int wrap_map_full(void *arg)       { (void)arg; return (int)blood_map_full_probe(); }
+static int wrap_map_collide(void *arg)    { (void)arg; return (int)blood_map_collide_probe(); }
 
 static uint64_t map_probe_model(uint32_t n)
 {
@@ -2017,33 +2027,73 @@ static uint64_t map_probe_model(uint32_t n)
     return sum;
 }
 
+static void map_check(blood_bridge_fn_t fn, void *arg, const char *what, uint32_t exp)
+{
+    blood_bridge_trap_info_t ti;
+    int32_t got = blood_bridge_call(fn, arg, &ti);
+    if (ti.trapped) {
+        printf("MAP %s TRAPPED kind=%d\n", what, ti.trap_kind);
+        ck(0, what, (uint32_t)got, exp);
+        return;
+    }
+    ck((uint32_t)got == exp, what, (uint32_t)got, exp);
+}
+
+/* 语义矩阵：全部计入 ck（std.Map 已正式修复，不再有 known-fail 豁免）。 */
+static void test_map_matrix(void)
+{
+    map_check(wrap_map_update, NULL, "map_update", 1u | (200u << 4) | (1u << 16));
+    {
+        m_u32_arg_t a = { .x = 5 };
+        /* l1=1 v1=11 r1=11 l2=0 v2=99(缺失哨兵) c2=0 */
+        map_check(wrap_map_remove, &a, "map_remove_none",
+                  1u | (11u << 4) | (11u << 12) | (99u << 24));
+        /* l1=1 v1=33 l2=1 v2=44 c=1（删除后再插入 + 覆盖写仍保持 len=1） */
+        map_check(wrap_map_reinsert, &a, "map_reinsert_overwrite",
+                  1u | (33u << 4) | (1u << 12) | (44u << 16) | (1u << 24));
+    }
+    static const uint32_t gns[] = { 1, 2, 5, 64, 200, 500, 1000 };
+    for (size_t k = 0; k < sizeof(gns) / sizeof(gns[0]); k++) {
+        m_u32_arg_t a = { .x = gns[k] };
+        map_check(wrap_map_grow, &a, "map_grow_zero_cap", 0);
+    }
+    static const uint32_t dns[] = { 1, 12, 13, 24, 25, 48, 49, 96, 200 };
+    for (size_t k = 0; k < sizeof(dns) / sizeof(dns[0]); k++) {
+        m_u32_arg_t a = { .x = dns[k] };
+        map_check(wrap_map_delete_all, &a, "map_delete_all", 0);
+    }
+    map_check(wrap_map_full, NULL, "map_full_boundary", 0);
+    map_check(wrap_map_collide, NULL, "map_collide", 0);
+}
+
 static void test_map_probes(void)
 {
-    const uint32_t ns[] = { 1, 2, 5, 64, 200 };
-    int map_ok = 1;
+    static const uint32_t ns[] = { 1, 2, 5, 64, 200, 500, 1000 };
     for (size_t k = 0; k < sizeof(ns) / sizeof(ns[0]); k++) {
         m_u32_arg_t ma = { .x = ns[k] };
         blood_bridge_trap_info_t ti;
         int64_t got = blood_bridge_call(wrap_map_probe, &ma, &ti);
         uint64_t exp = map_probe_model(ns[k]);
         if (ti.trapped) {
-            map_ok = 0;
-            printf("MAP probe n=%lu TRAPPED kind=%d\n", (unsigned long)ns[k], ti.trap_kind);
-        } else if ((uint64_t)got != exp) {
-            map_ok = 0;
-            printf("MAP probe n=%lu got=%lld exp=%llu\n",
-                   (unsigned long)ns[k], (long long)got, (unsigned long long)exp);
+            printf("MAP probe n=%lu TRAPPED kind=%d\n",
+                   (unsigned long)ns[k], ti.trap_kind);
+            ck(0, "map_probe", (uint32_t)got, (uint32_t)exp);
+        } else {
+            ck((uint64_t)got == exp, "map_probe", (uint32_t)got, (uint32_t)exp);
         }
     }
-    printf("MAP probe verdict: %s（Xtensa 桥接已知缺陷：insert 后 len 正确但 lookup/find 失效，"
-           "n>=5 trap kind=5；VM 引擎全过。详见 docs/blood-m6-m7-esp32s3.md）\n",
-           map_ok ? "PASS" : "FAIL (known defect)");
-    if (!map_ok) s_map_known_fail++;
-
-    /* Map 在 Xtensa 桥接上确认不可用（VM 正确；insert 后 len 正确但 lookup/find 探测
-     * 失效，n>=5 trap kind=5，n>=500 连 trap 桥都无法恢复 ⇒ 不再继续探测）。
-     * 结论与复现步骤见 docs/blood-m6-m7-esp32s3.md；升级 Blood 版本后须重测。 */
-
+    test_map_matrix();
+    /* 重复运行矩阵 + 堆平衡（分配释放必须回到原点，容忍分配器碎片 ±256B） */
+    test_map_matrix();                 /* 预热（首次 grow 可能扩 arena 缓存） */
+    size_t hb = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    for (int r = 0; r < 3; r++) test_map_matrix();
+    size_t ha = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    int64_t hd = (int64_t)ha - (int64_t)hb;
+    printf("MAP heap balance: free before=%u after=%u delta=%" PRId64 "\n",
+           (unsigned)hb, (unsigned)ha, hd);
+    ck(hd >= -256 && hd <= 256, "map_heap_balance", (uint32_t)hb, (uint32_t)ha);
+    printf("MAP verdict: %s（std.Map Xtensa 向量 icmp 定向修复回归）\n",
+           (s_fail == 0) ? "PASS" : "see fail count");
 }
 
 /* std.sys 验证（usleep / clock），独立统计 */
@@ -2603,8 +2653,10 @@ void app_main(void)
     int m7_pass = s_pass - p7, m7_fail = s_fail - f7;
 
     /* std.sys（usleep/clock）与 std.Map（已知缺陷独立 verdict） */
-    int ps = s_pass, fs = s_fail;
+    int pm = s_pass, fm = s_fail;
     test_map_probes();
+    int map_pass = s_pass - pm, map_fail = s_fail - fm;
+    int ps = s_pass, fs = s_fail;
     test_std_sys();
     int sys_pass = s_pass - ps, sys_fail = s_fail - fs;
 
@@ -2639,8 +2691,8 @@ void app_main(void)
            (m7_fail == 0) ? "PASS" : "FAIL", m7_pass, m7_fail);
     printf("BLOOD_SYS_RESULT: %s (pass=%d fail=%d)\n",
            (sys_fail == 0) ? "PASS" : "FAIL", sys_pass, sys_fail);
-    printf("BLOOD_MAP_RESULT: %s (known_fail=%d，VM 引擎对照通过；桥接缺陷待上游复核)\n",
-           s_map_known_fail ? "FAIL" : "PASS", s_map_known_fail);
+    printf("BLOOD_MAP_RESULT: %s (pass=%d fail=%d)\n",
+           (map_fail == 0) ? "PASS" : "FAIL", map_pass, map_fail);
     fflush(stdout);
 
     for (;;) {

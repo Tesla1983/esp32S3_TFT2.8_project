@@ -1,6 +1,12 @@
 # Blood M6/M7 + Map/std.sys on ESP32-S3（2026-12-31）
 
-> 结论：**M6（trap 恢复专项：多层调用 + 锁责任）与 M7（`lora_proto` 全量 Blood 化 + 同 `-O2`
+> **后续更新（2027-01-02）**：`std.Map` 的 Xtensa 缺陷根因已定位（esp-clang 向量 `icmp`
+> + `bitcast <16 x i1>→i16` 标量化 lane 映射错乱），定向 IR 标量改写已正式接入
+> `tools/blood/ir2xtensa.py` 并实板回归通过（`BLOOD_MAP_RESULT: PASS`）；本文件 §4/§7
+> 中「不得使用 std.Map / known-fail」为当时历史结论，已被修复取代（见
+> `docs/blood-map-defect-rca.md` §7 与 `tests/blood/map_fix/`）。
+
+> 结论（2026-12-31 当时）：**M6（trap 恢复专项：多层调用 + 锁责任）与 M7（`lora_proto` 全量 Blood 化 + 同 `-O2`
 > 公平性能对比）实板通过**；`std.sys` 的 `SleepSys`/`Clock` 经垫片可用；**`std.Map` 在 Xtensa
 > 桥接上确认存在代码生成缺陷（VM 正确、实板 lookup 失效），单独标记为已知不可用**。
 > 测试固件 ELF `41b8fe081c08...`：`checks: pass=1901 fail=0`，M2/M4/M5/M6/M7 全 PASS，

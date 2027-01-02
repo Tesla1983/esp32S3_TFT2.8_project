@@ -845,3 +845,20 @@ APP_LORA_SHADOW_CONS_CORE=1 APP_LORA_SHADOW_CONS_PRIO=1`），ELF SHA256
 - IMU 全部健康：`int1_isr` 66–70/35s（≈2.0/s）、`rounds=0`、`frames` ≈103 帧/s、`dup=0`、`ovf=0 err=0 seq_err=0`；
 - 影子旁路 10/10 正常：`prod=proc`、`drop=0`、`fused=0`、无差异桶计数；LoRa 每轮 4–5 轮 ACK 全过（retry=0 fail=0）；
 - 无一例芯片态瞬态（0x40/0xFF/风暴）复现——断电冷启动矩阵收口，与既有结论（瞬态需断电恢复、软复位不可清除）一致。
+
+---
+
+## 23. std.Map Xtensa 修复正式接入（2027-01-02）
+
+- 独立项目 `E:\blood_map_fix` 验证后，把 std.Map 修复合入主仓库：
+  - `tools/blood/ir2xtensa.py`：规则 7 `rewrite_ctrl16()`（3 原语 `ctrl_match16/empty16/deleted16`
+    标量改写，签名/哨兵/形态不符即报错）+ `_vector_i1_gate()`（未登记 `bitcast <N x i1>→iK` 拒绝）；
+  - `build_shards.py` / `build_esp32s3.py`：`ctrl_rewrite_hits` 入 manifest，IR 引用 `std.Map`
+    时三类原语必须全部命中；
+  - `tests/blood/map_fix/` 回归材料；探针新增 7 个 Map 语义矩阵导出 + C 侧全量 ck + 堆平衡检查；
+  - CI：`blood.yml` 新增 `map-fix-regression`（ubuntu-latest clang，`--require-host`），
+    `blood-build` 增加 `--require-xtensa` 编译/反汇编回归步骤。
+- 产物：`libblood.a` `e7e08690…`（1,511,522 B）；测试固件 ELF `bea69127…`（板测 MAP PASS、
+  heap delta=0；独立项目同源 ELF `18fe1d…` 全量 `checks 2134/0`、`BLOOD_MAP_RESULT PASS 113/0`）；
+  正式 ON 固件 ELF `32802bab…` / BIN `ba728a76…` 已烧录，25s 日志 `prod=proc=31`、LoRa ROUND 3
+  `10/10`。详见 `docs/blood-map-defect-rca.md` §7。

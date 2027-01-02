@@ -183,8 +183,18 @@ def main(argv: list[str] | None = None) -> int:
         shards_dir = args.work / "shards"
         if shards_dir.exists():
             shutil.rmtree(shards_dir)
+        ctrl_stats: dict[str, int] = {}
         objs = compile_shards(ir_dir, shards_dir, clang,
-                              log=lambda s: print(f"[blood-build] {s}"))
+                              log=lambda s: print(f"[blood-build] {s}"), stats=ctrl_stats)
+        # std.Map 命中校验（fail-closed）：IR 一旦引用 std.Map，三类控制掩码原语都必须
+        # 在分片里被识别并定向改写；任何一类未命中 => 说明改写器与真实 IR 形态脱节，拒绝出库。
+        if any("std.Map" in p.read_text(encoding="utf-8") for p in ir_files if p not in rt_files):
+            missing = [k for k in ("ctrl_match16", "ctrl_empty16", "ctrl_deleted16")
+                       if ctrl_stats.get(k, 0) < 1]
+            if missing:
+                raise BloodIRError(
+                    "std.Map 定向改写未命中（缺失控制原语：%s）=> 拒绝构建" % ", ".join(missing))
+            print(f"[blood-build] std.Map ctrl rewrites: {ctrl_stats}")
 
         # ── 4. rt 手术 + 编译 ───────────────────────────────────────────────
         rt_ll = surgery(rt_files[0].read_text(encoding="utf-8"), rt_files[0].name)
@@ -221,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                 "compiled": len(objs),
                 "ir_sha256": {p.name: sha256_file(p) for p in ir_files},
                 "obj_sha256": {p.name: sha256_file(p) for p in objs + [rt_obj]},
+                "ctrl_rewrite_hits": ctrl_stats,
             },
             "output": {"path": str(args.out), "size": args.out.stat().st_size,
                        "sha256": sha256_file(args.out)},
