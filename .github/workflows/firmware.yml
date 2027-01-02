@@ -44,6 +44,10 @@ jobs:
     container:
       image: espressif/idf:v6.1
       options: --user root
+    env:
+      # 发布固件开关唯一来源：构建参数 / 配置门禁 / BUILD_INFO / Release 正文共用，
+      # 防止列表漂移（2027-01-02 审计）。
+      FIRMWARE_FLAGS: "APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW=1 APP_LORA_CORE=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -123,33 +127,25 @@ jobs:
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh"
-          # 构建开关与仓库当前交付固件配置一致：
+          # 构建开关与仓库当前交付固件配置一致（唯一来源 = 本 job 的 env.FIRMWARE_FLAGS）：
           #   ③ EC11 测试屏 + ④ LoRa 信息屏开启；AUTOSHOW/MQTT/基准默认关闭；
-          #   2027-01-01 S3 起正式固件默认接入 Blood 影子旁路 ON 候选
-          #   （APP_LORA_SHADOW=1 / APP_LORA_CORE=1，见 docs/blood-shadow-bypass.md §15）
-          idf.py \
-            -DAPP_EC11_TEST=1 \
-            -DAPP_EC11_AUTOSHOW=0 \
-            -DAPP_LORA_TEST=1 \
-            -DAPP_LORA_SHADOW=1 \
-            -DAPP_LORA_CORE=1 \
-            -DAPP_MQTT_REPORT=0 \
-            -DAPP_RUN_LVGL_BENCHMARK=0 \
-            build
+          #   Blood 影子旁路 ON 候选（APP_LORA_SHADOW=1 / APP_LORA_CORE=1）
+          IDF_ARGS=()
+          for kv in $FIRMWARE_FLAGS; do
+            IDF_ARGS+=("-D$kv")
+          done
+          idf.py "${IDF_ARGS[@]}" build
 
       - name: Verify release build config (CMakeCache guard)
         shell: bash
         run: |
           set -euo pipefail
           # 2027-01-02 审计响应：显式校验 CACHE 实际生效值，防止沿用旧缓存发布错误配置
-          python3 tools/check_build_config.py --cache build/CMakeCache.txt \
-            --expect APP_EC11_TEST=1 \
-            --expect APP_EC11_AUTOSHOW=0 \
-            --expect APP_LORA_TEST=1 \
-            --expect APP_LORA_SHADOW=1 \
-            --expect APP_LORA_CORE=1 \
-            --expect APP_MQTT_REPORT=0 \
-            --expect APP_RUN_LVGL_BENCHMARK=0
+          EXPECT_ARGS=()
+          for kv in $FIRMWARE_FLAGS; do
+            EXPECT_ARGS+=(--expect "$kv")
+          done
+          python3 tools/check_build_config.py --cache build/CMakeCache.txt "${EXPECT_ARGS[@]}"
 
       - name: Package firmware artifacts
         shell: bash
@@ -176,7 +172,7 @@ jobs:
           run_id=${GITHUB_RUN_ID}
           built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           idf_version=v6.1 (espressif/idf:v6.1)
-          flags=APP_EC11_TEST=1 APP_EC11_AUTOSHOW=0 APP_LORA_TEST=1 APP_LORA_SHADOW=1 APP_LORA_CORE=1 APP_MQTT_REPORT=0 APP_RUN_LVGL_BENCHMARK=0
+          flags=${FIRMWARE_FLAGS}
           credentials=placeholder (password.h.example / mqtt_secret.h.example)
           flash=python -m esptool --chip esp32s3 -p COMx -b 921600 write_flash 0x0 esp32S3_TFT2.8_project-${SAFE_VERSION}-merged.bin
           EOF
@@ -204,7 +200,7 @@ jobs:
 
             - 构建提交：`${{ github.sha }}`
             - 工具链：`espressif/idf:v6.1`（ESP-IDF v6.1）
-            - 构建开关：`APP_EC11_TEST=1` `APP_EC11_AUTOSHOW=0` `APP_LORA_TEST=1` `APP_MQTT_REPORT=0`
+            - 构建开关：`${{ env.FIRMWARE_FLAGS }}`
             - 凭据：使用 `password.h.example` / `mqtt_secret.h.example` 占位值（不含真实 WiFi / MQTT 凭据）
 
             ### 拉取与烧录
