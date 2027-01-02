@@ -15,7 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -112,7 +112,7 @@ class TelemetryViewModel(
         while (currentCoroutineContext().isActive) {
             val outcome = try {
                 withContext(ioDispatcher) {
-                    coroutineContext.job.invokeOnCancellation { client.cancelActive() }
+                    coroutineContext[Job]?.invokeOnCancellation { client.cancelActive() }
                     client.fetch(endpoint)
                 }
             } catch (e: CancellationException) {
