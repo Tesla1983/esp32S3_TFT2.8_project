@@ -2,8 +2,9 @@ package com.tesla.envtelemetry
 
 import java.util.Collections
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,71 +32,94 @@ class TelemetryViewModelTest {
         }
     }
 
+    private fun testDispatcher() = StandardTestDispatcher()
+
     @Test
-    fun noPollingBeforeFirstStart() = runTest(UnconfinedTestDispatcher()) {
+    fun noPollingBeforeFirstStart() = runTest(testDispatcher()) {
+        val io = StandardTestDispatcher(testScheduler)
         val client = FakeClient().apply { response = FetchOutcome.HttpResponse(200, valid) }
-        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = io)
         advanceTimeBy(10_000)
+        runCurrent()
         assertEquals(0, client.urls.size)
         vm.onStart()
+        runCurrent()
         assertEquals(1, client.urls.size)
         assertEquals(ConnectionStatus.CONNECTED, vm.ui.value.status)
         vm.onStop()
+        runCurrent()
     }
 
     @Test
-    fun consecutiveStopRestartNeverLosesStop() = runTest(UnconfinedTestDispatcher()) {
+    fun consecutiveStopRestartNeverLosesStop() = runTest(testDispatcher()) {
+        val io = StandardTestDispatcher(testScheduler)
         val client = FakeClient().apply { response = FetchOutcome.HttpResponse(200, valid) }
-        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = io)
         vm.onStart()
         vm.onStop()
         vm.onStart()
         vm.onStop()
+        runCurrent()
         val settled = client.urls.size
         advanceTimeBy(60_000)
+        runCurrent()
         assertEquals(settled, client.urls.size)
         assertTrue(client.cancellations > 0)
     }
 
     @Test
-    fun endpointChangeRestartsWithValidatedHost() = runTest(UnconfinedTestDispatcher()) {
+    fun endpointChangeRestartsWithValidatedHost() = runTest(testDispatcher()) {
+        val io = StandardTestDispatcher(testScheduler)
         val client = FakeClient().apply { response = FetchOutcome.HttpResponse(200, valid) }
-        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = io)
         vm.onStart()
+        runCurrent()
         assertFalse(vm.setHost("8.8.8.8"))
         assertTrue(vm.setHost("192.168.1.5"))
+        runCurrent()
         assertEquals("192.168.1.5", vm.ui.value.host)
         assertEquals("http://192.168.1.5:80/api/sensor", client.urls.last())
         vm.onStop()
+        runCurrent()
     }
 
     @Test
-    fun networkAvailableResetsBackoffOnlyInForeground() = runTest(UnconfinedTestDispatcher()) {
+    fun networkAvailableResetsBackoffOnlyInForeground() = runTest(testDispatcher()) {
+        val io = StandardTestDispatcher(testScheduler)
         val client = FakeClient().apply { response = FetchOutcome.NetworkFailure("timeout") }
-        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = io)
         vm.onStart()
+        runCurrent()
         advanceTimeBy(40_000)
+        runCurrent()
         val before = client.urls.size
         vm.onNetworkAvailable()
+        runCurrent()
         assertEquals(before + 1, client.urls.size)
         vm.onStop()
+        runCurrent()
         val stopped = client.urls.size
         vm.onNetworkAvailable()
         advanceTimeBy(40_000)
+        runCurrent()
         assertEquals(stopped, client.urls.size)
     }
 
     @Test
-    fun protocolInvalidKeepsLastValidSample() = runTest(UnconfinedTestDispatcher()) {
+    fun protocolInvalidKeepsLastValidSample() = runTest(testDispatcher()) {
+        val io = StandardTestDispatcher(testScheduler)
         val client = FakeClient().apply { response = FetchOutcome.HttpResponse(200, valid) }
-        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = UnconfinedTestDispatcher(testScheduler))
+        val vm = TelemetryViewModel(client = client, externalScope = this, ioDispatcher = io)
         vm.onStart()
+        runCurrent()
         val good = vm.ui.value.sample
         assertNotNull(good)
         client.response = FetchOutcome.HttpResponse(500, valid)
         advanceTimeBy(2_000)
+        runCurrent()
         assertEquals(ConnectionStatus.PROTOCOL_INVALID, vm.ui.value.status)
         assertEquals(good, vm.ui.value.sample)
         vm.onStop()
+        runCurrent()
     }
 }
