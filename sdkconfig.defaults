@@ -14,13 +14,11 @@ CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
-# 允许 xTaskCreateStatic 的栈位于外部 RAM（配置值保留不动；原 Goose 旁路 24 KB
-# 任务栈已随 2027-01-02 EC11 重写移除，此选项供静态任务栈放外部 RAM 场景使用）。
-# ESP-IDF 6.x 的名称是 FREERTOS_TASK_CREATE_ALLOW_EXT_MEM；旧名
-# CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY 已废弃（见 IDF
-# components/freertos/sdkconfig.rename）。Kconfig 默认 y，但显式固定、
-# 不依赖默认值（2026-12-30 审计 P3）。
-CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# 2027-01-02 审计响应：显式关闭「xTaskCreateStatic 栈可位于外部 RAM」能力。
+# Goose 旁路移除后项目内无任何 PSRAM 任务栈使用者（LVGL 任务栈为默认 INTERNAL，
+# 影子执行器任务栈为内部 .bss 静态数组）；IDF Kconfig 默认 y，这里显式置 n
+# 以免误用（见 IDF components/freertos/Kconfig: FREERTOS_TASK_CREATE_ALLOW_EXT_MEM）。
+# CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM is not set
 # 将LVGL关键代码放入IRAM以加速执行
 CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y
 # 允许将只读数据放入PSRAM

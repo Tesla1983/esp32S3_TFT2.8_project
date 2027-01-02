@@ -18,6 +18,16 @@ set(APP_EC11_TEST "0" CACHE STRING
 set(APP_EC11_AUTOSHOW "0" CACHE STRING
     "诊断用：上电自动切到 ③ EC11 测试屏一次（正常保持 0）")
 
+# 2027-01-02 审计响应：CACHE 变量只接受 0/1，并在每次配置显式输出实际生效值，
+# 避免「沿用旧缓存」静默产出与预期不符的固件（发布门禁用 tools/check_build_config.py）。
+if(NOT APP_EC11_TEST MATCHES "^[01]$")
+    message(FATAL_ERROR "APP_EC11_TEST 只能为 0 或 1（实际='${APP_EC11_TEST}'）")
+endif()
+if(NOT APP_EC11_AUTOSHOW MATCHES "^[01]$")
+    message(FATAL_ERROR "APP_EC11_AUTOSHOW 只能为 0 或 1（实际='${APP_EC11_AUTOSHOW}'）")
+endif()
+message(STATUS "EC11 开关（CMake CACHE）：APP_EC11_TEST=${APP_EC11_TEST} APP_EC11_AUTOSHOW=${APP_EC11_AUTOSHOW}（正式固件：TEST=1/AUTOSHOW=0）")
+
 # ── TP1110-MK20 LoRa / UART1 自检 + ④ 信息屏（2026-11-14）──────────────
 # 默认 1（2027-01-01 起正式固件含 LoRa 链路与 Blood 影子旁路；见 docs/blood-shadow-bypass.md S3）：
 #   lora_probe.c / gui_lora.c 编译真实任务与④信息屏，UART1(GPIO17/18) 被占用。
