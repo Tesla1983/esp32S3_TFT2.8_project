@@ -38,7 +38,6 @@ static lv_obj_t *s_lbl_chk_cw;
 static lv_obj_t *s_lbl_chk_ccw;
 static lv_obj_t *s_lbl_chk_sw;
 static lv_obj_t *s_lbl_pins;  /* 实时引脚电平诊断行 G5/G6/G15 */
-static lv_obj_t *s_lbl_goose; /* Goose 旁路解码结果（与上面 COUNT 对照） */
 
 /* ── 行差分缓存（2026-12-30 闪烁修复）─────────────────────────────────
  * LVGL 9.6 的 lv_label_set_text() / lv_obj_set_style_text_color() 都不做内容
@@ -57,11 +56,10 @@ enum {
     E_CHK_CW,
     E_CHK_CCW,
     E_CHK_SW,
-    E_GOOSE,
     E_NUM
 };
 static lv_obj_t *s_row[E_NUM];
-static char s_row_txt[E_NUM][32]; /* 上次已上屏的字符串（COUNT 与 GOOSE 最长） */
+static char s_row_txt[E_NUM][32]; /* 上次已上屏的字符串 */
 static lv_color_t s_row_col[E_NUM];
 static bool s_row_col_ok[E_NUM];
 
@@ -206,15 +204,8 @@ void gui_ec11_create(void) {
     lv_obj_set_pos(s_lbl_chk_sw, 160, 260);
 
     add_rule(s_scr, 280);
-    /* 操作提示压成一行，腾出底部给 Goose 旁路读数（14px 两行在 320 高度内
-       刚好排满：282 与 300，末行底边 314）。 */
+    /* 操作提示压成一行（14px 两行在 320 高度内排满：282 与 300，末行底边 314）。 */
     add_caption(s_scr, "CLICK:ENTER  LONG:EXIT", PAD, 282);
-
-    /* Goose 旁路解码：格式 "+020/+005" = 相位步数 / 格数。
-       与上方 COUNT 对照：同一次旋转两者应同向、格数一致。 */
-    s_lbl_goose = gui_add_label(s_scr, "GOOSE ----/---", &lv_font_montserrat_14,
-                                C_DIM);
-    lv_obj_set_pos(s_lbl_goose, PAD, 300);
 
     /* 行差分缓存绑定对应的 label + 清空（首帧必写满） */
     s_row[E_DIR] = s_lbl_dir;
@@ -226,7 +217,6 @@ void gui_ec11_create(void) {
     s_row[E_CHK_CW] = s_lbl_chk_cw;
     s_row[E_CHK_CCW] = s_lbl_chk_ccw;
     s_row[E_CHK_SW] = s_lbl_chk_sw;
-    s_row[E_GOOSE] = s_lbl_goose;
     ec11_ui_cache_reset();
 
     ESP_LOGI(TAG, "③ EC11 测试屏已创建（240x320，ASCII 终端风格）");
@@ -249,9 +239,7 @@ static bool same_snapshot(const ec11_snapshot_t *a,
            a->sw_ok == b->sw_ok && a->state == b->state &&
            a->driver_ready == b->driver_ready &&
            a->raw_g5 == b->raw_g5 && a->raw_g6 == b->raw_g6 &&
-           a->raw_g15 == b->raw_g15 && a->goose_pos == b->goose_pos &&
-           a->goose_detents == b->goose_detents &&
-           a->goose_ready == b->goose_ready;
+           a->raw_g15 == b->raw_g15;
 }
 
 void gui_ec11_update(const ec11_snapshot_t *snap) {
@@ -329,18 +317,6 @@ void gui_ec11_update(const ec11_snapshot_t *snap) {
     snprintf(buf, sizeof(buf), "SW [%s]", snap->sw_ok ? "OK" : "--");
     row_text(E_CHK_SW, buf);
     row_color(E_CHK_SW, snap->sw_ok ? C_OK : C_DIM);
-
-    /* Goose 旁路：就绪显示 "+020/+005"（相位步数/格数），未就绪显示占位。
-       与上面的 COUNT 对照即可判断 Goose 解码是否与主链路一致。 */
-    if (snap->goose_ready) {
-        snprintf(buf, sizeof(buf), "GOOSE %+04d/%+03d", (int)snap->goose_pos,
-                 (int)snap->goose_detents);
-        row_text(E_GOOSE, buf);
-        row_color(E_GOOSE, C_SENSOR_GREEN);
-    } else {
-        row_text(E_GOOSE, "GOOSE ----/---");
-        row_color(E_GOOSE, C_DIM);
-    }
 
     s_last = *snap;
     s_has_last = true;

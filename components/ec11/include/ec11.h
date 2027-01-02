@@ -5,22 +5,24 @@
 #include "driver/gpio.h"
 
 /*
- * EC11 旋转编码器 + SW 按键驱动（ESP-IDF 6.1 / ESP32-S3）
+ * EC11 旋转编码器（A/B 正交相 + SW 按键）驱动 —— ESP-IDF v6.1 / ESP32-S3
  *
- * 来源：2026-11-12 复用 WorkBuddy 分享页《调整STM32离线样本演示机制》中
- *       已完成的 ec11.h / ec11.c 工作（该页虽以 STM32 离线样本为题，
- *       实际代码面向 ESP-IDF：PCNT + esp_timer + GPIO）。
- * 本树落地时按 ESP-IDF v6.1 官方文档核对：
- *   · PCNT 初始化顺序（filter/channel/action 必须在 enable 之前，
- *     enable 之后再 clear_count + start）——见官方 rotary_encoder 示例；
- *   · gpio_config_t 五字段 + SOC_GPIO_SUPPORT_PIN_HYS_FILTER 条件字段；
- *   · esp_timer_get_time() 返回 int64_t 微秒，task/ISR 均可调用。
- * 接口与状态机语义保持与原实现一致，未改动对外 API。
+ * 2027-01-02 重写：纯 ESP-IDF + C 实现，对外 API / 行为保持与原实现一致。
+ *   · A/B 正交解码：PCNT 硬件四倍频（两通道 edge/level 动作表，与官方
+ *     examples/peripherals/pcnt/rotary_encoder 一致）；
+ *   · 毛刺滤波：pcnt_unit_set_glitch_filter()（须在 enable() 之前）；
+ *   · SW 按键：轮询 + 消抖 + 长按状态机（不安装 GPIO ISR）；
+ *   · 初始化顺序严格遵循 v6.1 驱动状态机：
+ *       pcnt_new_unit → glitch filter → gpio_config → new_channel ×2 →
+ *       set_edge_action / set_level_action → enable → clear_count → start
+ *   · 失败回滚：任一步失败释放已创建资源并返回错误码。
  *
- * 🔴 引脚占用（本树）：默认构建下 GPIO4 由 components/button_ctl 占用（外接按键）。
- *    EC11 接线 A=GPIO5(S1) / B=GPIO15(S2) / SW=GPIO6(KEY)（2026-11-12 用户实测
- *    确认），用 -DAPP_EC11_TEST=1 构建；该模式下 button_ctl 仍照常初始化，
- *    GPIO4 外接按钮与 EC11 互不冲突。详见 docs/ec11-屏幕测试与按键入口.md。
+ * 🔴 引脚只配置为 INPUT（硬件安全红线）：A/B 与 SW 分开配置上下拉，
+ *    A/B 固定输入 + 可选内部上拉；SW 低有效=>上拉、高有效=>下拉，
+ *    绝不上下拉同开、绝不输出驱动。
+ *
+ * 本树接线（2026-11-12 用户实测确认）：A=GPIO5(S1) / B=GPIO15(S2) /
+ * SW=GPIO6(KEY)，低有效 + 内部上拉；GPIO4 归 components/button_ctl。
  */
 
 #ifdef __cplusplus
@@ -48,7 +50,7 @@ typedef struct {
     uint32_t debounce_ms;     /* 按键消抖，默认 20 */
     uint32_t long_press_ms;   /* 长按阈值，默认 1000；0 = 禁用长按 */
     bool sw_active_low;       /* true：按下为低电平（SW 一端接 GND） */
-    bool internal_pullup;     /* A/B/SW 统一启用内部上拉 */
+    bool internal_pullup;     /* A/B/SW 统一启用内部上拉（SW 低有效时生效） */
     bool invert_direction;
     ec11_event_cb_t on_event; /* 可选，NULL = 只用 ec11_poll 出参 */
     void *user_ctx;
@@ -75,9 +77,9 @@ esp_err_t ec11_clear(ec11_handle_t h);
 esp_err_t ec11_start(ec11_handle_t h);
 esp_err_t ec11_stop(ec11_handle_t h);
 
-/* 周期调用，间隔须 <= debounce_ms（本树 HZ=100 ⇒ 用 10ms tick）；
-   事件经 *evt 与回调上报。
-   poll/start/stop 约定同一任务串行；get_count/clear 可跨任务或 ISR。 */
+/* 周期调用（间隔须 <= debounce_ms；本树 100 Hz tick 下取 10 ms）：
+   事件经 *evt 与回调上报。poll/start/stop 约定同一任务串行；
+   get_count/clear 可跨任务或 ISR（PCNT 驱动内部加锁）。 */
 esp_err_t ec11_poll(ec11_handle_t h, ec11_event_t *evt);
 esp_err_t ec11_get_button(ec11_handle_t h, bool *pressed);  /* 消抖后按住状态 */
 

@@ -102,7 +102,7 @@ void lv_free_core(void *p)
  *
  * ⚠️ 两个口径要点（不是纯 LVGL 私有统计）：
  *   · heap_caps_get_info(MALLOC_CAP_SPIRAM) 统计的是**整个 PSRAM 堆**：
- *     LVGL 的对象/样式/画布缓冲 + Goose 24KB 任务栈 + errlog 等都在里面；
+ *     LVGL 的对象/样式/画布缓冲 + errlog 等都在里面（原 Goose 24KB 任务栈已移除）；
  *   · 只有 `lv_mem_monitor()` 被调用时才采样 ⇒ 峰值是"各采样点中的最大值"，
  *     两次采样之间的瞬时峰值不会被看到（本工程当前无调用方，属诊断备用）。 */
 static size_t s_psram_used_peak = 0;

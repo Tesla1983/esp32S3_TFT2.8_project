@@ -23,7 +23,6 @@
 #include "boot_flow.h"
 #include "button_ctl.h"
 #include "ec11_probe.h" /* 常驻输入服务：无条件 include */
-#include "goose_ec11_bridge.h" /* Goose 旁路解码（观察用） */
 #include "lora_probe.h" /* ④ LoRa 自检：无条件 include，OFF 为空 stub */
 #include "lora_shadow.h" /* M8-1.5 Blood LoRa 影子旁路（APP_LORA_SHADOW=0 为空 stub） */
 #include "diag.h"
@@ -1054,12 +1053,6 @@ void app_main(void) {
      此处启动时 read_cb 若先跑，会因 driver_ready=false 回报全 0，安全。
      A/B=GPIO5/15、SW=GPIO6，独立于 GPIO4 外接按键模块，无脚冲突。 */
   ec11_probe_start();
-
-  /* ── Goose 旁路解码（2026-11-17）──────────────────────────────────────
-     只观察不参与：ec11_probe 的采样任务每拍额外把 A/B 电平入队，
-     Goose 任务解出 pos/detents 后喂给 ③ 屏与我们自己的 PCNT 计数对照。
-     失败时只打日志降级（③ 屏显示 GOOSE ----/---），不影响输入链路。 */
-  goose_ec11_start();
 
   /* ── ④ LoRa / TP1110-MK20 UART1 自检（2026-11-14）─────────────────────
      无条件调用：APP_LORA_TEST=0 时 lora_probe_start() 是空 stub，

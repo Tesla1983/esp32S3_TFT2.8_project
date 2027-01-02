@@ -62,7 +62,9 @@ set(APP_SRCS
     #    ec11_probe.c：10 ms 采集任务 + 快照/事件队列/步数累加器（唯一驱动持有者）
     #    ec11_indev.c：LVGL encoder indev + 空焦点组（GUI 侧唯一出口）
     #    焦点组为空 ⇒ LVGL encoder 处理直接 return ⇒ 现有 UI 零副作用。
-    "ec11_probe.c" "goose_ec11_bridge.c" "ec11_indev.c"
+    #    2027-01-02 重写为纯 ESP-IDF+C；原 Goose EC11 旁路（goose_ec11 组件 +
+    #    goose_ec11_bridge.c + ③ 屏 GOOSE 行）已整体移除，不再使用。
+    "ec11_probe.c" "ec11_indev.c"
     # ③ EC11 测试屏：**无条件**编入。文件内部用 #if APP_EC11_TEST 门控，
     # 默认构建下只留 4 个空 stub ⇒ 不建屏、不引 EC11 逻辑、不改变运行行为。
     # 不放到下面的 if(APP_EC11_TEST) 里，是为了避开「条件 SRCS + 缓存依赖图」
@@ -91,7 +93,7 @@ set(APP_SRCS
 # `fatal error: esp_app_desc.h: No such file`。
 set(APP_PRIV_REQUIRES
     lvgl esp_lvgl_port LSM6DS3 gyro_tempcal imu_source
-    button_ctl goose_ec11 esp_driver_gpio
+    button_ctl esp_driver_gpio
     mqtt
     esp_app_format
     bmp280 i2cdev
@@ -100,8 +102,7 @@ set(APP_PRIV_REQUIRES
     # （已被 UART0 console 使用、本来就会链接的）依赖，无额外体积。
     esp_driver_uart
     esp_event esp_netif esp_wifi nvs_flash esp_psram
-    # heap：lvgl_mem_psram.c 用 heap_caps_malloc/heap_caps_get_info；
-    #       goose_ec11_bridge.c 的 PSRAM 任务栈也用同一套接口。
+    # heap：lvgl_mem_psram.c 用 heap_caps_malloc/heap_caps_get_info。
     heap
     esp_timer esp_driver_usb_serial_jtag
     # 🔴 ec11 必须**无条件**列在依赖里：ESP-IDF 对组件依赖图有缓存，

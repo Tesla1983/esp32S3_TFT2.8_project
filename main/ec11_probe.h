@@ -9,8 +9,8 @@
  *   · 聚合出「旋转方向 / 计数值 / 按键状态 / 当前测试状态」快照，供 GUI 读取；
  *   · 把 SW 的语义事件投进队列，交给 sensor_display_task 做切屏（不在
  *     poll 任务里直接碰 LVGL，避免锁竞争与回调上下文问题）。
- *   · 【常驻输入服务】发布「待消费旋转步数」与「SW 电平」，由 ec11_indev
- *     的 LVGL read_cb 取走；消费者不限于 ③ 测试屏，任何页面/菜单都能用。
+ *   · 发布「待消费旋转步数」与「SW 电平」，由 ec11_indev 的 LVGL read_cb
+ *     取走；消费者不限于 ③ 测试屏，任何页面/菜单都能用。
  *
  * 🔴 线程边界（见 ec11_indev.c）：read_cb 运行在 LVGL 任务且**已持 LVGL 锁**，
  *    因此 take_steps / sw_level 只能做一次短临界区的整数取值，
@@ -47,7 +47,7 @@ typedef enum {
  *  LEGACY = 现有行为（sensor_display_task 消费队列做切屏/复位，LVGL 不接管按键）；
  *  LVGL   = 菜单页独占：read_cb 把 SW 电平映射成 LV_KEY_ENTER，
  *           sensor_display_task 跳过切屏，避免一次按键触发两个动作。
- *  默认 LEGACY ⇒ 本次改造对已验证的交互**零可见变化**。 */
+ *  默认 LEGACY ⇒ 对已验证的交互零可见变化。 */
 typedef enum {
     EC11_ROUTE_LEGACY = 0,
     EC11_ROUTE_LVGL = 1,
@@ -70,13 +70,6 @@ typedef struct {
     uint8_t raw_g5;            /**< GPIO5  实时电平 0/1（诊断：接线核对用） */
     uint8_t raw_g6;            /**< GPIO6  实时电平 0/1 */
     uint8_t raw_g15;           /**< GPIO15 实时电平 0/1 */
-    /* ── Goose 旁路解码（只观察，不参与 LVGL 输入）────────────────────
-       与上面的 count 并排显示，用来在真板上核对：同一个旋转动作，
-       PCNT 主链路与 Goose 状态机应给出同向、同量级的计数。
-       goose_pos 是相位步数（一格 = 4），goose_detents = goose_pos / 4。 */
-    int32_t goose_pos;         /**< Goose 解出的相位步数（顺时针 +） */
-    int32_t goose_detents;     /**< Goose 解出的格数 */
-    bool goose_ready;          /**< Goose 运行时与解码任务是否就绪 */
 } ec11_snapshot_t;
 
 /** 由 main.c 在 app_main 里调用一次；失败降级不 abort。 */
