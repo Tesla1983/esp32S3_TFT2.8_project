@@ -127,8 +127,20 @@
 | 独立项目同源测试固件全量回归（ELF `18fe1d…`） | `checks: pass=2134 fail=0`；`BLOOD_MAP_RESULT: PASS (pass=113 fail=0)`；M2/M4/M5/M6/M7/SYS/M512/M8 全 PASS |
 | 正式 ON 固件（链接新 libblood.a） | ELF `32802bab46ad48972103d7670fbfbe26b9ec5811f079520889c6c528e1f6287d`；BIN `ba728a76fb020be86c75c2fee90b2907d3f1034dcd52ef598605f46b51c5281b`；已烧录，`app_init` ELF SHA 一致，25s 日志：影子 `prod=proc=31 drop=0 fused=0`、LoRa ROUND 3 `10/10`、IMU 健康 |
 
-### 7.2 待上游审计确认
+### 7.2 CI 结果（2027-01-02，提交 `a42cb01`）
 
-- CI（`map-fix-regression` 主机语义对拍 + `blood-build` Xtensa 回归）结果；
+- `Blood Bridge (ESP32-S3)` run `53232628624`：**success**
+  - `map-fix-regression` job（ubuntu-latest + clang，`--require-host`）：success——主机语义对拍
+    （pre/post 各 300k+ 组穷举/随机对拍 + golden/形态/5 门禁负例）在带 clang 的环境通过；
+  - `blood-build` job：success——含 Xtensa 回归步骤（`--require-xtensa`：-O0/-O1/-O2 编译、
+    反汇编 `rsr.br/wsr.br=0`、三类原语符号在）与 `libblood.a` / 测试固件构建。
+- `Firmware Build & Release` run `53232628629`：**success**（Build ESP32-S3 firmware /
+  OFF regression (no Blood) / Tool selftest 三 job 全过）。
+- 首轮提交 `321dd24` 的 `blood-build` 在 Xtensa 回归步骤曾失败：容器内 `cc/gcc` 不支持
+  编译 `.ll`，脚本误将其当作主机语义对拍编译器；`a42cb01` 改为只接受 clang 系主机编译器
+  （`_is_clang_like()`）后通过。
+
+### 7.3 待上游审计确认
+
 - 非 Map 的 std ascii/utf8 辅助函数同类向量 i1 形态（当前豁免名单）是否另立项修复；
 - 上游 AI 审计本集成。
