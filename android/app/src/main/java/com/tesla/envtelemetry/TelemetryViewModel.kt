@@ -8,7 +8,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -89,10 +88,11 @@ class TelemetryViewModel(
         }
     }
 
-    private suspend fun reconcile() {
+    /** 非阻塞 reconcile：actor 不 join 子协程；取消在途请求 + epoch 隔离保证旧结果不回写。 */
+    private fun reconcile() {
         if (!lifecycleWanted) {
             client.cancelActive()
-            pollingJob?.cancelAndJoin()
+            pollingJob?.cancel()
             pollingJob = null
             epoch++
             return
@@ -101,7 +101,7 @@ class TelemetryViewModel(
             runningEndpoint != endpointEpoch || runningBackoff != backoffResetEpoch
         if (needRestart) {
             client.cancelActive()
-            pollingJob?.cancelAndJoin()
+            pollingJob?.cancel()
             val myEpoch = ++epoch
             runningEndpoint = endpointEpoch
             runningBackoff = backoffResetEpoch
